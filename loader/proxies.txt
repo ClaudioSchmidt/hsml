@@ -1,0 +1,10 @@
+# HSML proxies: <system dll name> <where in the zip, space separated: . = the game folder, bin; none = built, not shipped>.
+# A port loads the proxy if its exe imports that DLL and the proxy sits beside the exe (the game folder, or bin\).
+# Each name needs <name>.def, <name>_fwd.S and <name>_names.inc (python loader/gen_fwd.py <name>). build.sh builds every
+# line, release/pack.py puts each where listed.
+# A name in KnownDLLs (HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs) never loads from the exe's folder.
+# mfplat: every port imports it (the game's videos) and no other mod tool installs under that name. winmm and dbghelp
+# (OptiScaler, ASI loaders use those names): spares for a port that stops importing mfplat.
+mfplat  . bin
+winmm
+dbghelp

@@ -1,0 +1,11 @@
+# What the HSML menu's mod list shows for this mod. Goes into the mod's folder: mods\<name>\mod.txt
+name = HSML Example
+version = 2.0.2
+author = HSML
+about = Logs Link's position every few seconds. Shows how a mod registers a settings page in the shared menu.
+# optional, each a row in the info's Details (left out: no row)
+# links, each "link = <text> | <address>" (up to 4, http:// or https://): the Source row; on PC a click
+# opens them. The older "url = <address>" is one link named after its site
+link = Page | https://example.com/hsml-example
+link = Source | https://example.com/hsml-example/source
+license = MIT
