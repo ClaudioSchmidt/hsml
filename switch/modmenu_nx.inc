@@ -1,5 +1,7 @@
 // modmenu_nx.inc: the Mod Menu on Switch / emulator, built into every mod that has a settings page (design: DESIGN.md,
 // contract: hsml_nx.h). Included once into the mod's one translation unit (exlaunch), after lib.hpp and nn/fs.hpp.
+// (2.1: only the HSML module, host/main.cpp, builds it in; the released mods carry their copy at menu version 3, and
+// new mod builds take client/hsml_client.inc instead, which carries no menu.)
 // The module that hosts (hsml_nx.h: highest menu version, lowest address on a tie) shows ui/menu.cpp's window:
 //   game thread (the host mod's per-frame call, HsmlNxFrame): one ImGui frame with the pads and the touch screen as
 //     input, painted on the CPU (ui/ui_paint.cpp) into an image in the screen image's format
@@ -22,6 +24,12 @@
 //   HSML_NX_NAME / _VERSION / _AUTHOR / _ABOUT              what the menu's list and info show for this mod
 //   HSML_NX_META              optional: more info rows as mod.txt lines (url, license: "key = value", a line break each)
 //   HSML_NX_TEST_TOUCH(x, y)  optional: an expression that puts a test finger's place (1280 x 720) into x, y and is true
+// Only the HSML module (host/main.cpp) sets these (2.1); a mod leaves them out and gets today's menu:
+//   HSML_NX_RELEASE           the HSML release ("2.1.0"): About shows it, HsmlNxHost::release carries it
+//   HSML_NX_BRAND / _SHORT    the menu's name, its own entry ("HSML Mod Menu" / "HSML"; default "Mod Menu" / "Menu")
+//   HSML_NX_NO_ENTRY          this module is the menu itself: no entry of its own in the mod list (its HSML Settings is it)
+//   HSML_NX_LOG_LINE(mod, level, text)   where HsmlNxHost::Log puts a line (default: the module's HSML_NX_LOG)
+//   HSML_NX_LOG_READ          the Log page's lines (hsui::Host::LogRead; default none: the page says there is no log)
 // and calls:
 //   exl_main        const HsmlApi* api = HsmlNxInstall();   then HsmlMenuRegister(api, ...) as on PC (sdk/hsml_menu.hpp)
 //   its pad hook    HsmlNxPad(buttons, lx, ly) with the buttons held on all pads (npad bits), on every read, open or not
@@ -44,12 +52,23 @@
 #ifndef HSML_NX_META
 #define HSML_NX_META ""
 #endif
+#ifndef HSML_NX_BRAND
+#define HSML_NX_BRAND "Mod Menu"
+#define HSML_NX_BRAND_SHORT "Menu"
+#endif
 
 namespace {
 
 #define NXM_LOG(fmt, ...) HSML_NX_LOG(HSML_NX_TAG " menu: " fmt, ##__VA_ARGS__)
 #define NXM_STR2(x) #x
 #define NXM_STR(x) NXM_STR2(x)
+#ifdef HSML_NX_RELEASE   // what About shows: the HSML release, or (a mod's own copy) the menu version
+#define NXM_RELEASE_TEXT HSML_NX_RELEASE
+#define NXM_RELEASE HSML_NX_RELEASE
+#else
+#define NXM_RELEASE_TEXT NXM_STR(HSML_NX_MENU_VERSION)
+#define NXM_RELEASE nullptr
+#endif
 inline u64 NxmTicks() { u64 t; asm volatile("mrs %0, cntpct_el0" : "=r"(t)); return t; }
 inline u64 NxmFreq() { u64 f; asm volatile("mrs %0, cntfrq_el0" : "=r"(f)); return f ? f : 19200000; }
 inline uintptr_t NxmMain() { return exl::util::modules::GetTargetStart(); }
@@ -206,7 +225,7 @@ NxSlot* NxClaimSlot(uintptr_t key) {
 // opening (NxmMemory), with ImGui's NXM_ARENA behind them. The 64 x 64 dot image has a pool of its own in the module,
 // so a dot needs none of that.
 constexpr int NX_MAX_W = 1536, NX_MAX_H = 1328, NX_IMGS = 2, NX_DOT = 64;
-constexpr float NX_PAGE_W = 768.f, NX_LIST_W = 222.f, NX_PANEL_H = 667.f;   // the panel per 100 % of menu scale: page, mod list, height
+constexpr float NX_PAGE_W = 768.f, NX_LIST_W = 222.f, NX_PANEL_H = 534.f;   // the panel per 100 % of menu scale: page, mod list, height
 constexpr size_t NX_SLOT = 125u << 16;                      // 8,192,000: 1328 rows at a row stride of up to 6168 bytes
 constexpr size_t NX_POOL = NX_IMGS * NX_SLOT, NX_DOT_POOL = 65536;
 constexpr size_t NX_RT_BYTES = (NX_POOL + sizeof(uint32_t) * NX_MAX_W * NX_MAX_H + 0x1FFFFF) & ~static_cast<size_t>(0x1FFFFF);
@@ -602,9 +621,13 @@ void NxmBoot() {
     static char text[2048];
     if ((HSML_NX_SD_OK) && hsnx::ReadText(NXM_SETTINGS, text, sizeof text) > 0) { hsui::SettingsParse(text); NXM_LOG("settings: read %s (size %d %%)", NXM_SETTINGS, hsui::g_set.menuSize); }
     if (!g_nxTouchInit || !g_nxTouchGet) hsui::g_set.passInput = 0;   // (no touch screen in this sdk: only the pads can work the menu)
-    int pages = 0;
+    int pages = 0, listed = 0;
     for (int i = 0; i < g_nxmModN; i++) {
         const HsmlNxMod* m = g_nxmMods[i].mod;
+#ifdef HSML_NX_NO_ENTRY
+        if (m == &g_nxmSelf) continue;   // (the menu itself: its own entry, HSML Settings, is it)
+#endif
+        listed++;
         static char meta[1280];
         // (meta: only in a struct of 2026-11-24 or later, which is longer)
         const char* more = m->size >= offsetof(HsmlNxMod, meta) + sizeof(m->meta) && m->meta ? m->meta : "";
@@ -612,7 +635,7 @@ void NxmBoot() {
         hsui::ModSeen(m->name, "", meta, hsui::MOD_RUNNING);
         if (m->page && hsui::Register(m->name, m->name, m->page)) pages++;
     }
-    NXM_LOG("%d mod(s) in the list, %d with a settings page", g_nxmModN, pages);
+    NXM_LOG("%d mod(s) in the list, %d with a settings page", listed, pages);
     g_nxmBooted = true;
 }
 void NxmSetOpen(bool on, bool own) {
@@ -673,16 +696,33 @@ void NxmDot(int wanted, float px, const float* rgba) {
     g_nxDotWanted.store(dot, std::memory_order_relaxed);
     if (dot) NxPaintDot();
 }
-const HsmlNxHost g_nxmHost = {sizeof(HsmlNxHost), NxmOpenPage, NxmIsOpen, NxmTakesPad, NxmDot};
-// the host's services for this module: its own when it hosts, else the hosting module's (null until its exl_main ran)
+// a mod's log line through the host (2.1): the HSML module keeps it for the Log page; a mod's own copy logs it
+void NxmLog(const char* mod, int level, const char* text) {
+#ifdef HSML_NX_LOG_LINE
+    HSML_NX_LOG_LINE(mod, level, text);
+#else
+    HSML_NX_LOG("%s [%s]%s %s", HSML_NX_TAG, mod ? mod : "?", level >= HSML_NX_LOG_ERROR ? " error:" : level == HSML_NX_LOG_WARN ? " warning:" : "", text ? text : "");
+#endif
+}
+const HsmlNxHost g_nxmHost = {sizeof(HsmlNxHost), NxmOpenPage, NxmIsOpen, NxmTakesPad, NxmDot, NxmLog, NXM_RELEASE};
+// the host's services for this module: its own when it hosts, else the hosting module's (null until its exl_main ran;
+// a host built before 2.1 has a shorter struct: NxmHostWithLog checks the size for Log)
 const HsmlNxHost* NxmHost() {
     if (g_nxmIsHost) return g_nxmHostOk ? &g_nxmHost : nullptr;
     const HsmlNxHost* h = g_nxmHostMod ? g_nxmHostMod->host : nullptr;
-    return h && h->size >= sizeof(HsmlNxHost) ? h : nullptr;
+    return h && h->size >= HSML_NX_HOST_MIN_SIZE ? h : nullptr;
+}
+// the host's Log, when it has one
+const HsmlNxHost* NxmHostWithLog() {
+    const HsmlNxHost* h = NxmHost();
+    return h && h->size >= offsetof(HsmlNxHost, Log) + sizeof(h->Log) && h->Log ? h : nullptr;
 }
 
 // ---- the HsmlApi a mod's HsmlMenuRegister gets (hsml.h version 3: the menu's fields; no loader here, the rest 0) ----
-void NxmApiLog(const char*, const char* text) { HSML_NX_LOG("%s %s", HSML_NX_TAG, text); }
+void NxmApiLog(const char*, const char* text) {
+    if (const HsmlNxHost* h = NxmHostWithLog()) h->Log(g_nxmSelf.name, HSML_NX_LOG_INFO, text);
+    else HSML_NX_LOG("%s %s", HSML_NX_TAG, text);
+}
 int NxmApiRegister(const char*, const HsmlMenuPage* page) { g_nxmSelf.page = page; return page != nullptr; }
 void NxmApiOpenPage(const char*) { if (const HsmlNxHost* h = NxmHost()) h->OpenPage(g_nxmSelf.name); }
 int NxmApiIsOpen() { const HsmlNxHost* h = NxmHost(); return h ? h->IsOpen() : 0; }
@@ -699,7 +739,7 @@ u32 g_nxFrames, g_nxPaints;
 float g_nxPaintMs;
 
 // The panel for a screen of scrH rows at the menu's Menu size: menu scale and pixels, inside the images (mw x mh).
-// win_w x win_h pixels per 100 % of scale for the page (as dragged by its right / bottom edge; 0 = 768 x 667), and the
+// win_w x win_h pixels per 100 % of scale for the page (as dragged by its right / bottom edge; 0 = 768 x 534), and the
 // mod list's width beside it while it is out. The scale is Menu size on a screen of 1080 rows or more and Menu size x
 // rows / 1080 below
 constexpr int NX_LEAST_W = 360, NX_LEAST_H = 300;   // the smallest page a drag leaves, per 100 % of menu scale
@@ -881,7 +921,7 @@ void HsmlNxFrame() {
 const HsmlApi* HsmlNxInstall() {
     g_nxmApi = {};
     g_nxmApi.version = HSML_VERSION; g_nxmApi.size = sizeof(HsmlApi);
-    g_nxmApi.mainBase = NxmMain(); g_nxmApi.port = "switch"; g_nxmApi.release = "nx " NXM_STR(HSML_NX_MENU_VERSION);
+    g_nxmApi.mainBase = NxmMain(); g_nxmApi.port = "switch"; g_nxmApi.release = "nx " NXM_RELEASE_TEXT;
     g_nxmApi.Log = NxmApiLog; g_nxmApi.MenuRegister = NxmApiRegister; g_nxmApi.MenuOpenPage = NxmApiOpenPage;
     g_nxmApi.MenuIsOpen = NxmApiIsOpen; g_nxmApi.MenuTakesPad = NxmApiTakesPad;
     NxmElect();
@@ -893,10 +933,13 @@ const HsmlApi* HsmlNxInstall() {
     g_nxmFree = reinterpret_cast<void (*)(void*)>(hsnx::MainSym("free"));
     hsui::Host host{};
     host.pc = false; host.panel = true; host.Log = NxmHostLog; host.Save = NxmSaveSettings;
-    host.brand = "Mod Menu"; host.brandShort = "Menu";
+    host.brand = HSML_NX_BRAND; host.brandShort = HSML_NX_BRAND_SHORT;
+#ifdef HSML_NX_LOG_READ
+    host.LogRead = HSML_NX_LOG_READ;   // (CopyText, ShowLogFile, OpenFolder and sharpText are PC only: left empty)
+#endif
     NxTouchInit();
     host.touch = g_nxTouchInit && g_nxTouchGet;
-    hsui::Init(host, NXM_STR(HSML_NX_MENU_VERSION), "Switch");
+    hsui::Init(host, NXM_RELEASE_TEXT, "Switch");
     if (!NxSiteOk(NX_GFX_LOAD) || !NxSiteOk(NX_DRAW_LAYER)) return &g_nxmApi;   // (logged; no menu for any mod, the settings files work)
     NxGfxLoadHook::InstallAtOffset(NX_GFX_LOAD.off);
     NxDrawLayerHook::InstallAtOffset(NX_DRAW_LAYER.off);

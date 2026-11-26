@@ -1,0 +1,204 @@
+#!/bin/sh
+# HSML's Linux build: `sh build.sh linux [target]` (the top build.sh hands everything after "linux" to this file).
+# On Linux, or in WSL on a checkout under /mnt/c (a path with spaces works; g++ 12 or newer). Into out/linux/:
+#   hsml/libhsml_preload.so   stage 0 (loader/linux/preload.c): goes to <game>/hsml/, started through LD_PRELOAD
+#   hsml/libhsml.so           the core (loader/core.cpp, the same file as hsml.dll): goes to <game>/hsml/
+#   hsml/hsml-start.sh        the launcher line as a script: goes to <game>/hsml/
+#   hsml-example.so           the example mod: goes to <game>/mods/HSML Example/hsml/
+#   hsml/libhsml-ui.so        the shared menu (ui/ui_vk.cpp + ui/ui_linux.cpp + ui/menu.cpp, the same code as hsml-ui.dll
+#                             but for its host part), also the Vulkan layer: goes to <game>/hsml/. Needs Dear ImGui (as
+#                             on Windows), vendor/stb_image.h (github.com/nothings/stb, public domain or MIT) and
+#                             Vulkan's headers: the system's (libvulkan-dev, vulkan-headers), $VULKAN_SDK, or in WSL the
+#                             Windows SDK's (/mnt/c/VulkanSDK/<version>/Include)
+# Every .so: -fvisibility=hidden (only HsmlInit / HsmlCoreStartFrom / the menu's HsmlUi* are exported), libstdc++ and
+# libgcc linked in (no C++ runtime of the system's is needed), -z defs (a missing symbol is a build error, not a load
+# error).
+# The menu, offline (no game, no GPU; after a build):
+#   sh build.sh linux ui-check [mods folder | -]          as on Windows: the preview's pad walks and layout probes at the
+#                                                           eight Menu sizes, Classic text (Sharp's font is not Segoe UI here)
+#   sh build.sh linux ui-check-mod <mod .so> <mod folder> a mod's page, as on Windows (Classic text)
+#   sh build.sh linux ui-preview-mod <mod .so> <mod folder> [menu size %]   the same with PNGs
+#   sh build.sh linux ui-test                             the Linux host's input and layer guard in a stand-in port
+#                                                           (tests/linux/uitest.cpp)
+set -e
+cd "$(dirname "$0")/../.."
+L=out/linux; mkdir -p $L/hsml $L/obj
+CXX="${CXX:-g++}"; CC="${CC:-gcc}"
+# (-Wno-format-truncation: g++ on Linux checks every bounded snprintf of a path against PATH_MAX; cutting there is
+# what the bound is for, as on Windows with MAX_PATH, where mingw's g++ does not warn)
+COMPAT="-include loader/linux/glibc_compat.h"   # (every compile: what glibc 2.35 has, see there)
+FLAGS="-O2 -std=c++17 -Wall -Wno-unused-function -Wno-format-truncation -fPIC -fvisibility=hidden $COMPAT"
+SO="-shared -static-libstdc++ -static-libgcc -Wl,-z,defs -Wl,-z,noexecstack"
+IMGUI="${IMGUI_DIR:-vendor/imgui}"
+IMFLAGS="-include sdk/hsml_imconfig.h -I$IMGUI"
+ELF="${HOOKSHOT_ELF:-$HOME/hs/out/bin/hookshot}"
+standin() {   # standin <out>: the stand-in port (tests/linux/standin.c)
+    $CC -O1 -Wall $COMPAT -fPIE -pie -rdynamic -o "$1" tests/linux/standin.c
+}
+imgui() {   # ImGui for the mods' pages (their pages register only where a menu host runs; they still link it)
+    for f in imgui imgui_draw imgui_tables imgui_widgets imgui_demo; do
+        o=$L/obj/$f.o
+        [ -f $o ] && [ $o -nt $IMGUI/$f.cpp ] && [ $o -nt sdk/hsml_imconfig.h ] && [ $o -nt loader/linux/glibc_compat.h ] || $CXX -O2 -std=c++17 -fPIC -fvisibility=hidden $COMPAT $IMFLAGS -c $IMGUI/$f.cpp -o $o
+    done
+    IMOBJ="$L/obj/imgui.o $L/obj/imgui_draw.o $L/obj/imgui_tables.o $L/obj/imgui_widgets.o $L/obj/imgui_demo.o"
+}
+core() {   # core <out> [flags]
+    o=$1; shift
+    $CXX $FLAGS "$@" $SO -o "$o" loader/core.cpp
+}
+stage0() {
+    $CC -O2 -Wall -Wextra $COMPAT -fPIC -fvisibility=hidden -shared -Wl,-z,defs -Wl,-z,noexecstack -o "$1" loader/linux/preload.c
+}
+vkinc() {   # VKINC: where vulkan/vulkan.h is (empty: the system's include folder)
+    for d in "${VULKAN_SDK:-/nonexistent}/include" "${VULKAN_SDK:-/nonexistent}/Include"; do
+        [ -f "$d/vulkan/vulkan.h" ] && { VKINC="-I$d"; return 0; }
+    done
+    [ -f /usr/include/vulkan/vulkan.h ] && { VKINC=""; return 0; }
+    for d in /mnt/c/VulkanSDK/*/Include; do [ -f "$d/vulkan/vulkan.h" ] && { VKINC="-I$d"; return 0; }; done
+    echo "no Vulkan headers (vulkan/vulkan.h): install libvulkan-dev (or vulkan-headers), or set VULKAN_SDK"; return 1
+}
+ui() {   # ui <out> [flags]: the menu host (after imgui)
+    o=$1; shift
+    vkinc || exit 1
+    [ -f vendor/stb_image.h ] || { echo "no vendor/stb_image.h: curl -L -o vendor/stb_image.h https://raw.githubusercontent.com/nothings/stb/master/stb_image.h"; exit 1; }
+    BKFLAGS="-DIMGUI_IMPL_VULKAN_NO_PROTOTYPES -I$IMGUI/backends $VKINC"
+    b=$L/obj/imgui_impl_vulkan.o
+    [ -f $b ] && [ $b -nt $IMGUI/backends/imgui_impl_vulkan.cpp ] && [ $b -nt sdk/hsml_imconfig.h ] && [ $b -nt loader/linux/glibc_compat.h ] || $CXX -O2 -std=c++17 -fPIC -fvisibility=hidden $COMPAT $IMFLAGS $BKFLAGS -c $IMGUI/backends/imgui_impl_vulkan.cpp -o $b
+    $CXX $FLAGS $IMFLAGS $BKFLAGS -Isdk "$@" $SO -o "$o" ui/ui_vk.cpp ui/ui_linux.cpp ui/menu.cpp $IMOBJ $b
+}
+preview() {   # the menu preview (ui/preview.cpp, CPU painted), for ui-check
+    $CXX $FLAGS $IMFLAGS -Isdk -o $L/ui_preview ui/preview.cpp ui/menu.cpp ui/ui_paint.cpp $IMOBJ -static-libstdc++ -static-libgcc
+}
+
+case "$1" in
+"")
+    stage0 $L/hsml/libhsml_preload.so
+    core $L/hsml/libhsml.so
+    cp loader/linux/hsml-start.sh $L/hsml/hsml-start.sh; chmod +x $L/hsml/hsml-start.sh
+    [ -f "$IMGUI/imgui.h" ] || { echo "no Dear ImGui in $IMGUI: the example not built (see the top of build.sh)"; exit 1; }
+    imgui
+    $CXX $FLAGS $IMFLAGS -Isdk $SO -o $L/hsml-example.so example/example.cpp sdk/hsml_mod.cpp sdk/hsml_menu.cpp $IMOBJ
+    ui $L/hsml/libhsml-ui.so
+    preview
+    echo "built $L/hsml/libhsml_preload.so $L/hsml/libhsml.so $L/hsml/hsml-start.sh $L/hsml-example.so $L/hsml/libhsml-ui.so $L/ui_preview"
+    ;;
+ui-check)   # as on Windows (build.sh ui-check), Classic text only: Sharp's font differs from Windows' Segoe UI here
+    fail=0
+    for sc in 75 100 125 143 150 187 215 300; do
+        rm -rf $L/ui-preview; mkdir -p $L/ui-preview
+        r=$($L/ui_preview $L/ui-preview "${2:--}" $L/hsml-example.so example $sc 2>&1) || fail=1
+        echo "$sc %: $(echo "$r" | tail -1)"; echo "$r" | grep -E "^(strip|list):|did not|WRONG|imgui assert:|^T17|^T20|^settings text" || true
+    done
+    [ $fail -eq 0 ] && echo "ui check: ok" || echo "ui check: FAILED"
+    exit $fail
+    ;;
+ui-check-mod|ui-preview-mod)   # as on Windows (build.sh ui-check-mod), Classic text only
+    abs() { case "$1" in /*) echo "$1" ;; *) echo "${HSML_FROM:-$OLDPWD}/$1" ;; esac; }   # (this script runs in hsml/)
+    so=$(abs "$2"); dir=$(abs "${3%/}")
+    [ -n "$2" ] && [ -f "$so" ] && [ -d "$dir" ] || { echo "usage: sh build.sh linux $1 <mod .so> <mod folder> (not found: $so / $dir)"; exit 255; }
+    if [ "$1" = ui-preview-mod ]; then
+        O="$L/ui-preview-mod/$(basename "$dir")"; rm -rf "$O"; mkdir -p "$O"
+        exec $L/ui_preview "$O" - "$so" "$dir" "${4:-150}" mod-png
+    fi
+    O="$L/ui-check-mod/$(basename "$dir")"; fail=0
+    for sc in 75 100 125 143 150 187 215 300; do
+        rm -rf "$O"; mkdir -p "$O"
+        r=$(HSML_PREVIEW_SHARP=0 $L/ui_preview "$O" - "$so" "$dir" $sc mod 2>&1) || fail=1
+        echo "$sc %: $(echo "$r" | tail -1)"; echo "$r" | grep -E "did not|could not|imgui assert:|^T21( |: [0-9])" || true
+    done
+    [ $fail -eq 0 ] && echo "ui check mod: ok" || echo "ui check mod: FAILED"
+    exit $fail
+    ;;
+ui-test)   # the Linux host's input and layer guard in a stand-in port, no GPU (tests/linux/uitest.cpp)
+    T=$L/tests/ui; rm -rf $T; mkdir -p $T/game/hsml
+    imgui
+    ui $T/libhsml-ui-test.so -DHSML_UI_TEST
+    vkinc || exit 1
+    $CXX -O2 -std=c++17 -Wall $COMPAT $VKINC -o $T/uitest tests/linux/uitest.cpp
+    fail=0
+    for m in normal layout names; do
+        rm -rf $T/game; mkdir -p $T/game/hsml
+        $T/uitest $T/libhsml-ui-test.so "$(pwd -P)/$T/game" $m || fail=1
+    done
+    [ $fail -eq 0 ] && echo "ui-test (linux): ok" || echo "ui-test (linux): FAILED"
+    exit $fail
+    ;;
+test)
+    shift
+    [ $# -gt 0 ] || set -- h82c415e0   # the example's hook: Link's update
+    $CXX -O2 -std=c++17 -Wall -Wno-unused-function -Wno-format-truncation $COMPAT -DHS_TEST -o $L/hsmltest loader/core.cpp
+    exec $L/hsmltest "$ELF" "$@"
+    ;;
+test-reloc)
+    mkdir -p $L/tests
+    $CXX -O2 -std=c++17 -Wall -Wno-unused-function -Wno-format-truncation $COMPAT -o $L/tests/test_reloc tests/reloc.cpp tests/reloc_fns.S
+    exec $L/tests/test_reloc
+    ;;
+test-log)
+    mkdir -p $L/tests
+    $CXX -O2 -std=c++17 -Wall -Wno-unused-function -Wformat $COMPAT -o $L/tests/test_log tests/log.cpp sdk/hsml_mod.cpp
+    exec $L/tests/test_log $L/tests
+    ;;
+test-mods)
+    imgui
+    for m in tests/mods/*/; do
+        n=$(basename $m); mkdir -p $L/tests/mods/$n/hsml
+        $CXX $FLAGS $IMFLAGS -Isdk $SO -o $L/tests/mods/$n/hsml/$n.so $m$n.cpp sdk/hsml_mod.cpp sdk/hsml_menu.cpp $IMOBJ
+        cp $m/mod.txt $L/tests/mods/$n/
+        echo "built $L/tests/mods/$n/hsml/$n.so"
+    done
+    ;;
+test-start)
+    T=$L/tests/start; rm -rf $T; mkdir -p $T/bin $T/hsml $T/off/crash-init/hsml
+    stage0 $T/hsml/libhsml_preload.so
+    core $T/hsml/libhsml.so
+    standin $T/bin/standin
+    $CXX $FLAGS $SO -Isdk -o $T/bin/startmod.so tests/linux/startmod.cpp
+    for m in a-chain b-fails start-check; do mkdir -p $T/mods/$m/hsml; cp $T/bin/startmod.so $T/mods/$m/hsml/$m.so; done
+    $CXX $FLAGS $SO -Isdk -o $T/off/crash-init/hsml/crash-init.so tests/mods/crash-init/crash-init.cpp sdk/hsml_mod.cpp
+    exec sh tests/linux/check.sh $T
+    ;;
+test-deps)
+    T=$L/tests/deps; rm -rf $T; mkdir -p $T/hsml $T/bin
+    stage0 $T/hsml/libhsml_preload.so
+    core $T/bin/libhsml.so -DHSML_RELEASE='"2.10.0"'   # (its own release, as on Windows)
+    standin $T/bin/standin
+    $CXX $FLAGS $SO -o $T/bin/depmod.so tests/deps/depmod.cpp
+    $CXX $FLAGS $SO -o $T/bin/stubui.so tests/deps/stubui.cpp
+    $CXX $FLAGS $SO -DOLD_MENU -o $T/bin/stubui-old.so tests/deps/stubui.cpp
+    exec sh tests/deps/check.sh $T linux
+    ;;
+try-mod)   # a mod in the stand-in port: how far its HsmlInit gets without the game (the stand-in has none of its f_
+           # functions, so a mod that needs them stops there), hsml.log and the mod's own logs.
+           #   sh build.sh linux try-mod <mod .so> [<file>[=<name>] ...]   files go beside hsml/ in its folder (absolute paths)
+    so=$2; shift 2
+    n=$(basename "$so" .so); T=$L/tests/try/$n; rm -rf $T; mkdir -p $T/bin $T/hsml $T/mods/$n/hsml
+    stage0 $T/hsml/libhsml_preload.so
+    core $T/hsml/libhsml.so
+    standin $T/bin/standin
+    [ -z "$HSML_TRY_UI" ] || cp $L/hsml/libhsml-ui.so $T/hsml/   # (HSML_TRY_UI=1: with the menu; its input calls are not in the stand-in)
+    cp "$so" $T/mods/$n/hsml/
+    for f in "$@"; do case "$f" in *=*) cp "${f%%=*}" "$T/mods/$n/${f##*=}";; *) cp "$f" $T/mods/$n/;; esac; done
+    (cd $T && LD_PRELOAD=./hsml/libhsml_preload.so ./bin/standin) || echo "stand-in exit status $?"
+    echo "--- hsml.log"; cat $T/hsml.log
+    for f in $T/*.log $T/*.txt; do [ -f "$f" ] && [ "$f" != $T/hsml.log ] && { echo "--- $(basename "$f")"; head -40 "$f"; }; done
+    ls -la $T $T/mods/$n
+    ;;
+glibc)   # L7: the newest GLIBC_ version each .so needs; Hookshot's Linux build needs 2.35, so nothing above it
+    bad=0
+    shift
+    find out/linux "$@" -name '*.so' -not -path '*/tests/*' | sort -u > $L/glibc-list.txt   # (more folders: a mod's out/linux)
+    while IFS= read -r f; do
+        v=$(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+        cxx=$(objdump -T "$f" | grep -c 'GLIBCXX_\|CXXABI_' || true)
+        echo "$f: needs ${v:-no versioned glibc symbol}, ${cxx} libstdc++ symbols from the system"
+        m=${v#GLIBC_2.}; m=${m%%.*}
+        [ -n "$v" ] || bad=1
+        [ -z "$v" ] || [ "$m" -le 35 ] || bad=1
+        [ "$cxx" = 0 ] || bad=1
+    done < $L/glibc-list.txt
+    [ $bad = 0 ] && echo "glibc: ok (nothing above GLIBC_2.35, no system libstdc++)" || { echo "glibc: FAILED"; exit 1; }
+    ;;
+*)
+    echo "sh build.sh linux [test | test-reloc | test-log | test-start | test-deps | test-mods | glibc | ui-check | ui-check-mod | ui-preview-mod | ui-test]"; exit 2 ;;
+esac

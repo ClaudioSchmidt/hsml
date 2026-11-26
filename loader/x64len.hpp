@@ -1,15 +1,18 @@
 // x86-64 instruction length decoder and relocator for HSML's detours (header only; core.cpp and the offline test).
 // Decodes what compilers put at a function start: legacy prefixes, REX, the 1-byte, 0F, 0F38 and 0F3A maps, VEX and
 // EVEX, ModRM / SIB / displacements and immediates. Instructions that depend on where they sit are relocated when moved
-// into a trampoline: rip-relative memory operands, call rel32, jmp rel8/rel32 and jcc rel8/rel32 (rel8 forms widened
-// to rel32). Refused: loop / jrcxz (rel8 only), and a function that ends (ret, int3, ud2) before 5 bytes.
+// into a trampoline: rip-relative memory operands, call rel32, jmp rel8/rel32, jcc rel8/rel32 (rel8 forms widened
+// to rel32) and xbegin rel32. A jmp / jcc in the moved bytes back to the function's first byte goes to the trampoline's
+// first byte (the loop stays in the moved copy instead of running the detour again). Refused: loop / jrcxz (rel8 only),
+// a 66-prefixed (16-bit) branch, a rip-relative operand with the 67 prefix (32-bit address: the result is cut to 32
+// bits, which a move would change), and a function that ends (ret, int3, ud2) before 5 bytes.
 #pragma once
 #include <cstdint>
 #include <cstring>
 
 namespace x64 {
 
-enum Rel : uint8_t { REL_NONE, REL_JMP8, REL_JCC8, REL_JMP32, REL_CALL32, REL_JCC32, REL_LOOP8 };
+enum Rel : uint8_t { REL_NONE, REL_JMP8, REL_JCC8, REL_JMP32, REL_CALL32, REL_JCC32, REL_LOOP8, REL_XBEGIN32, REL_16 };
 
 struct Insn {
     int len = 0;          // 0: not decoded
@@ -18,6 +21,7 @@ struct Insn {
     int relOff = 0;       // offset of the branch displacement
     uint8_t cc = 0;       // jcc condition (low nibble)
     bool ends = false;    // ret / int3 / ud2 / jmp: nothing after it belongs to this path
+    bool addr32 = false;  // 67 prefix: a rip-relative operand is then eip-relative
 };
 
 // modrm at p[0]; adds its length (modrm + sib + disp) to n; rip-relative disp offset (relative to the modrm byte) in rip
@@ -54,8 +58,8 @@ inline Insn Decode(const uint8_t* p) {
         if (rip >= 0) rip += at;
         imm = immLen;
     };
-    int imm32 = opsz16 ? 2 : 4;
-    (void)adsz32;
+    int imm32 = opsz16 && !rexW ? 2 : 4;   // REX.W wins over 66: the immediate stays 32 bits
+    r.addr32 = adsz32;
     if (op == 0xc4 || op == 0xc5 || op == 0x62) {   // VEX3 / VEX2 / EVEX (always these in 64-bit mode)
         int map;
         if (op == 0xc5) { map = 1; i += 1; }
@@ -68,7 +72,7 @@ inline Insn Decode(const uint8_t* p) {
         uint8_t o = p[i++];
         if (o == 0x38) { i++; withModRM(0); }
         else if (o == 0x3a) { i++; withModRM(1); }
-        else if (o >= 0x80 && o <= 0x8f) { r.rel = REL_JCC32; r.cc = o & 0xf; r.relOff = i; i += 4; }
+        else if (o >= 0x80 && o <= 0x8f) { r.rel = opsz16 ? REL_16 : REL_JCC32; r.cc = o & 0xf; r.relOff = i; i += 4; }
         else if (o == 0x0b) { r.ends = true; }   // ud2
         else if (o == 0x05 || o == 0x06 || o == 0x07 || o == 0x08 || o == 0x09 || o == 0x0e || (o >= 0x30 && o <= 0x37) ||
                  o == 0x77 || o == 0xa0 || o == 0xa1 || o == 0xa2 || o == 0xa8 || o == 0xa9 || o == 0xaa || (o >= 0xc8 && o <= 0xcf)) {}
@@ -91,6 +95,10 @@ inline Insn Decode(const uint8_t* p) {
     else if (op >= 0x6c && op <= 0x6f) {}
     else if (op >= 0x70 && op <= 0x7f) { r.rel = REL_JCC8; r.cc = op & 0xf; r.relOff = i; i += 1; }
     else if (op == 0x80 || op == 0x83 || op == 0xc0 || op == 0xc1 || op == 0xc6) withModRM(1);
+    else if (op == 0xc7 && p[i] == 0xf8) {   // xbegin: its abort address is relative
+        if (opsz16) { r.rel = REL_16; r.relOff = i + 1; i += 3; }
+        else { r.rel = REL_XBEGIN32; r.relOff = i + 1; i += 5; }
+    }
     else if (op == 0x81 || op == 0xc7) withModRM(imm32);
     else if (op >= 0x84 && op <= 0x8f) withModRM(0);
     else if (op >= 0x90 && op <= 0x9f && op != 0x9a) {}
@@ -109,8 +117,8 @@ inline Insn Decode(const uint8_t* p) {
     else if ((op >= 0xd0 && op <= 0xd3) || (op >= 0xd8 && op <= 0xdf)) withModRM(0);
     else if (op >= 0xe0 && op <= 0xe3) { r.rel = REL_LOOP8; r.relOff = i; i += 1; }
     else if (op >= 0xe4 && op <= 0xe7) imm = 1;
-    else if (op == 0xe8) { r.rel = REL_CALL32; r.relOff = i; i += 4; }
-    else if (op == 0xe9) { r.rel = REL_JMP32; r.relOff = i; i += 4; r.ends = true; }
+    else if (op == 0xe8) { r.rel = opsz16 ? REL_16 : REL_CALL32; r.relOff = i; i += 4; }   // (66: rel16 on AMD, ignored on Intel)
+    else if (op == 0xe9) { r.rel = opsz16 ? REL_16 : REL_JMP32; r.relOff = i; i += 4; r.ends = true; }
     else if (op == 0xeb) { r.rel = REL_JMP8; r.relOff = i; i += 1; r.ends = true; }
     else if (op >= 0xec && op <= 0xef) {}
     else if (op == 0xf4 || op == 0xf5 || (op >= 0xf8 && op <= 0xfd)) {}
@@ -144,16 +152,20 @@ struct Plan {
 inline Plan PlanSteal(const uint8_t* fn, int need = 5) {
     Plan pl;
     while (pl.len < need) {
-        if (pl.n == 8) { pl.why = "too many instructions"; return pl; }
+        if (pl.n == 8) { pl.why = "too many instructions"; pl.badByte = fn[pl.len]; pl.badAt = pl.len; return pl; }
         Insn in = Decode(fn + pl.len);
-        if (!in.len) { pl.why = "unknown instruction"; pl.badByte = fn[pl.len]; pl.badAt = pl.len; return pl; }
-        if (in.rel == REL_LOOP8) { pl.why = "loop / jrcxz in the first bytes"; pl.badByte = fn[pl.len]; pl.badAt = pl.len; return pl; }
+        auto bad = [&](const char* why) { pl.why = why; pl.badByte = fn[pl.len]; pl.badAt = pl.len; return pl; };
+        if (!in.len) return bad("unknown instruction");
+        if (in.rel == REL_LOOP8) return bad("loop / jrcxz in the first bytes");
+        if (in.rel == REL_16) return bad("16-bit (66-prefixed) branch in the first bytes");
+        if (in.addr32 && in.ripDisp >= 0) return bad("32-bit address (67) rip-relative operand in the first bytes");
+        if (in.ends && pl.len + in.len < need) return bad("function shorter than 5 bytes");   // (the byte: what ends it)
         pl.ins[pl.n++] = in;
         pl.outLen += in.rel == REL_JMP8 ? 5 : in.rel == REL_JCC8 ? 6 : in.len;
         pl.len += in.len;
-        if (in.ends && pl.len < need) { pl.why = "function shorter than 5 bytes"; pl.badAt = pl.len; return pl; }
     }
-    // a branch in the stolen bytes back into them can't be moved
+    // a branch in the stolen bytes into them can't be moved, except a jmp / jcc to +0 (Relocate sends it to the
+    // trampoline's start). A call to +0 stays a call of the function, detour included, as before the hook
     int at = 0;
     for (int k = 0; k < pl.n; k++) {
         const Insn& in = pl.ins[k];
@@ -161,7 +173,7 @@ inline Plan PlanSteal(const uint8_t* fn, int need = 5) {
             int64_t d = (in.rel == REL_JMP8 || in.rel == REL_JCC8) ? static_cast<int8_t>(fn[at + in.relOff])
                                                                     : static_cast<int64_t>(*reinterpret_cast<const int32_t*>(fn + at + in.relOff));
             int64_t t = at + in.len + d;
-            if (t > 0 && t < pl.len) { pl.why = "branch into the first bytes"; pl.badAt = at; return pl; }
+            if ((t > 0 && t < pl.len) || (t == 0 && in.rel == REL_XBEGIN32)) { pl.why = "branch into the first bytes"; pl.badByte = fn[at]; pl.badAt = at; return pl; }
         }
         at += in.len;
     }
@@ -174,12 +186,17 @@ inline Plan PlanSteal(const uint8_t* fn, int need = 5) {
 inline bool Relocate(const Plan& pl, const uint8_t* fn, uint8_t* out) {
     int at = 0, o = 0;
     auto fits = [](int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; };
+    // a jmp / jcc back to the function's first byte: to the copy's first byte, so a loop there stays in the copy
+    auto dest = [&](uint64_t t, Rel rel) {
+        bool jump = rel == REL_JMP8 || rel == REL_JCC8 || rel == REL_JMP32 || rel == REL_JCC32;
+        return jump && t == reinterpret_cast<uint64_t>(fn) ? reinterpret_cast<uint64_t>(out) : t;
+    };
     for (int k = 0; k < pl.n; k++) {
         const Insn& in = pl.ins[k];
         const uint8_t* src = fn + at;
         uint64_t srcEnd = reinterpret_cast<uint64_t>(src) + in.len;
         if (in.rel == REL_JMP8 || in.rel == REL_JCC8) {
-            uint64_t t = srcEnd + static_cast<int8_t>(src[in.relOff]);
+            uint64_t t = dest(srcEnd + static_cast<int8_t>(src[in.relOff]), in.rel);
             int nl = in.rel == REL_JMP8 ? 5 : 6;
             int64_t d = static_cast<int64_t>(t) - static_cast<int64_t>(reinterpret_cast<uint64_t>(out + o) + nl);
             if (!fits(d)) return false;
@@ -191,7 +208,7 @@ inline bool Relocate(const Plan& pl, const uint8_t* fn, uint8_t* out) {
             int fix = in.rel != REL_NONE ? in.relOff : in.ripDisp;
             if (fix >= 0 && (in.rel != REL_NONE || in.ripDisp >= 0)) {
                 int32_t old; memcpy(&old, src + fix, 4);
-                uint64_t t = srcEnd + old;
+                uint64_t t = dest(srcEnd + old, in.rel);
                 int64_t d = static_cast<int64_t>(t) - static_cast<int64_t>(reinterpret_cast<uint64_t>(out + o) + in.len);
                 if (!fits(d)) return false;
                 int32_t d32 = static_cast<int32_t>(d); memcpy(out + o + fix, &d32, 4);

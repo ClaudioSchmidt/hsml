@@ -3,10 +3,25 @@
 // FromGuest; float results), detours on guest functions with the guest register context (Ctx, InHook), a log file.
 // The mod defines `extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* modDir)` and calls
 // HsmlModStart there (example/example.cpp). Guest calls and ToGuest work only inside a detour, within an InHook scope.
+// Windows and Linux (HSML 2.1) build the same mod source: a detour is a plain C++ function `u64 f(Ctx*, ...)`, and the
+// compiler passes the context where each OS's port expects it (rcx on Windows, rdi on Linux). Only hand-written
+// assembly has to know which.
 #pragma once
 #include <cstdint>
 #include <cstddef>
 #include "../hsml.h"
+
+// HSML_EXPORT int HsmlInit(...): the export on both systems (a mod's .so is built with -fvisibility=hidden, so only
+// what is exported is seen). Mods written for Windows with `extern "C" __declspec(dllexport)` compile on Linux too:
+// there __declspec(x) means "exported"
+#ifdef _WIN32
+#define HSML_EXPORT extern "C" __declspec(dllexport)
+#else
+#define HSML_EXPORT extern "C" __attribute__((visibility("default")))
+#ifndef __declspec
+#define __declspec(x) __attribute__((visibility("default")))
+#endif
+#endif
 
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
 typedef int8_t s8; typedef int16_t s16; typedef int32_t s32; typedef int64_t s64;
@@ -27,10 +42,11 @@ struct Ctx {
 typedef u64 (*GuestFn)(Ctx*, u64, u64, u64);
 
 // start: log file <Hookshot>\<logName>; mod = name in hsml.log. false (nothing set up): no loader API, or one whose
-// guest memory layout differs from HS_MEM / HS_MAIN; HsmlInit returns 0 then
+// guest memory layout differs from HS_MEM / HS_MAIN (memBase as the port reports it from HSML 2.1 on; mainBase only
+// where the port says it, see hsml_mod.cpp); HsmlInit returns 0 then
 bool HsmlModStart(const HsmlApi* api, const char* mod, const char* logName);
 const HsmlApi* HsmlApiGet();
-void HsLog(const char* fmt, ...);   // %lx / %lu as on the Switch (64-bit)
+void HsLog(const char* fmt, ...);   // %lx / %lu as on the Switch (64-bit): no printf format check, see hsml_mod.cpp
 // detour f_<guest>: returns the function to go on with (0 on failure, logged)
 GuestFn HookGuest(const char* what, u64 guest, void* detour);
 u64 HostOfGuest(u64 guest);

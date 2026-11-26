@@ -1,0 +1,3 @@
+name = HSML test: init-fails
+version = test
+about = Test mod (T12): hooks Link's update, then returns 0. Never shipped.

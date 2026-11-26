@@ -4,12 +4,21 @@
 // exe's f_<guest addr> symbols once and loads each <game>\mods\<name>\hsml\*.dll and ...\hookshot\*.dll (folders
 // starting with - or _ are off), then calls the DLL's export
 //     extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* modDir);   // 0 = not installed
-// Guest functions are `f(Ctx* rcx)` (x0.. at ctx+0, lr +0xf0, sp +0xf8, v0.. +0x110); guest memory at host =
-// guest + memBase.
+// HsmlInit runs at the exe's entry point (before the game's own code, outside the loader lock; HSML 2.1), or, where the
+// entry point can't be patched, inside the proxy's DllMain (hsml.log says which). 0 = not installed: HSML then takes
+// every hook the mod placed out of its chain and drops its menu page; the DLL stays loaded.
+// Guest functions are `f(Ctx*)` (x0.. at ctx+0, lr +0xf0, sp +0xf8, v0.. +0x110): Ctx in rcx (Windows) / rdi (Linux,
+// HSML 2.1: <game>/hsml/libhsml.so, mods <game>/mods/<name>/hsml/*.so; a detour in C or C++ gets it right on both);
+// guest memory at host = guest + memBase. The export on both systems: HSML_EXPORT in sdk/hsml_mod.hpp.
+//
+// Versions: fields are only ever appended to these structs, never removed or moved; each group of new fields raises
+// HSML_VERSION. A mod checks `version` and `size` before it reads a field of a later group, so a mod built against an
+// older hsml.h loads unchanged. Also part of what a mod is built against: the two menu structs below and Dear ImGui
+// (1.91.9, sdk/hsml_imconfig.h): a page built with another ImGui is refused.
 #pragma once
 #include <stdint.h>
 
-#define HSML_VERSION 3
+#define HSML_VERSION 4
 
 // ---- the shared menu (version 3; <game>\hsml\hsml-ui.dll, spec: CLAUDE.md) -------------------------------------------
 // One window for all mods: a list of the installed mods and, per mod, the page it registers here. The page is drawn
@@ -52,15 +61,17 @@ typedef struct HsmlApi {
     // ---- version 1 ----
     uint32_t version;   // HSML_VERSION of the loader; a mod checks >= what it needs
     uint32_t size;      // sizeof(HsmlApi) of the loader: fields past it are not there
-    uint64_t memBase;   // host = guest + memBase
-    uint64_t mainBase;  // guest address of the game's main module
+    uint64_t memBase;   // host = guest + memBase (read from the port's hos_guest_base where it has one)
+    uint64_t mainBase;  // guest address of the game's main module (from the port's hos_main_base where it has one, else 0x80020000)
     const char* gameDir;   // <game>: the exe's folder, or the one above it when the exe is in bin\ (Hookshot, ReLink)
     // host address of f_<guest>, 0 if this build of the game has no such function
     uint64_t (*HostOf)(uint64_t guest);
     // detour f_<guest> to `detour` (same signature); returns what the detour calls to go on (the original, or the
-    // detour of a mod that hooked it before), 0 on failure. Several mods may hook one function: the last one runs first
+    // detour of a mod that hooked it before), 0 on failure. Several mods may hook one function: the last one runs first.
+    // Start-up only: from HsmlInit (or a thread it waits for). After the last mod's HsmlInit returned, Hook and
+    // HookHost return 0 and log a warning (HSML 2.1): patching code while the game's threads run is not safe
     void* (*Hook)(const char* mod, uint64_t guest, void* detour);
-    // line in <game>\hsml.log
+    // line in <game>\hsml.log, level info
     void (*Log)(const char* mod, const char* text);
     // the exe's own functions and data by symbol name (hos_*, rx_*, ...: the port's runtime), 0 if not there.
     // Not a stable interface: a port may rename or change them in any update, and forks differ
@@ -80,6 +91,10 @@ typedef struct HsmlApi {
     void (*MenuOpenPage)(const char* mod);
     int (*MenuIsOpen)(void);
     int (*MenuTakesPad)(void);               // 1 = the menu has the pads: the game and the mods get no buttons
+    // ---- version 4 (check size > offsetof(HsmlApi, LogLevel) before reading) ----
+    // line in <game>\hsml.log and the menu's log, with a level (HSML_LOG_*)
+    void (*LogLevel)(const char* mod, int level, const char* text);
 } HsmlApi;
+enum { HSML_LOG_INFO = 0, HSML_LOG_WARNING = 1, HSML_LOG_ERROR = 2 };
 
 typedef int (*HsmlInitFn)(const HsmlApi* api, const char* modDir);

@@ -1,38 +1,37 @@
-// hsml-ui.dll: the PC host of the shared menu (menu.cpp). <game>\hsml\hsml-ui.dll, loaded by the core before the mods.
+// hsml-ui.dll / libhsml-ui.so: the PC host of the shared menu (menu.cpp), its part that is the same on Windows and Linux
+// (ui_host.hpp says how the host is split; ui_win.cpp and ui_linux.cpp are the rest). <game>\hsml\hsml-ui.dll (Linux:
+// <game>/hsml/libhsml-ui.so), loaded by the core before the mods.
 // The DLL is also a Vulkan layer (as Immersive First Person's overlay, which this file comes from): HsmlUiStart
 // writes a layer manifest into <game>\hsml and points the Vulkan loader at it through the process environment, before
 // the port creates its instance. While the menu is open the layer draws Dear ImGui onto each swapchain image right
 // before present (one render pass, load op LOAD). Closed: present passes through untouched, unless a mod has something
 // to draw on the game's picture (HsmlMenuPage::Overlay, a crosshair): then only that is drawn.
-// Input: the game window's mouse and keyboard (subclassed WndProc; the open key toggles the menu) and the game's pads:
-// the menu hooks the pad reads itself (GetNpadStates' forwarders), takes buttons and the left stick from them and,
-// while it is open, clears them for the game. It hooks first, so every mod's own pad hook sees the cleared states too.
+// Input: the game window's mouse and keyboard (Windows: subclassed WndProc; Linux: the port's SDL event calls; the open
+// key toggles the menu) and the game's pads: the menu hooks the pad reads itself (GetNpadStates' forwarders), takes
+// buttons and the left stick from them and, while it is open, clears them for the game. It hooks first, so every mod's
+// own pad hook sees the cleared states too.
 // Dear ImGui: vendor/imgui (MIT), the SDK's version (sdk/hsml_imconfig.h).
-#define VK_USE_PLATFORM_WIN32_KHR
-#include <windows.h>
-#include <shellapi.h>
-#include <vulkan/vulkan.h>
-#include <vulkan/vk_layer.h>
-#include <cstdio>
-#include <cstdarg>
-#include <cstring>
-#include "imgui.h"
-#include "imgui_impl_vulkan.h"
-#include "imgui_impl_win32.h"
-#include "menu.hpp"
+#include "ui_host.hpp"
+#ifdef _WIN32
 #include "image_win.hpp"
+#else
+#include "image_linux.hpp"
+#endif
 
-typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64; typedef int32_t s32;
-
-extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
-
-namespace {
+namespace hsmlui {
 
 #define LAYER_NAME "VK_LAYER_HSML_menu"
 const HsmlApi* g_api;
+const HsmlCoreUi* g_core;      // the core's log ring (HsmlUiCore; 0 with a core before 2.1): for the Log page
 char g_settingsPath[MAX_PATH];
 volatile LONG g_open;          // menu shown
 bool g_noDraw;                 // ImGui failed to start: the menu stays closed
+// The layer has seen the game's swapchain (L_CreateSwapchainKHR on the port's device). Until then the menu does not
+// open: a menu that can't draw (no Vulkan layer in this run: a Vulkan loader that ignored HSML's layer, Wine / Proton's
+// own loader, a port on another graphics API) would otherwise "open" unseen on its key or pad gesture and take the
+// pads from the game. 2.1: before, only a failed ImGui start (g_noDraw) kept it closed
+volatile bool g_layerLive;
+const char* g_blocked;         // (ui_host.hpp)
 CRITICAL_SECTION g_cs;         // ImGui is used from the render thread (present) and the window thread (WndProc)
 volatile LONG g_keyCap;        // the HSML page records the open key
 volatile bool g_overMenu;      // the mouse is over the menu window (ImGui's WantCaptureMouse, last frame)
@@ -40,17 +39,41 @@ volatile bool g_overMenu;      // the mouse is over the menu window (ImGui's Wan
 // went down over the menu (the ports feed the mouse into the pad states, so a click on the menu would also be the
 // game button it is assigned to), and until when the mouse counts as being on the menu. GetTickCount ms
 volatile DWORD g_moveUntil, g_btnUntil;
-constexpr DWORD MOUSE_HOLD_MS = 150;
 bool MouseOnMenu() { return g_open && (g_overMenu || static_cast<LONG>(g_moveUntil - GetTickCount()) > 0); }
 bool MouseClicksMenu() {
     if (!g_open) return false;
     DWORD now = GetTickCount();
-    bool held = g_overMenu && ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000);
+    bool held = g_overMenu && OsMouseHeld();
     if (held) g_btnUntil = now + MOUSE_HOLD_MS;
     return static_cast<LONG>(g_btnUntil - now) > 0;
 }
 
-struct Lock { Lock() { EnterCriticalSection(&g_cs); } ~Lock() { LeaveCriticalSection(&g_cs); } };
+// The keyboard and mouse play the game while the menu is open (2.1, user 2026-11-26: the mouse can work the menu anyway;
+// only the controller needs the choice "menu or game"). The ports put keyboard, mouse and controller into the same pad
+// states, so they can't be told apart there: instead, while a key the game reads is down (or a mouse button away from
+// the menu), and KBM_TAIL_MS after, the pad states go to the game as they are and not to the menu; with none down they
+// are the controller's and go where "Controller input in menu" says. Not while the menu is typing (a text field, the
+// open key's recording): those keys are the menu's. A controller pressed together with a key reaches the game too
+volatile bool g_wantText;
+volatile DWORD g_kbmAt;        // GetTickCount of the last such key or button seen down (0: none lately)
+constexpr DWORD KBM_TAIL_MS = 200;   // (a key's release reaches the pad states a read or two later)
+bool KbmPlays() {
+    if (!g_open) return false;
+    DWORD now = GetTickCount();
+    // (g_typed: the keys still down when the typing ends, Enter or Esc, are not the game's until all are let go)
+    static volatile bool g_typed;
+    bool typing = g_wantText || g_keyCap, keys = OsKeysHeld();
+    if (typing) g_typed = true; else if (!keys) g_typed = false;
+    if ((!typing && !g_typed && keys) || (OsMouseHeld() && !g_overMenu)) { g_kbmAt = now ? now : 1; return true; }
+    DWORD at = g_kbmAt;
+    if (!at) return false;
+    if (now - at < KBM_TAIL_MS) return true;
+    g_kbmAt = 0;
+    return false;
+}
+
+Lock::Lock() { EnterCriticalSection(&g_cs); }
+Lock::~Lock() { LeaveCriticalSection(&g_cs); }
 
 void UiLog(const char* fmt, ...) {
     if (!g_api || !g_api->Log) return;
@@ -60,8 +83,18 @@ void UiLog(const char* fmt, ...) {
 }
 
 volatile DWORD g_ownToggle;    // GetTickCount of the last open / close by the menu's own key or pad gesture (0: none yet)
-void SetOpen(bool on, bool own = true) {
+void SetOpen(bool on, bool own) {
     if (on && g_noDraw) return;
+    if (on && !g_layerLive) {   // (one line per run: the key or gesture may be pressed again and again)
+        static volatile LONG said;
+        if (!InterlockedExchange(&said, 1)) UiLog("menu not opened: its Vulkan layer has not seen the game's swapchain (no layer in this run?), so it could not draw; the pads stay the game's");
+        return;
+    }
+    if (on && g_blocked) {   // (Linux: the port's input calls are not the ones this menu knows; one line per run)
+        static volatile LONG said;
+        if (!InterlockedExchange(&said, 1)) UiLog("menu not opened: %s", g_blocked);
+        return;
+    }
     LONG was = InterlockedExchange(&g_open, on ? 1 : 0);
     if ((was != 0) == on) return;
     if (own) { DWORD t = GetTickCount(); g_ownToggle = t ? t : 1; }
@@ -84,15 +117,6 @@ bool ReadText(const char* path, char* out, size_t cap) {
     out[n] = 0;
     fclose(f);
     return true;
-}
-void KeyName(int vk, char* out, int cap) {
-    if (!vk) { snprintf(out, cap, "none"); return; }
-    LONG sc = static_cast<LONG>(MapVirtualKeyA(vk, MAPVK_VK_TO_VSC)) << 16;
-    switch (vk) {  // extended keys; else the number pad key on the same scan code is named
-        case VK_HOME: case VK_END: case VK_INSERT: case VK_DELETE: case VK_PRIOR: case VK_NEXT: case VK_LEFT: case VK_RIGHT:
-        case VK_UP: case VK_DOWN: case VK_DIVIDE: case VK_NUMLOCK: case VK_RCONTROL: case VK_RMENU: sc |= 1 << 24; break;
-    }
-    if (!GetKeyNameTextA(sc, out, cap)) snprintf(out, cap, "key %d", vk);
 }
 
 // ---- pads: GetNpadStates' forwarders (the same five Immersive First Person and Ragdoll Button hook) ----
@@ -157,7 +181,8 @@ template<int K> u64 D_npad(void* c, u64 a, u64 b, u64 d) {
         // open: the game gets no buttons and sticks. With "the game keeps the controller" it gets all of them, but
         // not what was pressed since a mouse button went down over the menu: what it held before that click (the
         // aim, the shield) stays held
-        bool pass = hsui::g_set.passInput != 0, click = pass && MouseClicksMenu();
+        // (the same while the keyboard or mouse plays: KbmPlays)
+        bool pass = hsui::g_set.passInput != 0 || KbmPlays() || hsui::Folded(), click = pass && MouseClicksMenu();
         if (!click) g_base[K][slot] = s.buttons;
         if (g_open && !pass) for (u64 i = 0; i < cnt; i++) memset(GuestPtr<u8>(out + 0x28 * i) + 8, 0, 0x18);
         else if (click) for (u64 i = 0; i < cnt; i++) *GuestPtr<u64>(out + 0x28 * i + 8) &= g_base[K][slot];
@@ -177,20 +202,7 @@ void D_mcam(u64 cam) {
 }
 
 // ---- dispatch (one instance, one device: the port's) ----
-struct {
-    VkInstance inst; PFN_vkGetInstanceProcAddr gipa; uint32_t api;
-    VkPhysicalDevice phys; VkDevice dev; PFN_vkGetDeviceProcAddr gdpa;
-    VkQueue queues[32]; uint32_t qfam[32]; int nq;
-    VkQueueFamilyProperties fams[16]; uint32_t nfam;
-    VkSurfaceKHR surf[4]; HWND surfWnd[4]; int nsurf;
-    HWND hwnd; WNDPROC oldProc;
-    VkSwapchainKHR sc; VkFormat fmt; VkExtent2D ext; uint32_t n, minCount;
-    VkImage img[8]; VkImageView view[8]; VkFramebuffer fb[8];
-    VkCommandBuffer cmd[9]; VkFence fence[8]; VkSemaphore sem[8];   // cmd[8]: texture uploads
-    VkRenderPass rp; VkCommandPool pool; uint32_t poolFam; VkDescriptorPool dpool;
-    bool imgui, vkReady; uint32_t imguiFam;
-    VkQueue curQ; VkSampler samp; VkPhysicalDeviceMemoryProperties mem;
-} g;
+LayerState g;
 
 #define DFN(n) PFN_##n n
 struct {
@@ -211,30 +223,6 @@ struct {
 PFN_vkVoidFunction ImguiLoad(const char* name, void*) {
     PFN_vkVoidFunction f = g.gdpa && g.dev ? g.gdpa(g.dev, name) : nullptr;
     return f ? f : g.gipa(g.inst, name);
-}
-
-// ---- window: the open key always; mouse / keyboard for ImGui while open (the game gets none of it then) ----
-LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && !(l & (1 << 30))) {
-        int vk = static_cast<int>(w);
-        if (InterlockedExchange(&g_keyCap, 0)) { hsui::g_set.openKey = vk == VK_ESCAPE ? 0 : vk; SaveSettings(); return 0; }
-        if (vk && hsui::Input(HSML_IN_KEY_DOWN, vk, 0)) return 0;   // a mod's own key (or the key it is recording)
-        if (vk && vk == hsui::g_set.openKey) { SetOpen(!g_open); return 0; }
-    }
-    if ((m == WM_KEYUP || m == WM_SYSKEYUP) && w && hsui::Input(HSML_IN_KEY_UP, static_cast<int>(w), 0)) return 0;
-    if (m == WM_KILLFOCUS) hsui::Input(HSML_IN_FOCUS_LOST, 0, 0);
-    if (m == WM_MOUSEWHEEL && !g_open) hsui::Input(HSML_IN_WHEEL, GET_WHEEL_DELTA_WPARAM(w), 0);   // (the game still gets it)
-    if (g_open && g.imgui) {
-        { Lock k; ImGui_ImplWin32_WndProcHandler(h, m, w, l); }
-        if (g_overMenu && m >= WM_MOUSEFIRST && m <= WM_MOUSELAST) {
-            DWORD t = GetTickCount() + MOUSE_HOLD_MS;
-            g_moveUntil = t;
-            if (m != WM_MOUSEMOVE && m != WM_MOUSEWHEEL && m != WM_MOUSEHWHEEL) g_btnUntil = t;
-        }
-        bool input = (m >= WM_MOUSEFIRST && m <= WM_MOUSELAST) || (m >= WM_KEYFIRST && m <= WM_KEYLAST) || m == WM_INPUT;
-        if (input) return m == WM_INPUT ? DefWindowProcA(h, m, w, l) : 0;
-    }
-    return CallWindowProcA(g.oldProc, h, m, w, l);
 }
 
 // ---- swapchain resources ----
@@ -304,9 +292,34 @@ bool MakeSwapchainRes(uint32_t fam) {
 
 float g_styleScale;   // the Menu size ImGui's style was last set for
 unsigned g_frameNo;   // frames drawn so far (which textures the frame being built uses)
+// Text (HSML Settings > Menu > Text): Classic = ImGui's built-in 13 px font, scaled by Menu size (soft between 100,
+// 200 and 300 %); Sharp = Windows' Segoe UI (<Windows>\Fonts\segoeui.ttf, nothing is shipped; Linux: a system sans
+// font, ui_linux.cpp OsFont) built at 13 px x Menu size and drawn 1:1. Built again when Menu size or the choice
+// changes: between two frames, the device idle first (a frame in flight may still read the old texture); ImGui's
+// Vulkan backend makes the new texture at the next NewFrame. No font file or a file ImGui can't read: Classic
+char g_fontPath[MAX_PATH];   // "" = no font here: no Text row in the menu
+const char* g_fontName = "";
+bool g_fontSharp; float g_fontAt;
+void SetFont(float sc, bool gpu) {
+    ImGuiIO& io = ImGui::GetIO();
+    bool sharp = hsui::g_set.textSharp && g_fontPath[0];
+    if (gpu) { d.vkDeviceWaitIdle(g.dev); ImGui_ImplVulkan_DestroyFontsTexture(); }
+    io.Fonts->Clear();
+    ImFont* f = nullptr;
+    if (sharp) {
+        ImFontConfig fc;
+        fc.OversampleH = 2; fc.OversampleV = 1;
+        f = io.Fonts->AddFontFromFileTTF(g_fontPath, 13.f * sc, &fc);
+        if (!f) UiLog("text: %s could not be read: Classic", g_fontPath);
+    }
+    if (!f) { io.Fonts->AddFontDefault(); sharp = false; }
+    hsui::FontScale(sharp ? sc : 1.f);
+    g_fontSharp = sharp; g_fontAt = sc;
+    if (sharp) UiLog("text: Sharp (%s at %.1f px)", g_fontName, 13.f * sc); else UiLog("text: Classic (13 px, scaled %.2f)", sc);
+}
 bool InitImgui(VkQueue q, uint32_t fam) {
     if (g.imgui) return true;
-    if (!g.hwnd) { UiLog("no window yet"); return false; }
+    if (!OsWindowReady()) return false;
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = 16; dp.poolSizeCount = 1; dp.pPoolSizes = &ps;
@@ -317,8 +330,9 @@ bool InitImgui(VkQueue q, uint32_t fam) {
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NavEnableKeyboard;
     g_styleScale = static_cast<float>(hsui::g_set.menuSize) / 100.f;
+    SetFont(g_styleScale, false);
     hsui::Style(g_styleScale, false);
-    ImGui_ImplWin32_Init(g.hwnd);
+    OsImguiInit();
     io.BackendFlags |= ImGuiBackendFlags_HasGamepad;  // ours (the game's pads), Win32's XInput is compiled out
     if (!ImGui_ImplVulkan_LoadFunctions(g.api ? g.api : VK_API_VERSION_1_1, ImguiLoad)) { UiLog("vulkan functions for imgui missing"); return false; }
     ImGui_ImplVulkan_InitInfo ii{};
@@ -345,21 +359,33 @@ VkSemaphore DrawMenu(VkQueue q, uint32_t idx, const VkPresentInfoKHR* pi) {
     if (!InitImgui(q, fam)) { g_noDraw = true; InterlockedExchange(&g_open, 0); UiLog("the menu stays closed in this run"); return VK_NULL_HANDLE; }
     ImGuiIO& io = ImGui::GetIO();
     // Menu size changed: the style again, between two frames
-    if (float sc = static_cast<float>(hsui::g_set.menuSize) / 100.f; sc != g_styleScale) { hsui::Style(sc, false); g_styleScale = sc; UiLog("menu size %d %%", hsui::g_set.menuSize); }
+    {
+        float sc = static_cast<float>(hsui::g_set.menuSize) / 100.f;
+        bool sharp = hsui::g_set.textSharp && g_fontPath[0];
+        if (sc != g_styleScale || sharp != g_fontSharp) {
+            if (sharp != g_fontSharp || (sharp && sc != g_fontAt)) SetFont(sc, true);
+            hsui::Style(sc, false);
+            if (sc != g_styleScale) UiLog("menu size %d %%", hsui::g_set.menuSize);
+            g_styleScale = sc;
+        }
+    }
     bool open = g_open != 0;   // closed: only what the mods draw on the game's picture
-    if (hsui::g_set.passInput || !open || g_padMute) hsui::FeedPad(0, 0, 0);   // the game keeps the controller: the mouse and keyboard work the menu
+    // the game keeps the controller, or the pad states are the keyboard's (KbmPlays): the mouse works the menu
+    if (hsui::g_set.passInput || !open || g_padMute || KbmPlays()) hsui::FeedPad(0, 0, 0);
     else hsui::FeedPad(g_padButtons, g_padLx, g_padLy);
     io.MouseDrawCursor = open;  // the port hides the system cursor
     g.curQ = q;
     g_frameNo++;
     ImGui_ImplVulkan_NewFrame();
-    ImGui_ImplWin32_NewFrame();
+    OsImguiNewFrame();
     io.DisplaySize = ImVec2(static_cast<float>(g.ext.width), static_cast<float>(g.ext.height));  // swapchain, not the client rect
     ImGui::NewFrame();
-    if (open) hsui::Build();
+    if (open) { hsui::Build(); if (hsui::TakeClose()) SetOpen(false); }   // (the title bar's X)
+    else hsui::Notice();   // (the start notice: menu closed, the first seconds only)
     hsui::Overlays();
     ImGui::Render();
     g_overMenu = open && io.WantCaptureMouse;
+    g_wantText = open && io.WantTextInput;
     d.vkWaitForFences(g.dev, 1, &g.fence[idx], VK_TRUE, UINT64_MAX);
     d.vkResetFences(g.dev, 1, &g.fence[idx]);
     VkCommandBuffer cb = g.cmd[idx];
@@ -382,9 +408,9 @@ VkSemaphore DrawMenu(VkQueue q, uint32_t idx, const VkPresentInfoKHR* pi) {
     return g.sem[idx];
 }
 
-// ---- the mods' images (menu.hpp Host::Image): decoded with GDI+, one Vulkan texture each, made on the render thread
-// the first time that image shows. At most 12 are kept (the descriptor pool has 16 sets): when a thirteenth is wanted
-// the one not shown for the longest time goes, never one the frame being built already uses ----
+// ---- the mods' images (menu.hpp Host::Image): decoded with GDI+ (Linux: stb_image), one Vulkan texture each, made on
+// the render thread the first time that image shows. At most 12 are kept (the descriptor pool has 16 sets): when a
+// thirteenth is wanted the one not shown for the longest time goes, never one the frame being built already uses ----
 struct Tex { char dir[MAX_PATH]; int index, w, h; VkImage img; VkDeviceMemory mem; VkImageView view; VkDescriptorSet set; bool none; unsigned used; };
 Tex g_tex[12]; int g_ntex;
 uint32_t MemType(uint32_t bits, VkMemoryPropertyFlags want) {
@@ -527,12 +553,6 @@ VKAPI_ATTR void VKAPI_CALL L_DestroyInstance(VkInstance i, const VkAllocationCal
     if (i == g.inst) g.inst = VK_NULL_HANDLE;
     if (f) f(i, a);
 }
-VKAPI_ATTR VkResult VKAPI_CALL L_CreateWin32SurfaceKHR(VkInstance i, const VkWin32SurfaceCreateInfoKHR* ci, const VkAllocationCallbacks* a, VkSurfaceKHR* s) {
-    auto f = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(g.gipa(i, "vkCreateWin32SurfaceKHR"));
-    VkResult r = f(i, ci, a, s);
-    if (r == VK_SUCCESS && g.nsurf < 4) { g.surf[g.nsurf] = *s; g.surfWnd[g.nsurf++] = ci->hwnd; }
-    return r;
-}
 VKAPI_ATTR VkResult VKAPI_CALL L_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* a, VkDevice* out) {
     auto* li = reinterpret_cast<VkLayerDeviceCreateInfo*>(const_cast<void*>(ci->pNext));
     while (li && !(li->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && li->function == VK_LAYER_LINK_INFO))
@@ -568,7 +588,7 @@ VKAPI_ATTR void VKAPI_CALL L_DestroyDevice(VkDevice dv, const VkAllocationCallba
     if (dv == g.dev) {
         d.vkDeviceWaitIdle(dv);
         FreeTextures();
-        if (g.imgui) { Lock k; ImGui_ImplVulkan_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext(); g.imgui = false; }
+        if (g.imgui) { Lock k; ImGui_ImplVulkan_Shutdown(); OsImguiShutdown(); ImGui::DestroyContext(); g.imgui = false; }
         FreeSwapchainRes();
         g.dev = VK_NULL_HANDLE; g.nq = 0; g.rp = VK_NULL_HANDLE; g.pool = VK_NULL_HANDLE;
     }
@@ -594,11 +614,8 @@ VKAPI_ATTR VkResult VKAPI_CALL L_CreateSwapchainKHR(VkDevice dv, const VkSwapcha
     FreeSwapchainRes();
     if (g.rp && g.fmt != ci->imageFormat) { d.vkDestroyRenderPass(dv, g.rp, nullptr); g.rp = VK_NULL_HANDLE; }
     g.sc = *out; g.fmt = ci->imageFormat; g.ext = ci->imageExtent; g.minCount = ci->minImageCount;
-    for (int i = 0; i < g.nsurf; i++) if (g.surf[i] == ci->surface) g.hwnd = g.surfWnd[i];
-    if (g.hwnd && !g.oldProc) {
-        g.oldProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrA(g.hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(WndProc)));
-        UiLog("window %p hooked", reinterpret_cast<void*>(g.hwnd));
-    }
+    g_layerLive = true;
+    OsSwapchain(ci);
     if (g.imgui) { Lock k; ImGui_ImplVulkan_SetMinImageCount(g.minCount < 2 ? 2 : g.minCount); }
     UiLog("swapchain %ux%u format %d, %u min images", g.ext.width, g.ext.height, g.fmt, g.minCount);
     return r;
@@ -608,7 +625,7 @@ VKAPI_ATTR void VKAPI_CALL L_DestroySwapchainKHR(VkDevice dv, VkSwapchainKHR sc,
     d.vkDestroySwapchainKHR(dv, sc, a);
 }
 VKAPI_ATTR VkResult VKAPI_CALL L_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR* pi) {
-    if (g_noDraw || !g.dev || !g.sc || (!g_open && !hsui::OverlayWanted())) return d.vkQueuePresentKHR(q, pi);
+    if (g_noDraw || !g.dev || !g.sc || (!g_open && !hsui::OverlayWanted() && !hsui::NoticeWanted())) return d.vkQueuePresentKHR(q, pi);
     for (uint32_t i = 0; i < pi->swapchainCount; i++) {
         if (pi->pSwapchains[i] != g.sc) continue;
         VkSemaphore s = DrawMenu(q, pi->pImageIndices[i], pi);
@@ -631,22 +648,30 @@ void HostLog(const char* t) { UiLog("%s", t); }
 // <game>\hsml\onoff.txt: read and carried out by the core at the next start (loader/core.cpp ApplyOnOff)
 void HostOnOff(const char* text) {
     char path[MAX_PATH];
-    snprintf(path, sizeof path, "%s\\hsml\\onoff.txt", g_api->gameDir);
+    snprintf(path, sizeof path, "%s" UI_SEP "hsml" UI_SEP "onoff.txt", g_api->gameDir);
     if (!text[0]) { DeleteFileA(path); UiLog("on / off: nothing to change at the next start"); return; }
     if (FILE* f = fopen(path, "wb")) { fputs(text, f); fclose(f); UiLog("on / off at the next start: %s", path); }
     else UiLog("on / off: could not write %s", path);
 }
 void HostCapture() { InterlockedExchange(&g_keyCap, 1); }
 int HostCapturing() { return g_keyCap; }
-// a link from the menu (http:// or https:// only, checked by the menu and here again) in the default browser
-bool HostOpenUrl(const char* url) {
-    if (!url || (strncmp(url, "https://", 8) && strncmp(url, "http://", 7))) return false;
-    bool ok = reinterpret_cast<INT_PTR>(ShellExecuteA(nullptr, "open", url, nullptr, nullptr, SW_SHOWNORMAL)) > 32;
-    UiLog("menu: link %s %s", url, ok ? "opened" : "could not be opened");
-    return ok;
+// the Log page's lines: the core's ring (core_ui.h), its HsmlLogLine handed on as the menu's LogLine (the same fields)
+struct LogAdapt { void (*line)(void*, const hsui::LogLine*); void* user; };
+void LogAdaptLine(void* u, const HsmlLogLine* l) {
+    const LogAdapt& a = *static_cast<const LogAdapt*>(u);
+    hsui::LogLine m = {l->seq, l->level, l->ms, l->mod, l->text};
+    a.line(a.user, &m);
+}
+uint64_t HostLogRead(uint64_t after, void (*line)(void*, const hsui::LogLine*), void* user) {
+    if (!g_core || !g_core->LogRead) return 0;
+    if (!line) return g_core->LogRead(after, nullptr, nullptr);
+    LogAdapt a = {line, user};
+    return g_core->LogRead(after, LogAdaptLine, &a);
 }
 
-}  // namespace
+}  // namespace hsmlui
+
+using namespace hsmlui;
 
 extern "C" void HsmlImAssert(const char* expr, const char* file, int line) {
     static const char* seenF[32]; static int seenL[32], seen;
@@ -663,7 +688,7 @@ extern "C" __declspec(dllexport) PFN_vkVoidFunction VKAPI_CALL HsmlUiGetDevicePr
 extern "C" __declspec(dllexport) PFN_vkVoidFunction VKAPI_CALL HsmlUiGetInstanceProcAddr(VkInstance i, const char* n) {
     F(vkGetInstanceProcAddr, HsmlUiGetInstanceProcAddr); F(vkGetDeviceProcAddr, HsmlUiGetDeviceProcAddr);
     F(vkCreateInstance, L_CreateInstance); F(vkDestroyInstance, L_DestroyInstance); F(vkCreateDevice, L_CreateDevice);
-    F(vkCreateWin32SurfaceKHR, L_CreateWin32SurfaceKHR);
+    if (PFN_vkVoidFunction f = OsInstanceFn(n)) return f;   // (Windows: vkCreateWin32SurfaceKHR)
     if (PFN_vkVoidFunction f = DeviceFn(n)) return f;
 #undef F
     return g.gipa ? g.gipa(i, n) : nullptr;
@@ -684,25 +709,27 @@ extern "C" __declspec(dllexport) int HsmlUiStart(const HsmlApi* api) {
     InitializeCriticalSection(&g_cs);
     InitializeCriticalSection(&g_padCs);
     char dir[MAX_PATH], off[MAX_PATH];
-    snprintf(dir, sizeof dir, "%s\\hsml", api->gameDir);
-    snprintf(off, sizeof off, "%s\\no-ui.txt", dir);   // safety switch: keeps the layer out
+    snprintf(dir, sizeof dir, "%s" UI_SEP "hsml", api->gameDir);
+    snprintf(off, sizeof off, "%s" UI_SEP "no-ui.txt", dir);   // safety switch: keeps the layer out
     if (GetFileAttributesA(off) != INVALID_FILE_ATTRIBUTES) { UiLog("off (%s)", off); return 0; }
     hsui::Host host{};
-    host.pc = true; host.Log = HostLog; host.Save = SaveSettings; host.KeyName = KeyName; host.CaptureKey = HostCapture; host.Capturing = HostCapturing; host.Image = HostImage; host.ImageCount = HostImageCount; host.OnOff = HostOnOff; host.OpenUrl = HostOpenUrl;
+    host.pc = true; host.Log = HostLog; host.Save = SaveSettings; host.KeyName = OsKeyName; host.CaptureKey = HostCapture; host.Capturing = HostCapturing; host.Image = HostImage; host.ImageCount = HostImageCount; host.OnOff = HostOnOff; host.OpenUrl = OsOpenUrl;
+    host.LogRead = g_core ? HostLogRead : nullptr;   // (HsmlUiCore came first; an older core has no ring: the Log page says so)
+    host.CopyText = OsCopyText; host.ShowLogFile = OsShowLogFile; host.OpenFolder = OsOpenFolder;
+    {   // Sharp text: Windows' own Segoe UI (Linux: a system sans font)
+        OsFont();
+        host.sharpText = g_fontPath[0] != 0;
+    }
     hsui::Init(host, api->release ? api->release : "?", api->port ? api->port : "?");
-    snprintf(g_settingsPath, sizeof g_settingsPath, "%s\\hsml.txt", dir);
+    snprintf(g_settingsPath, sizeof g_settingsPath, "%s" UI_SEP "hsml.txt", dir);
     char text[4096];
     if (ReadText(g_settingsPath, text, sizeof text)) hsui::SettingsParse(text);
 
     char dll[MAX_PATH], json[MAX_PATH];
-    HMODULE self = nullptr;
-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCSTR>(&HsmlUiStart), &self);
-    GetModuleFileNameA(self, dll, MAX_PATH);
-    snprintf(json, sizeof json, "%s\\hsml_menu_layer.json", dir);
-    char esc[2 * MAX_PATH]; int k = 0;
-    for (const char* p = dll; *p && k < 2 * MAX_PATH - 2; p++) { if (*p == '\\') esc[k++] = '\\'; esc[k++] = *p; }
-    esc[k] = 0;
+    OsSelfPath(dll, MAX_PATH);
+    snprintf(json, sizeof json, "%s" UI_SEP "hsml_menu_layer.json", dir);
+    char esc[2 * MAX_PATH];
+    OsJsonPath(dll, esc, sizeof esc);
     if (FILE* f = fopen(json, "wb")) {
         fprintf(f, "{\n  \"file_format_version\": \"1.2.0\",\n  \"layer\": {\n    \"name\": \"" LAYER_NAME "\",\n"
                    "    \"type\": \"GLOBAL\",\n    \"library_path\": \"%s\",\n    \"api_version\": \"1.3.0\",\n"
@@ -711,16 +738,7 @@ extern "C" __declspec(dllexport) int HsmlUiStart(const HsmlApi* api) {
                    "      \"vkGetInstanceProcAddr\": \"HsmlUiGetInstanceProcAddr\",\n      \"vkGetDeviceProcAddr\": \"HsmlUiGetDeviceProcAddr\"\n    }\n  }\n}\n", esc);
         fclose(f);
     } else { UiLog("could not write %s: no menu", json); return 0; }
-    // appended: a mod's own layer stays. Path lists take ';', the enable filter ','
-    auto add = [](const char* var, const char* val, char sep) {
-        char old[4096]; DWORD n = GetEnvironmentVariableA(var, old, sizeof old);
-        char nv[4096 + MAX_PATH];
-        if (n && n < sizeof old) snprintf(nv, sizeof nv, "%s%c%s", old, sep, val); else snprintf(nv, sizeof nv, "%s", val);
-        SetEnvironmentVariableA(var, nv);
-    };
-    add("VK_ADD_LAYER_PATH", dir, ';');
-    add("VK_INSTANCE_LAYERS", LAYER_NAME, ';');
-    add("VK_LOADER_LAYERS_ENABLE", LAYER_NAME, ',');
+    OsLayerEnv(dir, LAYER_NAME);   // (appended: a mod's own layer stays)
 
     void* det[5] = {reinterpret_cast<void*>(D_npad<0>), reinterpret_cast<void*>(D_npad<1>), reinterpret_cast<void*>(D_npad<2>),
                     reinterpret_cast<void*>(D_npad<3>), reinterpret_cast<void*>(D_npad<4>)};
@@ -732,17 +750,23 @@ extern "C" __declspec(dllexport) int HsmlUiStart(const HsmlApi* api) {
     g_take = api->HostSym ? reinterpret_cast<MouseTakeFn>(api->HostSym("hos_mouse_take")) : nullptr;
     if (mc && g_take && api->HookHost) o_mcam = reinterpret_cast<MouseCamFn>(api->HookHost("hsml-ui", mc, reinterpret_cast<void*>(D_mcam)));
     UiLog("mouse over the menu: %s", o_mcam ? "its moves turn no camera (the port's mouse camera is hooked)" : "the port's mouse camera was not found: moving it over the menu may still turn the camera");
-    char kn[64]; KeyName(hsui::g_set.openKey, kn, sizeof kn);
+    OsStart(api);   // (Linux: the keyboard and mouse, from the port's event calls)
+    char kn[64]; OsKeyName(hsui::g_set.openKey, kn, sizeof kn);
     char pg[96]; hsui::OpenGestureText(pg, sizeof pg);
     UiLog("menu ready: layer manifest %s, %d of 5 pad reads hooked%s; open key %s, pad %s, size %d %%", json, nm,
           nm < 5 ? " (pads may not work the menu, the game may still see buttons while it is open)" : "", hsui::g_set.openKey ? kn : "none", pg, hsui::g_set.menuSize);
     return 1;
 }
-extern "C" __declspec(dllexport) void HsmlUiMod(const char* folder, const char* dir, int state) {
+// The core's side (loader/core_ui.h), before HsmlUiStart
+extern "C" __declspec(dllexport) void HsmlUiCore(const HsmlCoreUi* core) { g_core = core && core->size >= sizeof(HsmlCoreUi) ? core : nullptr; }
+// A mod as the core finds it (loader/core_ui.h): HsmlUiModStatus from HSML 2.1 on, with the reason a mod did not load;
+// HsmlUiMod for the cores before it
+extern "C" __declspec(dllexport) void HsmlUiModStatus(const char* folder, const char* dir, int state, const char* reason) {
     char path[MAX_PATH], text[4096];
-    snprintf(path, sizeof path, "%s\\mod.txt", dir);
-    hsui::ModSeen(folder, dir, ReadText(path, text, sizeof text) ? text : nullptr, state);
+    snprintf(path, sizeof path, "%s" UI_SEP "mod.txt", dir);
+    hsui::ModSeen(folder, dir, ReadText(path, text, sizeof text) ? text : nullptr, state, reason);
 }
+extern "C" __declspec(dllexport) void HsmlUiMod(const char* folder, const char* dir, int state) { HsmlUiModStatus(folder, dir, state, nullptr); }
 extern "C" __declspec(dllexport) int HsmlUiRegister(const char* folder, const char* mod, const HsmlMenuPage* page) {
     return hsui::Register(folder, mod, page);
 }
@@ -757,4 +781,5 @@ extern "C" __declspec(dllexport) void HsmlUiOpenPage(const char* mod) {
     hsui::OpenPage(mod);
 }
 extern "C" __declspec(dllexport) int HsmlUiIsOpen(void) { return g_open != 0; }
-extern "C" __declspec(dllexport) int HsmlUiTakesPad(void) { return g_open != 0 && !hsui::g_set.passInput; }
+// (not while the keyboard or mouse plays: the pad states are the game's then, and a mod's own buttons with them)
+extern "C" __declspec(dllexport) int HsmlUiTakesPad(void) { return g_open != 0 && !hsui::g_set.passInput && !KbmPlays() && !hsui::Folded(); }
