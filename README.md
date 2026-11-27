@@ -7,7 +7,7 @@ HSML is the mod loader and in-game Mod Menu I use for my mods of The Legend of Z
 
 | | |
 |---|---|
-| Version | 2.1.0 (API version 4, Switch menu version 4) |
+| Version | 2.1.1 (API version 4, Switch menu version 4) |
 | Runs on | Windows, Linux, Switch / emulator |
 | Game | OoT (Switch 2) 1.1.1, title 0400486024DEC000 |
 | Download | [GameBanana](https://gamebanana.com/mods/741559) |
@@ -17,16 +17,18 @@ HSML is the mod loader and in-game Mod Menu I use for my mods of The Legend of Z
 
 ## Tested
 
-HSML 2.1.0 with two mods, 2026-11-26. Linux: in WSL with a software renderer.
+HSML 2.1.0 with two mods, 2026-11-26; Hookshot v3.0.2 2026-11-27. Linux: in WSL with a software renderer.
 
 | System | Port / emulator | Version | Mods load | Menu opens | Menu in a save |
 |---|---|---|---|---|---|
+| Windows | Hookshot | v3.0.2 | yes | yes | yes |
 | Windows | Hookshot | v2.3.2 | yes | yes | yes |
 | Windows | Triforce | v0.8.3 | yes | yes | yes |
 | Windows | ReLink | v0.7.9.4 | yes | yes | yes |
 | Windows | Longshot | v3.2.0 | yes | yes | yes |
 | Windows | Fritchii | v6.5 | yes | yes | yes |
 | Windows | Lichii | build-410 | yes | yes | yes |
+| Linux | Hookshot | v3.0.2 | yes | yes | not yet |
 | Linux | Hookshot | v2.3.2 | yes | yes | not yet |
 | Linux | Triforce | v0.8.3 | yes | yes | not yet |
 | Linux | Longshot | v3.2.0 | yes | yes | not yet |
@@ -225,8 +227,10 @@ requires = hsml 2.1
    the menu `hsml\hsml-ui.dll`, reads every mod's `mod.txt`, sorts the mods (dependencies first, then folder name) and
    loads each DLL. It calls the mod's `HsmlInit`; the mod places its hooks and registers its menu page there.
 4. After the last `HsmlInit` the core refuses further hooks and the exe's own start-up code runs.
-5. The menu is a Vulkan layer that draws Dear ImGui over the game's picture. Each mod draws its page with its own
-   Dear ImGui copy into the menu's context.
+5. The menu draws Dear ImGui over the game's picture. It sits in the process between the port and the Vulkan loader
+   (`vulkan-1.dll`'s `vkGetInstanceProcAddr`, taken before the port loads it), not in the environment, so it also
+   works when the game runs as administrator (2.1.1). Each mod draws its page with its own Dear ImGui copy into the
+   menu's context.
 6. Where the entry point can't be patched, the core starts inside `DllMain`; `hsml.log` says which path ran.
 
 The port's files stay untouched.
@@ -298,7 +302,7 @@ curl -L -o vendor/stb_image.h https://raw.githubusercontent.com/nothings/stb/mas
 sh build.sh                  # out/: mfplat.dll, hsml.dll, hsml-ui.dll, hsml-example.dll, ui_preview.exe
 sh build.sh test all         # offline: how many f_ functions HSML can hook in a port's exe
 sh build.sh ui-check         # offline: the menu at 8 sizes, layout and pad checks
-python release/pack.py       # release/hsml-windows-v2.1.0.zip and release/hsml-mod-menu-switch-v2.1.0.zip
+python release/pack.py       # release/hsml-windows-v2.1.1.zip and release/hsml-mod-menu-switch-v2.1.1.zip
 
 # Switch (Git Bash)
 sh switch/host/build.sh      # out/switch/HSML/exefs/subsdk3
@@ -308,7 +312,7 @@ sh example/switch/build.sh   # out/switch/HSML Example/exefs/subsdk4
 sh build.sh linux            # out/linux/hsml/ (stage 0, core, hsml-start.sh, libhsml-ui.so), out/linux/hsml-example.so
 sh build.sh linux ui-check   # offline: the Linux menu at 8 sizes
 sh build.sh linux ui-test    # offline: the Linux menu's input in a stand-in port
-python release/pack.py linux # release/hsml-linux-v2.1.0.zip
+python release/pack.py linux # release/hsml-linux-v2.1.1.zip
 ```
 
 Every check and what it proves: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).

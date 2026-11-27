@@ -2,7 +2,8 @@
 //   ui_vk.cpp     what is the same on both systems: the Vulkan layer (instance, device, swapchain, present, textures),
 //                 the pads, the mouse camera, the settings file, the exports for the core and the Vulkan loader
 //   ui_win.cpp    Windows: the game window's WndProc (keys, mouse, the open key), the Win32 surface, key names, the
-//                 clipboard, Explorer and the browser, Segoe UI, the layer's environment
+//                 clipboard, Explorer and the browser, Segoe UI, the layer's entry in the process (2.1.1: no layer
+//                 environment on Windows)
 //   ui_linux.cpp  Linux: the port's own SDL event calls (hos_sdl_wait_event / hos_sdl_poll_event) in place of the
 //                 WndProc, its key table, SDL's clipboard, xdg-open, a system font, the layer's environment
 // This header is what they share (not part of any API). ui_vk.cpp's code is ui.cpp's as it was (2.1 Phase 7b): on
@@ -89,6 +90,15 @@ struct LayerState {
     VkQueue curQ; VkSampler samp; VkPhysicalDeviceMemoryProperties mem;
 };
 extern LayerState g;
+// Windows: the Vulkan loader's own vkGetInstanceProcAddr / vkGetDeviceProcAddr, called by the layer's entry points in
+// place of a next layer's (set by OsVulkan before the port runs). 0 on Linux (a real layer)
+extern PFN_vkGetInstanceProcAddr g_belowGipa;
+extern PFN_vkGetDeviceProcAddr g_belowGdpa;
+#ifdef _WIN32
+// ui_vk.cpp: what the port gets for vulkan-1.dll's vkGetInstanceProcAddr / vkGetDeviceProcAddr
+PFN_vkVoidFunction VKAPI_CALL InGetInstanceProcAddr(VkInstance i, const char* name);
+PFN_vkVoidFunction VKAPI_CALL InGetDeviceProcAddr(VkDevice dv, const char* name);
+#endif
 
 // ---- each OS file (ui_win.cpp / ui_linux.cpp), called by ui_vk.cpp where ui.cpp did that work itself ----
 bool OsMouseHeld();                              // a mouse button is down (game thread; MouseClicksMenu)
@@ -101,9 +111,15 @@ void OsImguiShutdown();                          // the device goes (under Lock)
 void OsSwapchain(const VkSwapchainCreateInfoKHR* ci);   // the port's swapchain was made (Windows: its window is hooked)
 PFN_vkVoidFunction OsInstanceFn(const char* name);      // an instance function the OS file hooks (Win32 surface), else 0
 void OsFont();                                   // g_fontPath / g_fontName: the font for Sharp text, "" when none
-bool OsSelfPath(char* out, int cap);             // this DLL / .so (the layer manifest's library_path)
+#ifdef _WIN32
+// The layer's entry points put in the process above the Vulkan loader (sets g_belowGipa / g_belowGdpa); false: no menu
+// (it logged why). where: for the "menu ready" line. dir: <game>\hsml
+bool OsVulkan(const char* dir, char* where, int cap);
+#else
+bool OsSelfPath(char* out, int cap);             // this .so (the layer manifest's library_path)
 void OsJsonPath(const char* path, char* out, int cap);  // a path as a JSON string's content
 void OsLayerEnv(const char* dir, const char* layer);    // the Vulkan loader pointed at the manifest in dir
+#endif
 void OsStart(const HsmlApi* api);                // the rest of HsmlUiStart (Linux: the input hooks)
 bool OsOpenUrl(const char* url);                 // Host::OpenUrl (an http(s) address, checked)
 bool OsCopyText(const char* text);               // Host::CopyText

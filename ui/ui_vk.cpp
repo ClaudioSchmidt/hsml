@@ -1,10 +1,13 @@
 // hsml-ui.dll / libhsml-ui.so: the PC host of the shared menu (menu.cpp), its part that is the same on Windows and Linux
 // (ui_host.hpp says how the host is split; ui_win.cpp and ui_linux.cpp are the rest). <game>\hsml\hsml-ui.dll (Linux:
 // <game>/hsml/libhsml-ui.so), loaded by the core before the mods.
-// The DLL is also a Vulkan layer (as Immersive First Person's overlay, which this file comes from): HsmlUiStart
-// writes a layer manifest into <game>\hsml and points the Vulkan loader at it through the process environment, before
-// the port creates its instance. While the menu is open the layer draws Dear ImGui onto each swapchain image right
-// before present (one render pass, load op LOAD). Closed: present passes through untouched, unless a mod has something
+// Linux: the .so is also a Vulkan layer (as Immersive First Person's overlay, which this file comes from): HsmlUiStart
+// writes a layer manifest into <game>/hsml and points the Vulkan loader at it through the process environment, before
+// the port creates its instance. Windows (2.1.1): no layer; the same entry points sit in the process above the Vulkan
+// loader (ui_win.cpp OsVulkan: vulkan-1.dll's vkGetInstanceProcAddr and vkGetDeviceProcAddr lead to InGetInstanceProcAddr
+// and InGetDeviceProcAddr below), since the loader ignores the layer variables in a game run as administrator. While
+// the menu is open the layer draws Dear ImGui onto each swapchain image right before present (one render pass, load op
+// LOAD). Closed: present passes through untouched, unless a mod has something
 // to draw on the game's picture (HsmlMenuPage::Overlay, a crosshair): then only that is drawn.
 // Input: the game window's mouse and keyboard (Windows: subclassed WndProc; Linux: the port's SDL event calls; the open
 // key toggles the menu) and the game's pads: the menu hooks the pad reads itself (GetNpadStates' forwarders), takes
@@ -203,6 +206,10 @@ void D_mcam(u64 cam) {
 
 // ---- dispatch (one instance, one device: the port's) ----
 LayerState g;
+// Windows (ui_win.cpp OsVulkan): the Vulkan loader's own vkGetInstanceProcAddr / vkGetDeviceProcAddr, which the entry
+// points below call instead of a next layer's. 0 on Linux: a layer, the next one comes from the loader's chain
+PFN_vkGetInstanceProcAddr g_belowGipa;
+PFN_vkGetDeviceProcAddr g_belowGdpa;
 
 #define DFN(n) PFN_##n n
 struct {
@@ -531,12 +538,15 @@ void FreeTextures() {
 
 // ---- layer entry points ----
 VKAPI_ATTR VkResult VKAPI_CALL L_CreateInstance(const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* a, VkInstance* out) {
-    auto* li = reinterpret_cast<VkLayerInstanceCreateInfo*>(const_cast<void*>(ci->pNext));
-    while (li && !(li->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO && li->function == VK_LAYER_LINK_INFO))
-        li = reinterpret_cast<VkLayerInstanceCreateInfo*>(const_cast<void*>(li->pNext));
-    if (!li) return VK_ERROR_INITIALIZATION_FAILED;
-    PFN_vkGetInstanceProcAddr gipa = li->u.pLayerInfo->pfnNextGetInstanceProcAddr;
-    li->u.pLayerInfo = li->u.pLayerInfo->pNext;
+    PFN_vkGetInstanceProcAddr gipa = g_belowGipa;   // (Windows: the loader itself, below us)
+    if (!gipa) {   // a layer: the next one, from the loader's chain
+        auto* li = reinterpret_cast<VkLayerInstanceCreateInfo*>(const_cast<void*>(ci->pNext));
+        while (li && !(li->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO && li->function == VK_LAYER_LINK_INFO))
+            li = reinterpret_cast<VkLayerInstanceCreateInfo*>(const_cast<void*>(li->pNext));
+        if (!li) return VK_ERROR_INITIALIZATION_FAILED;
+        gipa = li->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+        li->u.pLayerInfo = li->u.pLayerInfo->pNext;
+    }
     auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
     VkResult r = create(ci, a, out);
     if (r != VK_SUCCESS) return r;
@@ -554,13 +564,17 @@ VKAPI_ATTR void VKAPI_CALL L_DestroyInstance(VkInstance i, const VkAllocationCal
     if (f) f(i, a);
 }
 VKAPI_ATTR VkResult VKAPI_CALL L_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* a, VkDevice* out) {
-    auto* li = reinterpret_cast<VkLayerDeviceCreateInfo*>(const_cast<void*>(ci->pNext));
-    while (li && !(li->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && li->function == VK_LAYER_LINK_INFO))
-        li = reinterpret_cast<VkLayerDeviceCreateInfo*>(const_cast<void*>(li->pNext));
-    if (!li) return VK_ERROR_INITIALIZATION_FAILED;
-    PFN_vkGetInstanceProcAddr gipa = li->u.pLayerInfo->pfnNextGetInstanceProcAddr;
-    PFN_vkGetDeviceProcAddr gdpa = li->u.pLayerInfo->pfnNextGetDeviceProcAddr;
-    li->u.pLayerInfo = li->u.pLayerInfo->pNext;
+    PFN_vkGetInstanceProcAddr gipa = g_belowGipa;   // (Windows: the loader itself, below us)
+    PFN_vkGetDeviceProcAddr gdpa = g_belowGdpa;
+    if (!gipa) {   // a layer: the next one, from the loader's chain
+        auto* li = reinterpret_cast<VkLayerDeviceCreateInfo*>(const_cast<void*>(ci->pNext));
+        while (li && !(li->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && li->function == VK_LAYER_LINK_INFO))
+            li = reinterpret_cast<VkLayerDeviceCreateInfo*>(const_cast<void*>(li->pNext));
+        if (!li) return VK_ERROR_INITIALIZATION_FAILED;
+        gipa = li->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+        gdpa = li->u.pLayerInfo->pfnNextGetDeviceProcAddr;
+        li->u.pLayerInfo = li->u.pLayerInfo->pNext;
+    }
     auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(g.inst, "vkCreateDevice"));
     VkResult r = create(pd, ci, a, out);
     if (r != VK_SUCCESS) return r;
@@ -644,6 +658,30 @@ PFN_vkVoidFunction DeviceFn(const char* n) {
     return nullptr;
 }
 
+#ifdef _WIN32
+// ---- Windows: the entry points above the Vulkan loader (ui_win.cpp OsVulkan hands these out for vulkan-1.dll's own) ----
+// A name the loader answers gets HSML's function where the layer had one (the same L_ functions), else the loader's.
+// One the loader does not answer (an extension not enabled, an instance name asked without an instance) stays 0, as without
+// HSML. Called by any thread at any time: they read only what OsVulkan set before the port ran
+PFN_vkVoidFunction VKAPI_CALL InGetDeviceProcAddr(VkDevice dv, const char* n) {
+    PFN_vkVoidFunction f = g_belowGdpa(dv, n);
+    if (!f || !n) return f;
+    if (!strcmp(n, "vkGetDeviceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(InGetDeviceProcAddr);
+    if (!dv || dv != g.dev) return f;   // (only the device the menu draws on: another one, on another GPU too, keeps the loader's)
+    if (PFN_vkVoidFunction w = DeviceFn(n)) return w;
+    return f;
+}
+PFN_vkVoidFunction VKAPI_CALL InGetInstanceProcAddr(VkInstance i, const char* n) {
+    PFN_vkVoidFunction f = g_belowGipa(i, n);
+    if (!f || !n) return f;
+    F(vkGetInstanceProcAddr, InGetInstanceProcAddr); F(vkGetDeviceProcAddr, InGetDeviceProcAddr);   // (F: DeviceFn's)
+    F(vkCreateInstance, L_CreateInstance); F(vkDestroyInstance, L_DestroyInstance); F(vkCreateDevice, L_CreateDevice);
+    if (PFN_vkVoidFunction w = OsInstanceFn(n)) return w;   // (vkCreateWin32SurfaceKHR)
+    if (PFN_vkVoidFunction w = DeviceFn(n)) return w;
+    return f;
+}
+#endif
+
 void HostLog(const char* t) { UiLog("%s", t); }
 // <game>\hsml\onoff.txt: read and carried out by the core at the next start (loader/core.cpp ApplyOnOff)
 void HostOnOff(const char* text) {
@@ -694,6 +732,9 @@ extern "C" __declspec(dllexport) PFN_vkVoidFunction VKAPI_CALL HsmlUiGetInstance
     return g.gipa ? g.gipa(i, n) : nullptr;
 }
 extern "C" __declspec(dllexport) VkResult VKAPI_CALL HsmlUiNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* v) {
+    // (Windows: HSML is above the loader already. A layer manifest some other way still named, from an older HSML: the
+    // loader leaves the layer out, so the menu is not drawn twice)
+    if (g_belowGipa) return VK_ERROR_INITIALIZATION_FAILED;
     if (v->loaderLayerInterfaceVersion > 2) v->loaderLayerInterfaceVersion = 2;
     v->pfnGetInstanceProcAddr = HsmlUiGetInstanceProcAddr;
     v->pfnGetDeviceProcAddr = HsmlUiGetDeviceProcAddr;
@@ -725,6 +766,10 @@ extern "C" __declspec(dllexport) int HsmlUiStart(const HsmlApi* api) {
     char text[4096];
     if (ReadText(g_settingsPath, text, sizeof text)) hsui::SettingsParse(text);
 
+    char where[2 * MAX_PATH];
+#ifdef _WIN32
+    if (!OsVulkan(dir, where, sizeof where)) return 0;   // (it logs why)
+#else
     char dll[MAX_PATH], json[MAX_PATH];
     OsSelfPath(dll, MAX_PATH);
     snprintf(json, sizeof json, "%s" UI_SEP "hsml_menu_layer.json", dir);
@@ -739,6 +784,8 @@ extern "C" __declspec(dllexport) int HsmlUiStart(const HsmlApi* api) {
         fclose(f);
     } else { UiLog("could not write %s: no menu", json); return 0; }
     OsLayerEnv(dir, LAYER_NAME);   // (appended: a mod's own layer stays)
+    snprintf(where, sizeof where, "layer manifest %s", json);
+#endif
 
     void* det[5] = {reinterpret_cast<void*>(D_npad<0>), reinterpret_cast<void*>(D_npad<1>), reinterpret_cast<void*>(D_npad<2>),
                     reinterpret_cast<void*>(D_npad<3>), reinterpret_cast<void*>(D_npad<4>)};
@@ -753,7 +800,7 @@ extern "C" __declspec(dllexport) int HsmlUiStart(const HsmlApi* api) {
     OsStart(api);   // (Linux: the keyboard and mouse, from the port's event calls)
     char kn[64]; OsKeyName(hsui::g_set.openKey, kn, sizeof kn);
     char pg[96]; hsui::OpenGestureText(pg, sizeof pg);
-    UiLog("menu ready: layer manifest %s, %d of 5 pad reads hooked%s; open key %s, pad %s, size %d %%", json, nm,
+    UiLog("menu ready: %s, %d of 5 pad reads hooked%s; open key %s, pad %s, size %d %%", where, nm,
           nm < 5 ? " (pads may not work the menu, the game may still see buttons while it is open)" : "", hsui::g_set.openKey ? kn : "none", pg, hsui::g_set.menuSize);
     return 1;
 }

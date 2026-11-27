@@ -1,7 +1,7 @@
 // hsml-ui.dll, its Windows part (ui_host.hpp says how the host is split): the game window's WndProc (the open key, the
 // mouse and keyboard for ImGui while the menu is open), the Win32 surface the port makes (which window is the game's),
-// key names, the clipboard, Explorer and the browser, Segoe UI and the layer's environment. The code is ui.cpp's as it
-// was before the split (HSML 2.1 Phase 7b), moved here unchanged.
+// key names, the clipboard, Explorer and the browser, Segoe UI and (2.1.1) the layer's entry in the process, OsVulkan.
+// The rest is ui.cpp's as it was before the split (HSML 2.1 Phase 7b), moved here unchanged.
 #include "ui_host.hpp"
 #include "imgui_impl_win32.h"
 
@@ -161,28 +161,98 @@ void OsFont() {
     if (g_fontPath[0] && GetFileAttributesA(g_fontPath) == INVALID_FILE_ATTRIBUTES) g_fontPath[0] = 0;
     g_fontName = "Segoe UI";
 }
-bool OsSelfPath(char* out, int cap) {
-    HMODULE self = nullptr;
-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCSTR>(&OsSelfPath), &self);
-    return GetModuleFileNameA(self, out, static_cast<DWORD>(cap)) != 0;
+// ---- Vulkan: the layer's entry points in the process, above the Vulkan loader (2.1.1) ----
+// Up to 2.1.0 the menu was a Vulkan layer announced through the environment (VK_ADD_LAYER_PATH, VK_INSTANCE_LAYERS,
+// VK_LOADER_LAYERS_ENABLE, a manifest in <game>\hsml). The loader ignores those in a process with elevated rights (the
+// game run as administrator), and a policy or launcher can clear or disable them: then no menu. Every port loads the
+// loader itself (LoadLibraryExA("vulkan-1.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32), from its exe or its renderer DLL:
+// none imports it) and takes vkGetInstanceProcAddr with GetProcAddress, every other function through it. HSML runs
+// before that: it loads the same vulkan-1.dll and points the export table's vkGetInstanceProcAddr and
+// vkGetDeviceProcAddr at its own (InGetInstanceProcAddr / InGetDeviceProcAddr, ui_vk.cpp). An export is a 32-bit
+// offset from the DLL's base, so each goes through a jump in a page HSML takes within 2 GB above the DLL. Every
+// GetProcAddress from then on gets HSML's: the port, its renderer DLL, SDL, wgpu. The loader's code is not touched; its
+// own calls and the layers below it (Steam, RTSS, OBS) stay as they are, and the menu is drawn above them.
+
+// the slot of an export in m's export table (its offset from m's base); 0: none, or a forwarder
+static DWORD* ExportSlot(HMODULE m, const char* name) {
+    BYTE* b = reinterpret_cast<BYTE*>(m);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(b);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(b + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return nullptr;
+    const IMAGE_DATA_DIRECTORY& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dd.VirtualAddress || !dd.Size) return nullptr;
+    auto* ex = reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(b + dd.VirtualAddress);
+    auto* names = reinterpret_cast<DWORD*>(b + ex->AddressOfNames);
+    auto* ords = reinterpret_cast<WORD*>(b + ex->AddressOfNameOrdinals);
+    auto* fns = reinterpret_cast<DWORD*>(b + ex->AddressOfFunctions);
+    for (DWORD i = 0; i < ex->NumberOfNames; i++) {
+        if (strcmp(reinterpret_cast<const char*>(b + names[i]), name)) continue;
+        if (ords[i] >= ex->NumberOfFunctions) return nullptr;
+        DWORD* slot = &fns[ords[i]];
+        if (!*slot || (*slot >= dd.VirtualAddress && *slot < dd.VirtualAddress + dd.Size)) return nullptr;   // (a forwarder)
+        return slot;
+    }
+    return nullptr;
 }
-void OsJsonPath(const char* dll, char* esc, int cap) {
-    int k = 0;
-    for (const char* p = dll; *p && k < cap - 2; p++) { if (*p == '\\') esc[k++] = '\\'; esc[k++] = *p; }
-    esc[k] = 0;
-}
-// appended: a mod's own layer stays. Path lists take ';', the enable filter ','
-void OsLayerEnv(const char* dir, const char* layer) {
-    auto add = [](const char* var, const char* val, char sep) {
-        char old[4096]; DWORD n = GetEnvironmentVariableA(var, old, sizeof old);
-        char nv[4096 + MAX_PATH];
-        if (n && n < sizeof old) snprintf(nv, sizeof nv, "%s%c%s", old, sep, val); else snprintf(nv, sizeof nv, "%s", val);
-        SetEnvironmentVariableA(var, nv);
-    };
-    add("VK_ADD_LAYER_PATH", dir, ';');
-    add("VK_INSTANCE_LAYERS", layer, ';');
-    add("VK_LOADER_LAYERS_ENABLE", layer, ',');
+bool OsVulkan(const char* dir, char* where, int cap) {
+    // (an older HSML's manifest: nothing points at it any more)
+    char json[MAX_PATH];
+    snprintf(json, sizeof json, "%s\\hsml_menu_layer.json", dir);
+    DeleteFileA(json);
+    HMODULE m = LoadLibraryExA("vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);   // (as the ports load it)
+    if (!m) { UiLog("no menu: vulkan-1.dll could not be loaded from System32 (error %lu): is Vulkan installed?", GetLastError()); return false; }
+    char path[MAX_PATH];
+    if (!GetModuleFileNameA(m, path, sizeof path)) snprintf(path, sizeof path, "vulkan-1.dll");
+    DWORD* sGipa = ExportSlot(m, "vkGetInstanceProcAddr");
+    DWORD* sGdpa = ExportSlot(m, "vkGetDeviceProcAddr");
+    if (!sGipa || !sGdpa) { UiLog("no menu: %s exports no vkGetInstanceProcAddr / vkGetDeviceProcAddr HSML can take", path); return false; }
+    uintptr_t base = reinterpret_cast<uintptr_t>(m);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(m)->e_lfanew);
+    // the jumps: one page above the DLL, within 2 GB of its base (an export's offset is 32 bits)
+    BYTE* page = nullptr;
+    for (uintptr_t at = (base + nt->OptionalHeader.SizeOfImage + 0xffff) & ~static_cast<uintptr_t>(0xffff);
+         !page && at < base + 0x7fff0000u; at += 0x10000) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &mi, sizeof mi)) break;
+        if (mi.State != MEM_FREE) {   // (to the end of what is there, on a 64 KB step)
+            uintptr_t next = (reinterpret_cast<uintptr_t>(mi.BaseAddress) + mi.RegionSize + 0xffff) & ~static_cast<uintptr_t>(0xffff);
+            at = (next > at ? next : at + 0x10000) - 0x10000;
+            continue;
+        }
+        page = static_cast<BYTE*>(VirtualAlloc(reinterpret_cast<void*>(at), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    }
+    if (!page) { UiLog("no menu: no free memory within 2 GB above %s", path); return false; }
+    g_belowGipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(base + *sGipa);   // (the loader's own, before the slots change)
+    g_belowGdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(base + *sGdpa);
+    g.gipa = g_belowGipa;   // (until the port's instance: the Win32 surface, the instance functions)
+    g.gdpa = g_belowGdpa;   // (a device HSML does not draw on still gets its functions)
+    const void* to[2] = {reinterpret_cast<const void*>(InGetInstanceProcAddr), reinterpret_cast<const void*>(InGetDeviceProcAddr)};
+    for (int k = 0; k < 2; k++) {   // jmp qword [rip + 0]; the address
+        BYTE* j = page + 16 * k;
+        j[0] = 0xFF; j[1] = 0x25; memset(j + 2, 0, 4);
+        memcpy(j + 6, &to[k], 8);
+    }
+    DWORD old;
+    VirtualProtect(page, 0x1000, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), page, 32);
+    // the two slots (start-up: no port code runs yet). One that can't be written: both as they were, no menu
+    DWORD* slots[2] = {sGipa, sGdpa};
+    DWORD was[2] = {*sGipa, *sGdpa};
+    for (int k = 0; k < 2; k++) {
+        DWORD prot;
+        if (!VirtualProtect(slots[k], sizeof(DWORD), PAGE_READWRITE, &prot)) {
+            UiLog("no menu: %s's export table could not be written (error %lu)", path, GetLastError());
+            if (k == 1 && VirtualProtect(slots[0], sizeof(DWORD), PAGE_READWRITE, &prot)) { *slots[0] = was[0]; VirtualProtect(slots[0], sizeof(DWORD), prot, &prot); }
+            g_belowGipa = nullptr; g_belowGdpa = nullptr; g.gipa = nullptr; g.gdpa = nullptr;
+            return false;
+        }
+        *slots[k] = static_cast<DWORD>(reinterpret_cast<uintptr_t>(page + 16 * k) - base);
+        VirtualProtect(slots[k], sizeof(DWORD), prot, &prot);
+    }
+    UiLog("Vulkan: %s's vkGetInstanceProcAddr and vkGetDeviceProcAddr lead to the menu (in the process, above the Vulkan loader: no layer, no environment variables)", path);
+    snprintf(where, static_cast<size_t>(cap), "Vulkan entry in the process (%s)", path);
+    return true;
 }
 void OsStart(const HsmlApi*) {}   // (the window is hooked when its swapchain is made: OsSwapchain)
 

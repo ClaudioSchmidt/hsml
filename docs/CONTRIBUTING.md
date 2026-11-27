@@ -34,7 +34,7 @@ python release/pack.py       # release/hsml-windows-v<V>.zip and hsml-mod-menu-s
 
 `sh build.sh` builds with `-Wall`; it should end with 0 warnings. exlaunch's Makefile breaks on a path with spaces, so
 the Switch scripts then build in the temp folder. `release/pack.py` (`pc` or `switch` for one zip) stops when a built
-file is missing or older than its sources, or when the Switch module's or `release/README.txt`'s version differs.
+file is missing or older than its sources, or when the Switch module's or `release/texts/README.txt`'s version differs.
 
 ## Offline checks
 

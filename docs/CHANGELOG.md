@@ -3,6 +3,33 @@
 Newest first. Spec tests (T1 to T21) are those of the HSML 2.1 spec; "Triforce" and "fritchii v6.1" are where a test
 ran.
 
+## 2.1.1
+
+- Fixed (Windows): the Mod Menu did not open when the game ran as administrator. The menu was a Vulkan layer
+  announced through the environment (`VK_ADD_LAYER_PATH`, `VK_INSTANCE_LAYERS`, `VK_LOADER_LAYERS_ENABLE`), which the
+  Vulkan loader ignores in an elevated process: `hsml.log` had `menu ready` but no `layer active`; the mods ran. Now
+  `hsml-ui.dll` loads `System32\vulkan-1.dll` itself at the start and points its exported `vkGetInstanceProcAddr` and
+  `vkGetDeviceProcAddr` at its own, which hand the port the menu's functions for the instance, device, swapchain and
+  present and the loader's for the rest: the same entry points as the layer, no manifest, no environment variables
+  (a loader policy or launcher that clears them no longer matters either). Layers below (Steam, RTSS, OBS) stay
+  under the menu. `hsml.log`: a `Vulkan: ... lead to the menu` line; `menu ready:` names the Vulkan entry instead
+  of the manifest; `layer active (instance, api X.Y)` and `window <hwnd> hooked` as before. An `hsml\hsml_menu_layer.json`
+  of 2.1.0 is deleted.
+- Linux unchanged (a layer through `VK_LAYER_PATH`, as in 2.1.0); the Switch module only carries the new version.
+
+### Tested
+
+2026-11-27, the 2.1.1 zips with Immersive Camera 0.11.0 and Ragdoll Button 1.2.0, hsml-ci (`<library>\windows\runs\`).
+
+| Test | Where | Result |
+|---|---|---|
+| Started normally (Medium integrity): every check of `run-tests` (start, both mods, `layer active`, save, menu in game, views, clean exit) | Hookshot v3.0.2, Hookshot v2.3.2, ReLink v0.7.9.4, Longshot v3.2.0, Longshot nightly-845 | pass (runs 1901, 1904, 1905, 1906, 1908) |
+| Started as administrator (High integrity) | Hookshot v3.0.2, Longshot v3.2.0 | pass: `layer active`, `window ... hooked`, the menu in game (runs 1902, 1903); 2.1.0 had no menu there |
+| Started normally | Triforce v0.8.3 | not run to the end: the port stops before Vulkan (its log's last line: `update: ... the latest release is v0.8.4`), with HSML 2.1.0 too (runs 1906, 1910, 1912) |
+| The Switch module | Fritchii v6.5 | pass (run 1909) |
+| The Vulkan entry without a game, elevated: instance, device, `vkGetDeviceProcAddr` per device, Win32 surface, swapchain made and made again, a second instance | offline (a scratch exe, not in the repo) | pass |
+| `build.sh`, `ui-check`, `test-start`, `test-deps`, `test-reloc`, `test-log`, `test all`; Linux `ui-check`, `ui-test`, `glibc`, `test-start`, `test-deps` | offline | pass: 0 warnings, 288405 of 295270 hookable |
+
 ## 2.1.0
 
 HSML is installed once per platform. On Switch it is its own module that hosts the Mod Menu and the log; mods built

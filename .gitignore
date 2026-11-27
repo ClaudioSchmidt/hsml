@@ -1,4 +1,4 @@
 out/
 __pycache__/
-release/*.zip
+release/**/*.zip
 vendor/
