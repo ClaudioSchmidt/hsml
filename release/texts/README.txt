@@ -32,6 +32,6 @@ Turn a mod off (PC): untick Enabled in its info, or rename its folder to start w
 
 LINKS
 Page:   https://gamebanana.com/mods/741559
-Source: https://github.com/ClaudioSchmidt/hsml (MIT, see LICENSE; SDK and example mods for authors)
+Source: https://github.com/ClaudioSchmidt/hsml (MIT-0, see LICENSE; SDK and example mods for authors)
 Switch module: built with exlaunch (https://github.com/shadowninja108/exlaunch, commit f9f4b0d; GPL-2.0, see
   LICENSE-exlaunch-GPL-2.0.txt). Its full source: https://github.com/ClaudioSchmidt/hsml, tag v2.1.2 (switch/host/).

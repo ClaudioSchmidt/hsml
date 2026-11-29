@@ -127,7 +127,7 @@ and freezes seen in the emulator:
 
 ## Licence
 
-HSML's source is MIT (`LICENSE`). Immersive Camera and Ragdoll Button are GPL-2.0. The Switch module is built with
+HSML's source is MIT-0 (`LICENSE`, MIT No Attribution: no credit needed). Immersive Camera and Ragdoll Button are GPL-2.0. The Switch module is built with
 exlaunch (GPL-2.0), which is not in this repo (`vendor/exlaunch`). Dear ImGui is MIT; the switch menu's screen path
 comes from Fast Travel (MIT, `switch/LICENSE-fast-travel-MIT.txt`). The Switch zip carries all four texts (exlaunch's
 as `LICENSE-exlaunch-GPL-2.0.txt`), and its `README.txt` names where the module's full source is (this repo's tag and

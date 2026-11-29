@@ -18,7 +18,7 @@ PC zip, extracted into the port's root folder:
 Switch zip: the folder HSML goes into the game's mod folder, beside the mods' folders:
   HSML\exefs\subsdk3  the HSML module (switch/host/)
   README.txt          the same release/texts/README.txt
-  LICENSE (HSML, MIT), LICENSE-imgui-MIT.txt (Dear ImGui is compiled in), LICENSE-fast-travel-MIT.txt (the menu's
+  LICENSE (HSML, MIT-0), LICENSE-imgui-MIT.txt (Dear ImGui is compiled in), LICENSE-fast-travel-MIT.txt (the menu's
   screen path, switch/modmenu_nx.inc), LICENSE-exlaunch-GPL-2.0.txt (the module is built with exlaunch, GPL-2.0: the
   mods' Switch zips carry the same text as their LICENSE; README.txt names where the module's full source is)
 2.0.2: no source in the zips; it is on GitHub (https://github.com/ClaudioSchmidt/hsml, tag v<version>).

@@ -35,5 +35,5 @@ whether HSML ran. The menu probably can't draw there; it then never opens and ne
 
 LINKS
 Page:   https://gamebanana.com/mods/741559
-Source: https://github.com/ClaudioSchmidt/hsml (MIT, see LICENSE; SDK and example mods for authors)
+Source: https://github.com/ClaudioSchmidt/hsml (MIT-0, see LICENSE; SDK and example mods for authors)
 The menu links Dear ImGui (MIT, LICENSE-imgui-MIT.txt) and stb_image (Sean Barrett, public domain).

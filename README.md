@@ -11,7 +11,7 @@ HSML is the mod loader and in-game Mod Menu I use for my mods of The Legend of Z
 | Runs on | Windows, Linux, Switch / emulator |
 | Game | OoT (Switch 2) 1.1.1, title 0400486024DEC000 |
 | Download | [GameBanana](https://gamebanana.com/mods/741559) |
-| License | MIT |
+| License | MIT-0 (MIT No Attribution) |
 | Mods using it | [Immersive Camera](https://github.com/ClaudioSchmidt/oot-immersive-camera), [Ragdoll Button](https://github.com/ClaudioSchmidt/oot-ragdoll-button) |
 | Write your own mod | [Write a mod](#write-a-mod), [docs/WRITING-A-MOD.md](docs/WRITING-A-MOD.md), [AGENTS.md](AGENTS.md) |
 
