@@ -3,6 +3,19 @@
 Newest first. Spec tests (T1 to T21) are those of the HSML 2.1 spec; "Triforce" and "fritchii v6.1" are where a test
 ran.
 
+## 2.1.2
+
+- Fixed (Windows): the Mod Menu did not open with NVIDIA Streamline (Triforce v0.8.5.1 with DLSS frame generation).
+  Streamline's interposer takes `vkCreateInstance` and `vkCreateDevice` from `vulkan-1.dll` with `GetProcAddress`,
+  not through `vkGetInstanceProcAddr`, so the menu never saw the instance, device or swapchain. `hsml-ui.dll` now
+  points those two exports at its own too; a loader without them as plain exports keeps the two slots as before.
+- Linux unchanged; the Switch module only carries the new version.
+
+### Tested
+
+2026-11-28_2210, hsml-ci: Hookshot v3.0.2 + v2.3.2, Triforce v0.8.5.1, ReLink v0.7.9.4, Longshot v3.2.0: all pass
+(run 2026-11-28_2152 before the fix: `layer active` FAIL on Triforce v0.8.5.1).
+
 ## 2.1.1
 
 - Fixed (Windows): the Mod Menu did not open when the game ran as administrator. The menu was a Vulkan layer

@@ -207,6 +207,13 @@ bool OsVulkan(const char* dir, char* where, int cap) {
     DWORD* sGipa = ExportSlot(m, "vkGetInstanceProcAddr");
     DWORD* sGdpa = ExportSlot(m, "vkGetDeviceProcAddr");
     if (!sGipa || !sGdpa) { UiLog("no menu: %s exports no vkGetInstanceProcAddr / vkGetDeviceProcAddr HSML can take", path); return false; }
+    // 2.1.2: also vkCreateInstance / vkCreateDevice. NVIDIA Streamline's interposer (Triforce with DLSS frame generation
+    // from v0.8.5) takes these two from vulkan-1.dll with GetProcAddress, everything else through vkGetInstanceProcAddr /
+    // vkGetDeviceProcAddr: without them the menu never sees the instance and the device. L_CreateInstance / L_CreateDevice
+    // call the loader's own (g_belowGipa), so a port that asks through vkGetInstanceProcAddr gets the same functions.
+    // Optional: a loader without them as plain exports keeps the two above only
+    DWORD* sCi = ExportSlot(m, "vkCreateInstance");
+    DWORD* sCd = ExportSlot(m, "vkCreateDevice");
     uintptr_t base = reinterpret_cast<uintptr_t>(m);
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(m)->e_lfanew);
     // the jumps: one page above the DLL, within 2 GB of its base (an export's offset is 32 bits)
@@ -227,30 +234,40 @@ bool OsVulkan(const char* dir, char* where, int cap) {
     g_belowGdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(base + *sGdpa);
     g.gipa = g_belowGipa;   // (until the port's instance: the Win32 surface, the instance functions)
     g.gdpa = g_belowGdpa;   // (a device HSML does not draw on still gets its functions)
-    const void* to[2] = {reinterpret_cast<const void*>(InGetInstanceProcAddr), reinterpret_cast<const void*>(InGetDeviceProcAddr)};
-    for (int k = 0; k < 2; k++) {   // jmp qword [rip + 0]; the address
+    DWORD* slots[4];
+    const void* to[4];
+    int n = 0;
+    slots[n] = sGipa; to[n++] = reinterpret_cast<const void*>(InGetInstanceProcAddr);
+    slots[n] = sGdpa; to[n++] = reinterpret_cast<const void*>(InGetDeviceProcAddr);
+    if (sCi && sCd) {
+        slots[n] = sCi; to[n++] = reinterpret_cast<const void*>(L_CreateInstance);
+        slots[n] = sCd; to[n++] = reinterpret_cast<const void*>(L_CreateDevice);
+    }
+    for (int k = 0; k < n; k++) {   // jmp qword [rip + 0]; the address
         BYTE* j = page + 16 * k;
         j[0] = 0xFF; j[1] = 0x25; memset(j + 2, 0, 4);
         memcpy(j + 6, &to[k], 8);
     }
     DWORD old;
     VirtualProtect(page, 0x1000, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), page, 32);
-    // the two slots (start-up: no port code runs yet). One that can't be written: both as they were, no menu
-    DWORD* slots[2] = {sGipa, sGdpa};
-    DWORD was[2] = {*sGipa, *sGdpa};
-    for (int k = 0; k < 2; k++) {
+    FlushInstructionCache(GetCurrentProcess(), page, static_cast<SIZE_T>(16 * n));
+    // the slots (start-up: no port code runs yet). One that can't be written: all as they were, no menu
+    DWORD was[4];
+    for (int k = 0; k < n; k++) was[k] = *slots[k];
+    for (int k = 0; k < n; k++) {
         DWORD prot;
         if (!VirtualProtect(slots[k], sizeof(DWORD), PAGE_READWRITE, &prot)) {
             UiLog("no menu: %s's export table could not be written (error %lu)", path, GetLastError());
-            if (k == 1 && VirtualProtect(slots[0], sizeof(DWORD), PAGE_READWRITE, &prot)) { *slots[0] = was[0]; VirtualProtect(slots[0], sizeof(DWORD), prot, &prot); }
+            for (int b = 0; b < k; b++)
+                if (VirtualProtect(slots[b], sizeof(DWORD), PAGE_READWRITE, &prot)) { *slots[b] = was[b]; VirtualProtect(slots[b], sizeof(DWORD), prot, &prot); }
             g_belowGipa = nullptr; g_belowGdpa = nullptr; g.gipa = nullptr; g.gdpa = nullptr;
             return false;
         }
         *slots[k] = static_cast<DWORD>(reinterpret_cast<uintptr_t>(page + 16 * k) - base);
         VirtualProtect(slots[k], sizeof(DWORD), prot, &prot);
     }
-    UiLog("Vulkan: %s's vkGetInstanceProcAddr and vkGetDeviceProcAddr lead to the menu (in the process, above the Vulkan loader: no layer, no environment variables)", path);
+    UiLog("Vulkan: %s's vkGetInstanceProcAddr and vkGetDeviceProcAddr%s lead to the menu (in the process, above the Vulkan loader: no layer, no environment variables)",
+          path, n == 4 ? ", vkCreateInstance and vkCreateDevice" : "");
     snprintf(where, static_cast<size_t>(cap), "Vulkan entry in the process (%s)", path);
     return true;
 }

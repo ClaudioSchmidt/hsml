@@ -98,6 +98,10 @@ extern PFN_vkGetDeviceProcAddr g_belowGdpa;
 // ui_vk.cpp: what the port gets for vulkan-1.dll's vkGetInstanceProcAddr / vkGetDeviceProcAddr
 PFN_vkVoidFunction VKAPI_CALL InGetInstanceProcAddr(VkInstance i, const char* name);
 PFN_vkVoidFunction VKAPI_CALL InGetDeviceProcAddr(VkDevice dv, const char* name);
+// ... and for its vkCreateInstance / vkCreateDevice exports (2.1.2: Streamline's interposer takes these two with
+// GetProcAddress, not through vkGetInstanceProcAddr)
+VKAPI_ATTR VkResult VKAPI_CALL L_CreateInstance(const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* a, VkInstance* out);
+VKAPI_ATTR VkResult VKAPI_CALL L_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* a, VkDevice* out);
 #endif
 
 // ---- each OS file (ui_win.cpp / ui_linux.cpp), called by ui_vk.cpp where ui.cpp did that work itself ----

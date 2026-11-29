@@ -24,7 +24,7 @@
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
 
 #ifndef HSML_RELEASE   // (build.sh test-deps sets its own: its checks of "requires = hsml" don't follow the release)
-#define HSML_RELEASE "2.1.1"
+#define HSML_RELEASE "2.1.2"
 #endif
 #define HSML_PRINTF(f, a) __attribute__((format(gnu_printf, f, a)))   // (ucrt: C99 formats, %zu and %llx)
 
