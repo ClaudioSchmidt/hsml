@@ -19,6 +19,7 @@ size_t sh_fread(void* buf, size_t size, size_t n, FILE* f);
 char* sh_fgets(char* buf, int n, FILE* f);
 int sh_fseeki64(FILE* f, int64_t off, int whence);
 int64_t sh_ftelli64(FILE* f);
+bool sh_stream_write(FILE* f, const void* p, size_t n);   // false: not a stream of ours (or short)
 
 // ---- KERNEL32 ----
 uint64_t sh_create_file_w(const uint16_t* name, uint32_t access, uint32_t share, void* sa, uint32_t disposition, uint32_t flags, void* tmpl);

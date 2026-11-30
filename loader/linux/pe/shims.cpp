@@ -166,8 +166,7 @@ u64 sh_vfprintf(u64, FILE* stream, const char* fmt, u64, const char* va) {
   if (!stream || !fmt) return (u64)-1;
   std::string s;
   try { s = format_win(fmt, va); } catch (...) { return (u64)-1; }
-  size_t n = fwrite(s.data(), 1, s.size(), stream);
-  return n == s.size() ? (u64)s.size() : (u64)-1;
+  return sh_stream_write(stream, s.data(), s.size()) ? (u64)s.size() : (u64)-1;
 }
 
 u64 sh_vsprintf(u64 options, char* buf, u64 count, const char* fmt, u64, const char* va) {
