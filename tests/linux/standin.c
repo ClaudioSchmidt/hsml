@@ -25,11 +25,31 @@ __attribute__((noinline, used)) uint64_t f_80001000(Ctx* c) {   // a guest funct
 }
 __attribute__((noinline, used)) uint64_t f_80001100(Ctx* c) { return c->x[0] + 7; }   // (a second one, not hooked)
 
+// Added for the .dll mods' API bridge (sh build.sh linux test-pe): a guest function with real arguments, host functions
+// with 8 and 4 integer arguments (HostSym, HookHost), a data symbol and a data pointer to a guest function (HostSym of
+// data must come back as the plain address; HostOf must too). noipa: nothing is folded into main, so a hook is seen.
+__attribute__((noipa, used)) uint64_t f_80001200(Ctx* c, uint64_t a, uint64_t b, uint64_t d) { return a + 10 * b + 100 * d + 1000 * c->x[0]; }
+__attribute__((noipa, used)) uint64_t hos_sum8(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h) {
+    return a * 1 + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8;   // (weighted: a swapped argument changes it)
+}
+__attribute__((noipa, used)) uint64_t hos_scale(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return a * 1000 + b * 100 + c * 10 + d; }
+int hos_data = 0x5a5a;
+void* hos_addr_f1000 = (void*)f_80001000;
+
 int main(int argc, char** argv) {
     (void)argc; (void)argv;
     Ctx c = {{1, 2, 3, 4}};
     uint64_t r = f_80001000(&c);
     printf("[exe] main: f_80001000 returned %llu (unhooked: 50)\n", (unsigned long long)r);
+    {
+        Ctx c2 = {{1}};
+        volatile uint64_t v[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        printf("[exe] main: f_80001200 returned %llu (unhooked: 1432)\n", (unsigned long long)f_80001200(&c2, v[1], v[2], v[3]));
+        Ctx c3 = {{5}};
+        printf("[exe] main: f_80001100 returned %llu (unhooked: 12)\n", (unsigned long long)f_80001100(&c3));
+        printf("[exe] main: hos_sum8 returned %llu (unhooked: 204)\n", (unsigned long long)hos_sum8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]));
+        printf("[exe] main: hos_scale returned %llu (unhooked: 1234)\n", (unsigned long long)hos_scale(v[0], v[1], v[2], v[3]));
+    }
     fflush(stdout);
     char* child[] = {(char*)"sh", (char*)"-c", (char*)"echo \"[child] LD_PRELOAD=${LD_PRELOAD:-unset}\"", NULL};
     pid_t pid;

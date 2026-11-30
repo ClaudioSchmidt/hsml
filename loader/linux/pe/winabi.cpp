@@ -270,17 +270,15 @@ void* thunk_fail(const char* what, int err) {
     return nullptr;
 }
 
-void* make_thunk(const void* target, const void* entryFn) {
-    static std::mutex mu;
-    static Pool pool;
-    std::lock_guard<std::mutex> g(mu);
+bool map_pool(Pool& pool) {
     if (!pool.rw) {
         int fd = memfd_create("hsml-thunks", MFD_CLOEXEC);
-        if (fd < 0) return thunk_fail("map the thunk pool", errno);
+        if (fd < 0) { thunk_fail("map the thunk pool", errno); return false; }
         if (ftruncate(fd, Pool::kSize) != 0) {
             int e = errno;
             close(fd);
-            return thunk_fail("map the thunk pool", e);
+            thunk_fail("map the thunk pool", e);
+            return false;
         }
         void* a = mmap(nullptr, Pool::kSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         void* b = mmap(nullptr, Pool::kSize, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
@@ -289,11 +287,22 @@ void* make_thunk(const void* target, const void* entryFn) {
         if (a == MAP_FAILED || b == MAP_FAILED) {
             if (a != MAP_FAILED) munmap(a, Pool::kSize);
             if (b != MAP_FAILED) munmap(b, Pool::kSize);
-            return thunk_fail("map the thunk pool", e);
+            thunk_fail("map the thunk pool", e);
+            return false;
         }
         pool.rw = static_cast<uint8_t*>(a);
         pool.rx = static_cast<uint8_t*>(b);
     }
+    return true;
+}
+
+std::mutex g_poolMu;
+Pool g_pool;
+
+void* make_thunk(const void* target, const void* entryFn) {
+    std::lock_guard<std::mutex> g(g_poolMu);
+    Pool& pool = g_pool;
+    if (!pool.rw && !map_pool(pool)) return nullptr;
     if (pool.used + Pool::kThunk > Pool::kSize) return thunk_fail(nullptr, 0);
     uint8_t* p = pool.rw + pool.used;
     uint64_t t = reinterpret_cast<uint64_t>(target), entry = reinterpret_cast<uint64_t>(entryFn);
@@ -312,6 +321,11 @@ void* make_thunk(const void* target, const void* entryFn) {
 
 }  // namespace
 
+size_t thunk_room() {
+    std::lock_guard<std::mutex> g(g_poolMu);
+    if (!g_pool.rw && !map_pool(g_pool)) return 0;
+    return (Pool::kSize - g_pool.used) / Pool::kThunk;
+}
 const char* thunk_failure() { return t_failure[0] ? t_failure : "call bridges unavailable"; }
 void* make_win_thunk(const void* fn) { return make_thunk(fn, reinterpret_cast<const void*>(&hsml_win_entry)); }
 void* make_sysv_thunk(const void* winFn) { return make_thunk(winFn, reinterpret_cast<const void*>(&hsml_sysv_entry)); }
