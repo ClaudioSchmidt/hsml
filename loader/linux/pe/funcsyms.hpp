@@ -16,7 +16,8 @@ public:
     bool LoadFile(const char* path, std::string& err);
     bool LoadImage(const uint8_t* data, size_t n, std::string& err);
 
-    // The function containing addr (an address as in the ELF: st_value), by its start and size.
+    // The function containing addr (an address as in the ELF: st_value), by its start and size. With nested symbols, an address past the inner one's end
+    // but inside the outer one finds the outer one.
     bool Find(uint64_t addr, uint64_t& begin, uint64_t& size) const;
 
     size_t Count() const { return funcs_.size(); }
@@ -24,6 +25,7 @@ public:
 private:
     struct Func { uint64_t value, size; };
     std::vector<Func> funcs_;   // by value, no two with the same value
+    std::vector<uint32_t> reach_;   // per index: the function among 0..i that ends last (nested symbols)
 };
 
 }  // namespace pe

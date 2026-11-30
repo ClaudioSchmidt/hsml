@@ -53,6 +53,9 @@ void* make_sysv_thunk(const void* winFn);
 // cannot be). Under 2 it also sets thunk_failure() to the "pool is full" text, for a caller that needs two thunks.
 // Lets a caller that must make thunks after an act it cannot undo check the room before the act.
 size_t thunk_room();
+// pc when it is not the first byte of a thunk made by make_win_thunk (a SysV-side thunk, the middle of a thunk, any
+// other address, even one inside the pool); else the SysV function that thunk calls.
+uint64_t win_thunk_target(uint64_t pc);
 // Why the last make_win_thunk / make_sysv_thunk of this thread returned nullptr: "out of call bridges (the thunk pool is
 // full)", or "call bridges unavailable (could not map the thunk pool: <errno text>)" when the pool could not be made.
 const char* thunk_failure();
