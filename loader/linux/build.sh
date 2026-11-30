@@ -185,6 +185,8 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
     # (the mapper alone, files read at the end of a guard page: no ASan, UBSan or valgrind here; tests/linux/pe/pemap.cpp)
     $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/pemap tests/linux/pe/pemap.cpp loader/linux/pe/image.cpp
     # (the sized function symbols of an ELF, crafted files: tests/linux/pe/funcsymtest.cpp)
+    # (the path mapper alone, symlinks and hostile paths on the real disk: tests/linux/pe/winfstest.cpp)
+    $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/winfstest tests/linux/pe/winfstest.cpp loader/linux/pe/winfs.cpp
     $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/funcsymtest tests/linux/pe/funcsymtest.cpp loader/linux/pe/funcsyms.cpp
     W=
     for c in x86_64-w64-mingw32ucrt-g++ x86_64-w64-mingw32-g++; do
@@ -225,15 +227,19 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         # the shim groups (tests/linux/pe/testdll.cpp SHIMDLL): one import library per DLL name it takes imports from
         printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nVirtualAlloc\nVirtualProtect\nVirtualFree\nInitializeSRWLock\nAcquireSRWLockExclusive\nReleaseSRWLockExclusive\nTryAcquireSRWLockExclusive\nInitializeCriticalSection\nEnterCriticalSection\nTryEnterCriticalSection\nLeaveCriticalSection\nDeleteCriticalSection\nTlsAlloc\nTlsSetValue\nTlsGetValue\nTlsFree\nGetTickCount64\nSleep\nGetCurrentProcess\nWriteProcessMemory\nRtlLookupFunctionEntry\nCreateFileMappingA\nMapViewOfFile\nUnmapViewOfFile\nCloseHandle\n' > $D/shk32.def
         printf 'LIBRARY api-ms-win-crt-string-l1-1-0.dll\nEXPORTS\nstrncmp\nstrcspn\n' > $D/shstr.def
-        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\n__stdio_common_vsprintf\n' > $D/shio.def
+        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\n__stdio_common_vsprintf\n__stdio_common_vfprintf\n__acrt_iob_func\n' > $D/shio.def
         printf 'LIBRARY api-ms-win-crt-runtime-l1-1-0.dll\nEXPORTS\n_initialize_onexit_table\n_register_onexit_function\n_execute_onexit_table\n' > $D/shrt.def
         printf 'LIBRARY bcrypt.dll\nEXPORTS\nBCryptHash\n' > $D/shbc.def
-        # (names the table does not have: file calls, which wait for their own slice, and a bcrypt function that is not SHA-256)
-        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nfopen\n' > $D/fakecrt.def
+        # the file calls (tests/linux/pe/testdll.cpp FILEDLL)
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nCreateFileW\nCreateFileA\nReadFile\nWriteFile\nFindFirstFileW\nFindFirstFileA\nFindNextFileW\nFindNextFileA\nFindClose\nGetFileAttributesW\nGetFileAttributesA\nCloseHandle\nGetModuleHandleW\n' > $D/filek32.def
+        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nfopen\nfclose\nfread\nfgets\n_fseeki64\n_ftelli64\n' > $D/filecrt.def
+        # (names the table does not have: a CRT call that is not ported, and a bcrypt function that is not SHA-256)
+        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nremove\n' > $D/fakecrt.def
         printf 'LIBRARY bcrypt.dll\nEXPORTS\nBCryptGenRandom\n' > $D/fakebc.def
-        for n in shk32 shstr shio shrt shbc fakecrt fakebc; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
+        for n in shk32 shstr shio shrt shbc filek32 filecrt fakecrt fakebc; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
         $W $WF -DMARK='"marker-shim"' -DSHIMDLL -o $D/shim.dll tests/linux/pe/testdll.cpp $D/libshk32.a $D/libshstr.a $D/libshio.a $D/libshrt.a $D/libshbc.a
-        $W $WF -DMARK='"marker-fakecrt"' -DFAKEIMP=fopen -o $D/fakecrt.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakecrt.a
+        $W $WF -DMARK='"marker-file"' -DFILEDLL -o $D/filedll.dll tests/linux/pe/testdll.cpp $D/libfilek32.a $D/libfilecrt.a
+        $W $WF -DMARK='"marker-fakecrt"' -DFAKEIMP=remove -o $D/fakecrt.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakecrt.a
         $W $WF -DMARK='"marker-fakebc"' -DFAKEIMP=BCryptGenRandom -o $D/fakebc.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakebc.a
     fi
     exec sh tests/linux/pe/check.sh $T "$(pwd)"

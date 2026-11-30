@@ -1,0 +1,452 @@
+// HSML core, Linux: the file calls (files.hpp). Handles are made-up numbers (never reused), not descriptors: the DLL
+// cannot learn or guess a descriptor of the game, and a handle that is closed, or never was one of ours, is refused with
+// ERROR_INVALID_HANDLE instead of touching another descriptor.
+#include "files.hpp"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "shims.hpp"
+#include "winabi.hpp"
+#include "winfs.hpp"
+
+namespace pe {
+namespace {
+
+typedef uint64_t u64;
+typedef uint32_t u32;
+
+constexpr u64 kInvalidHandle = ~0ull;
+constexpr u32 kInvalidAttributes = 0xFFFFFFFFu;
+constexpr u32 ERR_FILE_NOT_FOUND = 2, ERR_PATH_NOT_FOUND = 3, ERR_TOO_MANY_OPEN = 4, ERR_ACCESS_DENIED = 5,
+              ERR_INVALID_HANDLE = 6, ERR_FILE_EXISTS = 80, ERR_INVALID_PARAMETER = 87, ERR_DISK_FULL = 112,
+              ERR_INVALID_NAME = 123, ERR_NO_MORE_FILES = 18, ERR_ALREADY_EXISTS = 183, ERR_NAME_TOO_LONG = 206,
+              ERR_NOACCESS = 998;
+constexpr size_t kMaxHandles = 1024, kMaxFound = 65536, kMaxWide = 32768;
+
+// ---- logging: a refusal is said in hsml.log (a mod probing the file system should be visible), the first few times ----
+void say_refusal(const char* api, const std::string& path, const char* why) {
+  static std::mutex mu;
+  static int n = 0;
+  std::lock_guard<std::mutex> g(mu);
+  if (n > 16) return;
+  std::string shown;
+  for (unsigned char c : path) { if (shown.size() >= 160) { shown += "..."; break; } shown += (c >= 0x20 && c < 0x7f) ? (char)c : '?'; }
+  std::string line = std::string(api) + " refused \"" + shown + "\": " + why;
+  if (++n > 16) line = "further refused file accesses are not logged";
+  NoteToLog(line.c_str());
+}
+
+// ---- UTF-16 <-> UTF-8 ----
+// A NUL-ended wide string to UTF-8. 0: ok; 1: too long (no NUL in kMaxWide units); 2: not valid UTF-16 (a lone surrogate).
+int wide_to_utf8(const uint16_t* w, std::string& out) {
+  out.clear();
+  for (size_t i = 0; w[i]; i++) {
+    if (i >= kMaxWide) return 1;
+    u32 c = w[i];
+    if (c >= 0xD800 && c < 0xDC00) {
+      if (!w[i + 1] || w[i + 1] < 0xDC00 || w[i + 1] > 0xDFFF) return 2;
+      c = 0x10000 + ((c - 0xD800) << 10) + (w[i + 1] - 0xDC00);
+      i++;
+    } else if (c >= 0xDC00 && c < 0xE000) return 2;
+    if (c < 0x80) out += (char)c;
+    else if (c < 0x800) { out += (char)(0xC0 | c >> 6); out += (char)(0x80 | (c & 0x3F)); }
+    else if (c < 0x10000) { out += (char)(0xE0 | c >> 12); out += (char)(0x80 | ((c >> 6) & 0x3F)); out += (char)(0x80 | (c & 0x3F)); }
+    else { out += (char)(0xF0 | c >> 18); out += (char)(0x80 | ((c >> 12) & 0x3F)); out += (char)(0x80 | ((c >> 6) & 0x3F)); out += (char)(0x80 | (c & 0x3F)); }
+  }
+  return 0;
+}
+// UTF-8 to UTF-16, strictly (no overlong forms, no surrogates, nothing above U+10FFFF). False: not valid UTF-8.
+bool utf8_to_wide(const std::string& s, std::vector<uint16_t>& out) {
+  out.clear();
+  for (size_t i = 0; i < s.size();) {
+    unsigned char b = s[i];
+    u32 c; size_t n;
+    if (b < 0x80) { c = b; n = 1; }
+    else if (b >= 0xC2 && b < 0xE0) { c = b & 0x1F; n = 2; }
+    else if (b >= 0xE0 && b < 0xF0) { c = b & 0x0F; n = 3; }
+    else if (b >= 0xF0 && b < 0xF5) { c = b & 0x07; n = 4; }
+    else return false;
+    if (i + n > s.size()) return false;
+    for (size_t k = 1; k < n; k++) { unsigned char t = s[i + k]; if ((t & 0xC0) != 0x80) return false; c = c << 6 | (t & 0x3F); }
+    if ((n == 3 && c < 0x800) || (n == 4 && c < 0x10000) || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000)) return false;
+    i += n;
+    if (c >= 0x10000) { c -= 0x10000; out.push_back((uint16_t)(0xD800 + (c >> 10))); out.push_back((uint16_t)(0xDC00 + (c & 0x3FF))); }
+    else out.push_back((uint16_t)c);
+  }
+  return true;
+}
+
+// ---- handles ----
+struct Found { std::string name; u32 attr; u64 ctime, atime, mtime, size; };
+struct Obj {
+  int fd = -1;                 // a file
+  bool find = false;           // a Find handle: the snapshot and the next entry to give
+  std::vector<Found> list;
+  size_t next = 0;
+};
+std::mutex g_mu;
+std::map<u64, Obj> g_objs;
+u64 g_nextHandle = 0x1000;     // (a heap pointer is never this small: no clash with the file mapping handles)
+
+u64 new_handle(Obj&& o) {
+  std::lock_guard<std::mutex> g(g_mu);
+  if (g_objs.size() >= kMaxHandles) { set_last_error(ERR_TOO_MANY_OPEN); return 0; }
+  u64 h = g_nextHandle; g_nextHandle += 8;
+  g_objs.emplace(h, std::move(o));
+  return h;
+}
+
+u32 win_error_of(int e, const std::string& host) {
+  switch (e) {
+    case ENOENT: case ENOTDIR: {
+      std::string dir = host;
+      size_t k = dir.rfind('/');
+      struct stat st;
+      if (k != std::string::npos && k > 0) { dir.resize(k); if (stat(dir.c_str(), &st) != 0) return ERR_PATH_NOT_FOUND; }
+      return e == ENOTDIR ? ERR_PATH_NOT_FOUND : ERR_FILE_NOT_FOUND;
+    }
+    case EEXIST: return ERR_FILE_EXISTS;
+    case EMFILE: case ENFILE: return ERR_TOO_MANY_OPEN;
+    case ENOSPC: case EDQUOT: return ERR_DISK_FULL;
+    case ENAMETOOLONG: return ERR_NAME_TOO_LONG;
+    case EFAULT: return ERR_NOACCESS;
+    case EBADF: return ERR_ACCESS_DENIED;
+    default: return ERR_ACCESS_DENIED;   // EACCES, EPERM, EISDIR, ELOOP, EROFS ...
+  }
+}
+
+// Maps (and logs a refusal); false with the error set.
+bool map_path(const char* api, const std::string& win, std::string& host) {
+  uint32_t err = 0; const char* why = "";
+  if (fs_map(win, host, err, &why)) return true;
+  say_refusal(api, win, why);
+  set_last_error(err);
+  return false;
+}
+
+// ---- Windows file times and attributes ----
+u64 filetime(const struct timespec& t) {
+  constexpr long long kEpochDiff = 11644473600LL;
+  if (t.tv_sec < -kEpochDiff) return 0;
+  return (u64)(t.tv_sec + kEpochDiff) * 10000000ull + (u64)t.tv_nsec / 100;
+}
+u32 attributes_of(const struct stat& st) {
+  if (S_ISLNK(st.st_mode)) return 0x400;                                   // REPARSE_POINT: never followed, never sized from its target
+  if (S_ISDIR(st.st_mode)) return 0x10;
+  return (st.st_mode & S_IWUSR) ? 0x20 : 0x21;                             // ARCHIVE, and READONLY without the owner's write bit
+}
+Found found_of(const std::string& name, const struct stat& st) {
+  return Found{name, attributes_of(st), filetime(st.st_ctim), filetime(st.st_atim), filetime(st.st_mtim),
+               S_ISREG(st.st_mode) ? (u64)st.st_size : (S_ISLNK(st.st_mode) ? 0 : 0)};
+}
+
+// A Windows wildcard match (* ? ; without regard to case; "*.*" is "*"): the two-pointer form, linear in the name for
+// each star, so a hostile pattern cannot make it exponential.
+bool wild(const std::string& pat0, const std::string& name) {
+  std::string pat = pat0;
+  if (pat == "*.*") pat = "*";
+  size_t p = 0, n = 0, star = std::string::npos, mark = 0;
+  auto eq = [](char a, char b) { return tolower((unsigned char)a) == tolower((unsigned char)b); };
+  while (n < name.size()) {
+    if (p < pat.size() && (pat[p] == '?' || eq(pat[p], name[n]))) { p++; n++; }
+    else if (p < pat.size() && pat[p] == '*') { star = p++; mark = n; }
+    else if (star != std::string::npos) { p = star + 1; n = ++mark; }
+    else return false;
+  }
+  while (p < pat.size() && pat[p] == '*') p++;
+  return p == pat.size();
+}
+
+// ---- CreateFile ----
+constexpr u32 kGenericRead = 0x80000000u, kGenericWrite = 0x40000000u, kGenericAll = 0x10000000u,
+              kWriteBits = 0x2 | 0x4 | 0x40000000u | 0x10000000u,   // FILE_WRITE_DATA, FILE_APPEND_DATA, GENERIC_WRITE, GENERIC_ALL
+              kReadBits = 0x1 | 0x80000000u | 0x10000000u;
+constexpr u32 kFlagOverlapped = 0x40000000u, kFlagDeleteOnClose = 0x04000000u;
+
+u64 create_file(const char* api, const std::string& win, u32 access, u32 disp, u32 flags) {
+  teb_ensure();
+  if (flags & (kFlagOverlapped | kFlagDeleteOnClose)) { set_last_error(ERR_INVALID_PARAMETER); return kInvalidHandle; }
+  bool wr = access & kWriteBits, rd = (access & kReadBits) || !wr;
+  if (disp < 1 || disp > 5 || (disp == 5 && !wr)) { set_last_error(ERR_INVALID_PARAMETER); return kInvalidHandle; }
+  (void)kGenericRead; (void)kGenericWrite; (void)kGenericAll;
+  std::string host;
+  if (!map_path(api, win, host)) return kInvalidHandle;
+  int of = O_CLOEXEC | (wr ? (rd ? O_RDWR : O_WRONLY) : O_RDONLY);
+  if (access & 0x4 && !(access & (0x2 | 0x40000000u | 0x10000000u))) of |= O_APPEND;   // FILE_APPEND_DATA without write data
+  struct stat st;
+  bool existed = lstat(host.c_str(), &st) == 0;
+  if (disp == 1) of |= O_CREAT | O_EXCL;
+  else if (disp == 2 || disp == 4) of |= O_CREAT;
+  // (never O_TRUNC in open(): the descriptor is checked first, and only then is a file cut)
+  int fd = open(host.c_str(), of, 0644);
+  if (fd < 0) { set_last_error(win_error_of(errno, host)); return kInvalidHandle; }
+  if (!fs_fd_inside(fd)) {   // a symlink swapped in between the mapping and the open
+    close(fd);
+    say_refusal(api, win, "the opened file is outside the game and mod folders");
+    set_last_error(ERR_ACCESS_DENIED);
+    return kInvalidHandle;
+  }
+  if (!S_ISREG(st.st_mode) && existed) {   // a directory, a device, a FIFO: not a file this shim serves
+    struct stat fs;
+    if (fstat(fd, &fs) != 0 || !S_ISREG(fs.st_mode)) { close(fd); set_last_error(ERR_ACCESS_DENIED); return kInvalidHandle; }
+  }
+  if ((disp == 2 || disp == 5) && wr && ftruncate(fd, 0) != 0) { u32 e = win_error_of(errno, host); close(fd); set_last_error(e); return kInvalidHandle; }
+  Obj o; o.fd = fd;
+  u64 h = new_handle(std::move(o));
+  if (!h) { close(fd); return kInvalidHandle; }   // (the error is set)
+  set_last_error((disp == 2 || disp == 4) && existed ? ERR_ALREADY_EXISTS : 0);
+  return h;
+}
+
+// Fills WIN32_FIND_DATAW (wide) or WIN32_FIND_DATAA from an entry; false when its name does not fit (260 characters) or is not UTF-8.
+bool fill_find(void* data, bool wide, const Found& f) {
+  uint8_t* d = static_cast<uint8_t*>(data);
+  uint16_t w[262]; size_t wn = 0;
+  if (wide) {
+    std::vector<uint16_t> v;
+    if (!utf8_to_wide(f.name, v) || v.size() > 259) return false;
+    wn = v.size(); memcpy(w, v.data(), wn * 2);
+  } else if (f.name.size() > 259) return false;
+  memset(d, 0, wide ? 592 : 320);
+  u32 lo = (u32)f.size, hi = (u32)(f.size >> 32);
+  memcpy(d + 0, &f.attr, 4);
+  memcpy(d + 4, &f.ctime, 8); memcpy(d + 12, &f.atime, 8); memcpy(d + 20, &f.mtime, 8);
+  memcpy(d + 28, &hi, 4); memcpy(d + 32, &lo, 4);
+  if (wide) memcpy(d + 44, w, wn * 2);
+  else memcpy(d + 44, f.name.data(), f.name.size());
+  return true;
+}
+
+u64 find_first(const char* api, const std::string& pattern, void* data, bool wide) {
+  teb_ensure();
+  if (!data) { set_last_error(ERR_INVALID_PARAMETER); return kInvalidHandle; }
+  std::string pat = pattern;
+  for (auto& c : pat) if (c == '\\') c = '/';
+  size_t k = pat.rfind('/');
+  std::string dirPart = k == std::string::npos ? std::string(".") : (k == 0 ? std::string("/") : pat.substr(0, k));
+  std::string namePart = k == std::string::npos ? pat : pat.substr(k + 1);
+  if (namePart.empty()) { set_last_error(ERR_PATH_NOT_FOUND); return kInvalidHandle; }
+  if (dirPart.find_first_of("*?") != std::string::npos) { set_last_error(ERR_INVALID_NAME); return kInvalidHandle; }
+  if (namePart.find_first_of("<>\"|:") != std::string::npos) { set_last_error(ERR_INVALID_NAME); return kInvalidHandle; }
+  std::string host;
+  if (!map_path(api, dirPart, host)) return kInvalidHandle;
+  DIR* d = opendir(host.c_str());
+  if (!d) { set_last_error(win_error_of(errno == ENOTDIR ? ENOENT : errno, host + "/x")); return kInvalidHandle; }
+  Obj o; o.find = true;
+  while (dirent* e = readdir(d)) {
+    if (o.list.size() >= kMaxFound) break;
+    if (!wild(namePart, e->d_name)) continue;
+    struct stat st;
+    if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;   // (lstat: a link's target outside is never described)
+    o.list.push_back(found_of(e->d_name, st));
+  }
+  closedir(d);
+  // the first entry whose name fits the structure; the handle keeps the rest
+  while (o.next < o.list.size() && !fill_find(data, wide, o.list[o.next])) o.next++;
+  if (o.next >= o.list.size()) { set_last_error(ERR_FILE_NOT_FOUND); return kInvalidHandle; }
+  o.next++;
+  u64 h = new_handle(std::move(o));
+  if (!h) return kInvalidHandle;
+  set_last_error(0);
+  return h;
+}
+
+u32 find_next(void* h, void* data, bool wide) {
+  teb_ensure();
+  if (!data) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+  std::lock_guard<std::mutex> g(g_mu);
+  auto it = g_objs.find((u64)h);
+  if (it == g_objs.end() || !it->second.find) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+  Obj& o = it->second;
+  while (o.next < o.list.size()) {
+    if (fill_find(data, wide, o.list[o.next++])) { set_last_error(0); return 1; }
+  }
+  set_last_error(ERR_NO_MORE_FILES);
+  return 0;
+}
+
+u32 get_attributes(const char* api, const std::string& win) {
+  teb_ensure();
+  std::string host;
+  if (!map_path(api, win, host)) return kInvalidAttributes;
+  struct stat st;
+  if (stat(host.c_str(), &st) != 0) { set_last_error(win_error_of(errno, host)); return kInvalidAttributes; }
+  set_last_error(0);
+  return attributes_of(st);
+}
+
+// A wide name to UTF-8 for an API; false with the error set.
+bool wide_name(const uint16_t* name, std::string& out) {
+  if (!name) { set_last_error(ERR_INVALID_PARAMETER); return false; }
+  int r = wide_to_utf8(name, out);
+  if (r == 1) { set_last_error(ERR_NAME_TOO_LONG); return false; }
+  if (r == 2) { set_last_error(ERR_INVALID_NAME); return false; }
+  return true;
+}
+// An ANSI name (taken as UTF-8) up to the limit.
+bool ansi_name(const char* name, std::string& out) {
+  if (!name) { set_last_error(ERR_INVALID_PARAMETER); return false; }
+  size_t n = strnlen(name, kMaxWide + 1);
+  if (n > kMaxWide) { set_last_error(ERR_NAME_TOO_LONG); return false; }
+  out.assign(name, n);
+  return true;
+}
+
+}  // namespace
+
+// ---- the CRT ----
+
+FILE* sh_fopen(const char* path, const char* mode) {
+  if (!path || !mode) { errno = EINVAL; return nullptr; }
+  // the mode: r, w or a first; then '+', and 'b' / 't' (no difference on Linux) in any order; nothing else is taken
+  char first = mode[0];
+  if (first != 'r' && first != 'w' && first != 'a') { errno = EINVAL; return nullptr; }
+  bool plus = false;
+  for (const char* m = mode + 1; *m; m++) {
+    if (*m == '+') plus = true;
+    else if (*m != 'b' && *m != 't') { errno = EINVAL; return nullptr; }
+  }
+  std::string host, win(path, strnlen(path, kMaxWide + 1));
+  uint32_t err = 0; const char* why = "";
+  if (win.size() > kMaxWide) { errno = ENAMETOOLONG; return nullptr; }
+  if (!fs_map(win, host, err, &why)) {
+    say_refusal("fopen", win, why);
+    errno = err == 123 || err == 3 ? ENOENT : (err == 206 ? ENAMETOOLONG : EACCES);
+    return nullptr;
+  }
+  int of = O_CLOEXEC | (plus ? O_RDWR : (first == 'r' ? O_RDONLY : O_WRONLY));
+  if (first == 'w') of |= O_CREAT;
+  if (first == 'a') of |= O_CREAT | O_APPEND;
+  int fd = open(host.c_str(), of, 0644);
+  if (fd < 0) return nullptr;   // (errno from open)
+  if (!fs_fd_inside(fd)) { close(fd); say_refusal("fopen", win, "the opened file is outside the game and mod folders"); errno = EACCES; return nullptr; }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); errno = EACCES; return nullptr; }
+  if (first == 'w' && ftruncate(fd, 0) != 0) { int e = errno; close(fd); errno = e; return nullptr; }
+  FILE* f = fdopen(fd, first == 'r' ? (plus ? "r+" : "r") : first == 'w' ? (plus ? "w+" : "w") : (plus ? "a+" : "a"));
+  if (!f) { int e = errno; close(fd); errno = e; }
+  return f;
+}
+// (a mod must not close the host's own stdin, stdout or stderr, which __acrt_iob_func hands out)
+int sh_fclose(FILE* f) {
+  if (!f || f == stdin || f == stdout || f == stderr) { errno = EBADF; return -1; }
+  return fclose(f);
+}
+int sh_fseeki64(FILE* f, int64_t off, int whence) { return f ? fseeko(f, (off_t)off, whence) : -1; }
+int64_t sh_ftelli64(FILE* f) { return f ? (int64_t)ftello(f) : -1; }
+
+// ---- KERNEL32 ----
+
+u64 sh_create_file_w(const uint16_t* name, u32 access, u32, void*, u32 disp, u32 flags, void*) {
+  teb_ensure();
+  std::string n;
+  if (!wide_name(name, n)) return kInvalidHandle;
+  return create_file("CreateFileW", n, access, disp, flags);
+}
+u64 sh_create_file_a(const char* name, u32 access, u32, void*, u32 disp, u32 flags, void*) {
+  teb_ensure();
+  std::string n;
+  if (!ansi_name(name, n)) return kInvalidHandle;
+  return create_file("CreateFileA", n, access, disp, flags);
+}
+
+u32 sh_read_file(void* h, void* buf, u32 n, u32* got, void* overlapped) {
+  teb_ensure();
+  if (got) *got = 0;
+  if (overlapped) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+  int fd;
+  { std::lock_guard<std::mutex> g(g_mu); auto it = g_objs.find((u64)h); fd = it == g_objs.end() || it->second.find ? -1 : it->second.fd; }
+  if (fd < 0) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+  if (n && !buf) { set_last_error(ERR_NOACCESS); return 0; }
+  u32 total = 0;
+  while (total < n) {
+    ssize_t k = read(fd, static_cast<char*>(buf) + total, n - total);
+    if (k < 0) { if (errno == EINTR) continue; set_last_error(win_error_of(errno, "/")); if (got) *got = total; return 0; }
+    if (k == 0) break;   // end of file: success with what was read
+    total += (u32)k;
+  }
+  if (got) *got = total;
+  set_last_error(0);
+  return 1;
+}
+
+u32 sh_write_file(void* h, const void* buf, u32 n, u32* put, void* overlapped) {
+  teb_ensure();
+  if (put) *put = 0;
+  if (overlapped) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+  int fd;
+  { std::lock_guard<std::mutex> g(g_mu); auto it = g_objs.find((u64)h); fd = it == g_objs.end() || it->second.find ? -1 : it->second.fd; }
+  if (fd < 0) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+  if (n && !buf) { set_last_error(ERR_NOACCESS); return 0; }
+  u32 total = 0;
+  while (total < n) {
+    ssize_t k = write(fd, static_cast<const char*>(buf) + total, n - total);
+    if (k < 0) { if (errno == EINTR) continue; set_last_error(win_error_of(errno, "/")); if (put) *put = total; return 0; }
+    total += (u32)k;
+  }
+  if (put) *put = total;
+  set_last_error(0);
+  return 1;
+}
+
+u64 sh_find_first_file_w(const uint16_t* pattern, void* data) {
+  teb_ensure();
+  std::string n;
+  if (!wide_name(pattern, n)) return kInvalidHandle;
+  return find_first("FindFirstFileW", n, data, true);
+}
+u64 sh_find_first_file_a(const char* pattern, void* data) {
+  teb_ensure();
+  std::string n;
+  if (!ansi_name(pattern, n)) return kInvalidHandle;
+  return find_first("FindFirstFileA", n, data, false);
+}
+u32 sh_find_next_file_w(void* h, void* data) { return find_next(h, data, true); }
+u32 sh_find_next_file_a(void* h, void* data) { return find_next(h, data, false); }
+
+u32 sh_find_close(void* h) {
+  teb_ensure();
+  std::lock_guard<std::mutex> g(g_mu);
+  auto it = g_objs.find((u64)h);
+  if (it == g_objs.end() || !it->second.find) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+  g_objs.erase(it);
+  set_last_error(0);
+  return 1;
+}
+
+u32 sh_get_file_attributes_w(const uint16_t* name) {
+  teb_ensure();
+  std::string n;
+  if (!wide_name(name, n)) return kInvalidAttributes;
+  return get_attributes("GetFileAttributesW", n);
+}
+u32 sh_get_file_attributes_a(const char* name) {
+  teb_ensure();
+  std::string n;
+  if (!ansi_name(name, n)) return kInvalidAttributes;
+  return get_attributes("GetFileAttributesA", n);
+}
+
+bool file_close_handle(void* h, u32& ok) {
+  std::lock_guard<std::mutex> g(g_mu);
+  auto it = g_objs.find((u64)h);
+  if (it == g_objs.end()) return false;
+  if (it->second.find) { set_last_error(ERR_INVALID_HANDLE); ok = 0; return true; }   // (a Find handle is closed by FindClose)
+  close(it->second.fd);
+  g_objs.erase(it);
+  set_last_error(0);
+  ok = 1;
+  return true;
+}
+
+}  // namespace pe

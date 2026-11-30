@@ -304,7 +304,7 @@ DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the sec
     has "[shimdll] sync: SRW try while held 0, after release 1; CS re-enter 1; TLS distinct set 1 read 1234,5678 free 1" "shims: SRW lock, critical section, TLS slots"
     has "[shimdll] TLS indexes: free 1st 1, free again 0 error 87, free never allocated 0 error 87, get freed 0 error 87, set freed 0 error 87, never reused yes, fresh one frees 1" "shims: TlsFree of an index that was never allocated or is freed already is ERROR_INVALID_PARAMETER, and so are Get and Set of it; no index is handed out twice"
     has "[shimdll] mappings: 2000 create/map/close/unmap rounds, failures 0, descriptors leaked 0; view outlives its closed handle: yes, unmap 1, unmap again 0 error 487; named, while open: error 183 shared: yes, with only a view open: error 183 same; named after all closed: error 0, fresh zeroed memory: yes; 2000 distinct names: failures 0, descriptors leaked 0" "shims: unnamed file mappings are freed with their last handle or view (2000 rounds leak no descriptor); a view outlives its closed handle; a named mapping is shared while a handle or view is open and is gone, name included, with the last of them (2000 distinct names leak no descriptor)"
-    has "[shimdll] printf: legacy exact fit returns 5, no NUL written; legacy truncation -1, count characters and no NUL, standard 5 [abcd], neither bit -2 [abc]; no buffer, count 0: 5 5 5; buffer, count 0: -1 0 5 -1, untouched; caps 4096 4096 4096 4096 4096; out of memory returns -1" "shims: _vsnprintf (bit 0) of exactly count characters returns count and writes no NUL, cut output is count characters and -1, no buffer and count 0 gives the length needed, the neither-bit mode ends in a NUL and -2; width and precision (also from * and past int) are capped at 4096; running out of memory is -1, not an exception through the thunk"
+    has "[shimdll] printf: legacy exact fit returns 5, no NUL written; legacy truncation -1, count characters and no NUL, standard 5 [abcd], neither bit -2 [abc]; no buffer, count 0: 5 5 5; buffer, count 0: -1 0 5 -1, untouched; caps 4096 4096 4096 4096 4096; out of memory returns -1; vfprintf out of memory returns -1" "shims: _vsnprintf (bit 0) of exactly count characters returns count and writes no NUL, cut output is count characters and -1, no buffer and count 0 gives the length needed, the neither-bit mode ends in a NUL and -2; width and precision (also from * and past int) are capped at 4096; running out of memory is -1, not an exception through the thunk (also through a stream: __stdio_common_vfprintf)"
     has "[shimdll] time: Sleep(50) moved GetTickCount64 by 50..1999 ms: yes" "shims: Sleep and GetTickCount64"
     has "[shimdll] WriteProcessMemory: own data 1 wrote 3 now ZZZAAAAA; read-only page 1 wrote 2 now QQ; other process 0 error 6 wrote 0; unmapped 0 error 998 wrote 0; zero bytes 1" "shims: WriteProcessMemory goes into our own memory only (another process handle: ERROR_INVALID_HANDLE; unmapped: ERROR_NOACCESS)"
     FSZ=$(nm -S bin/standin | awk '$4 == "f_80001000" { print $2 }'); [ -n "$FSZ" ] && FSZ=$((0x$FSZ))
@@ -314,10 +314,40 @@ DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the sec
         no "shims: could not read f_80001000's size from nm -S bin/standin"
     fi
     has "[shimdll] RtlLookupFunctionEntry(thunk of f_80001000): the function's own entry yes; mid-thunk NULL: yes; SysV detour thunk NULL: yes; thunk of a trampoline NULL: yes" "shims: RtlLookupFunctionEntry of HostOf's thunk answers for the game function behind it (as on Windows, where HostOf is the function); mid-thunk, detour-thunk and trampoline-thunk addresses are NULL"
-    has "fc/hsml/fc.dll: load failed (import api-ms-win-crt-stdio-l1-1-0.dll!fopen is not supported)" "shims: a file call is still refused by name (slice 07 ports them)"
+    has "fc/hsml/fc.dll: load failed (import api-ms-win-crt-stdio-l1-1-0.dll!remove is not supported)" "shims: a CRT call that is not ported is refused by name"
     has "fb/hsml/fb.dll: load failed (import bcrypt.dll!BCryptGenRandom is not supported)" "shims: an unknown bcrypt import is refused by name"
-    gone marker-fakecrt "shims: the fopen DLL's DllMain never ran"
+    gone marker-fakecrt "shims: the remove DLL's DllMain never ran"
     gone marker-fakebc "shims: the BCryptGenRandom DLL's DllMain never ran"
+    # ---- the files (tests/linux/pe/winfs, files.cpp): filedll.dll reads, writes and lists in its own mod folder under other
+    # spellings than the disk's, and every path that leaves the game and mod folders (..\\, absolute, drive, UNC, symlinks) fails
+    # with a Windows error while nothing outside is read, changed or made ----
+    rm -rf mods marker-* standin.out outside-dir outside-secret x bin/game.cfg /tmp/hsml-pe-test-never
+    dll fl filedll.dll fl.dll
+    printf 'old' > mods/fl/config.ini; printf 'game' > bin/game.cfg
+    printf 'SECRET' > outside-secret; mkdir outside-dir
+    ln -s ../../outside-secret mods/fl/evil.txt; ln -s ../../outside-dir mods/fl/outdir
+    hostout
+    has "fl/hsml/fl.dll: loaded through the PE loader" "files: the DLL with the file calls loads"
+    here marker-file "files: its DllMain ran"
+    has "[filedll] read Config.INI (config.ini on disk): 3 bytes [old]; CREATE_ALWAYS through CONFIG.ini ok, read back 5 bytes [new=1]; relative Game.CFG: 4 bytes [game]" "files: Config.INI, CONFIG.ini and /config.INI are the one config.ini on disk (read, rewrite, read back), a relative path is the game folder's, game.cfg as Game.CFG"
+    has "[filedll] CREATE_NEW Fresh.Cfg ok, again as fresh.cfg: refused error 80; TRUNCATE_EXISTING of it: ok error 0, then it holds 0 bytes; TRUNCATE_EXISTING of a missing file: refused error 2" "files: CREATE_NEW makes it once (a second spelling is ERROR_FILE_EXISTS 80), TRUNCATE_EXISTING empties it, a missing file is 2"
+    has "[filedll] attributes: file A 0x20, file W 0x20, mod folder 0x10, hsml folder W 0x10, missing error 2, missing folder error 3" "files: GetFileAttributes: file 0x20, folders 0x10, a missing file is error 2 and a missing folder error 3"
+    has "[filedll] list *.INI A: [config.ini size 5 attr 0x20] then error 18; list fresh.* W: [Fresh.Cfg size 0 attr 0x20] then error 18; list nothing* A: error 2; list in a missing folder W: error 3" "files: listing finds config.ini through *.INI (with the disk's name and size) and Fresh.Cfg through fresh.*, ends with ERROR_NO_MORE_FILES 18, no match 2, a missing folder 3"
+    has "[filedll] fopen Config.INI: ok fgets [new=1] after 5 bytes, seek end tells 5; fopen /etc/passwd NULL, ..\\..\\x for writing NULL, the symlink out for reading NULL, a mode of \"zz\" NULL" "files: the CRT's fopen, fgets, _fseeki64, _ftelli64 and fclose work inside the mod folder and fopen outside it (or with a bad mode) is NULL"
+    for h in dotdot "game folder's parent" absolute drive device unc "symlink file" "symlink folder" "through symlink" tmp "dotdot beyond root"; do
+        has "[filedll] $h: read error 5/error 5, create error 5/error 5, truncate error 5/error 5, attributes error 5/error 5" "files: $h: read, create, truncate and attributes all fail with ERROR_ACCESS_DENIED 5, in the A and the W form"
+    done
+    has "[filedll] name: read error 123/error 123, create error 123/error 123, truncate error 123/error 123, attributes error 123/error 123" "files: a name with a colon in it is ERROR_INVALID_NAME 123 (an alternate data stream is not served)"
+    has "[filedll] list outside: symlink folder error 5, /etc W error 5, drive A error 5, dotdot W error 5" "files: listing a symlinked folder, /etc, a drive and ..\\.. fails with 5"
+    has "[filedll] GetModuleHandleW(NULL): MZ yes, e_lfanew 0x80, PE signature yes, TimeDateStamp 0, sections 0, not this DLL: yes, PEB ImageBaseAddress is it: yes" "files: GetModuleHandleW(NULL) is the read-only stand-in header (MZ, e_lfanew, PE signature, no real build's stamp), not the DLL's own image, and the PEB's ImageBaseAddress is the same"
+    has "pe: CreateFileA refused \"" "files: a refusal is said in hsml.log"
+    [ "$(cat mods/fl/config.ini)" = "new=1" ] && ok "files: config.ini on disk holds what the DLL wrote" || no "files: config.ini on disk is \"$(cat mods/fl/config.ini)\""
+    [ "$(ls mods/fl | tr '\n' ' ')" = "config.ini evil.txt Fresh.Cfg hsml outdir " ] && ok "files: the mod folder holds exactly config.ini, Fresh.Cfg and what was there (no Config.INI, CONFIG.ini or other spelling)" || no "files: the mod folder holds: $(ls mods/fl | tr '\n' ' ')"
+    [ "$(cat outside-secret)" = "SECRET" ] && ok "files: the file a symlink points at outside was neither read into the mod nor changed" || no "files: outside-secret is now \"$(cat outside-secret)\""
+    [ -z "$(ls -A outside-dir)" ] && ok "files: nothing was made in the folder a symlink points at" || no "files: outside-dir holds: $(ls -A outside-dir)"
+    gone x "files: ..\\..\\x and ..\\x made nothing outside the mod and game folders"
+    gone /tmp/hsml-pe-test-never "files: /tmp/hsml-pe-test-never was not made"
+    ./bin/winfstest > winfstest.out; [ $? -eq 0 ] && ok "winfstest: $(tail -1 winfstest.out)" || no "winfstest: $(grep FAIL winfstest.out | head -3 | tr '\n' ' ')"
     ./bin/funcsymtest > funcsymtest.out; [ $? -eq 0 ] && ok "funcsymtest: $(tail -1 funcsymtest.out)" || no "funcsymtest: $(grep FAIL funcsymtest.out | head -3 | tr '\n' ' ')"
     # ---- a game ELF whose symbol table the shims cannot read (the core's own reader takes it, FuncSyms does not: the
     # .symtab's entry size is zeroed in a copy of the stand-in): RtlLookupFunctionEntry says so once, in hsml.log ----
