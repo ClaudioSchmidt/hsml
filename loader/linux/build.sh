@@ -235,7 +235,7 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         printf 'LIBRARY bcrypt.dll\nEXPORTS\nBCryptHash\n' > $D/shbc.def
         # the file calls (tests/linux/pe/testdll.cpp FILEDLL)
         printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nCreateFileW\nCreateFileA\nReadFile\nWriteFile\nFindFirstFileW\nFindFirstFileA\nFindNextFileW\nFindNextFileA\nFindClose\nGetFileAttributesW\nGetFileAttributesA\nCloseHandle\nGetModuleHandleW\n' > $D/filek32.def
-        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nfopen\nfclose\nfread\nfgets\n_fseeki64\n_ftelli64\n__acrt_iob_func\n' > $D/filecrt.def
+        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nfopen\nfclose\nfread\nfgets\n_fseeki64\n_ftelli64\n__acrt_iob_func\n__stdio_common_vfprintf\n' > $D/filecrt.def
         # (names the table does not have: a CRT call that is not ported, and a bcrypt function that is not SHA-256)
         printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nremove\n' > $D/fakecrt.def
         printf 'LIBRARY bcrypt.dll\nEXPORTS\nBCryptGenRandom\n' > $D/fakebc.def

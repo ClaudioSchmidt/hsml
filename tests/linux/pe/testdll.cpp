@@ -264,6 +264,13 @@ static void refused(const HsmlApi* api, const char* label, const char* p) {
     o = put(o, ", attributes "); o = attrs(o, false, p); *o++ = '/'; o = attrs(o, true, p);
     *o = 0; api->Log("filedll", b);
 }
+extern "C" __declspec(dllimport) int __stdio_common_vfprintf(u64, void*, const char*, void*, char*);
+static int fwr(CFile* f, const char* fmt, ...) {
+    __builtin_va_list ap; __builtin_va_start(ap, fmt);
+    int r = __stdio_common_vfprintf(0, f, fmt, nullptr, reinterpret_cast<char*>(ap));
+    __builtin_va_end(ap);
+    return r;
+}
 static const char* ftry(const char* p, const char* mode) { CFile* f = fopen(p, mode); if (!f) return "NULL"; fclose(f); return "ok"; }
 // What a write at a path does (round 3: only the calling DLL's own mod folder takes one): CreateFile with a write access (CREATE_ALWAYS,
 // CREATE_NEW, a plain write open), a creating or truncating disposition with a read access (OPEN_ALWAYS, TRUNCATE_EXISTING), fopen w, a, r+
@@ -580,6 +587,24 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(b, "std streams: fgets(stdin) "); o = put(o, g1 ? "GOT DATA" : "NULL"); o = put(o, ", fread(stdin) "); o = putn(o, r1, 10);
         o = put(o, ", fgets(stdout) "); o = put(o, g2 ? "GOT DATA" : "NULL"); o = put(o, ", fclose(stdout) "); o = put(o, c1 == -1 ? "-1" : "other");
         o = put(o, ", fclose(stdin) "); o = put(o, c0 == -1 ? "-1" : "other");
+        *o = 0; api->Log("filedll", b);
+    }
+    { // a stream the shims do not own (closed already, or never given out) is refused, not trusted: no double free, no read of freed memory
+        CFile* f1 = fopen(M("\\dbl.dat"), "w");
+        int c1 = f1 ? fclose(f1) : 99;
+        int c2 = f1 ? fclose(f1) : 99;                       // the double fclose
+        char rb[8] = {0}; char gb[8] = {0};
+        u64 r = f1 ? fread(rb, 1, 4, f1) : 99;                // use after fclose
+        char* g = f1 ? fgets(gb, 8, f1) : gb;
+        int sk = f1 ? _fseeki64(f1, 0, 0) : 99;
+        long long tl = f1 ? _ftelli64(f1) : 99;
+        int w = f1 ? fwr(f1, "x") : 99;                     // and the printf family
+        char junk[64] = {0};
+        int cj = fclose(reinterpret_cast<CFile*>(junk));      // never ours
+        o = put(b, "foreign stream: fclose "); o = putn(o, static_cast<unsigned>(c1), 10); o = put(o, ", again "); o = put(o, c2 == -1 ? "-1" : "other");
+        o = put(o, ", fread "); o = putn(o, r, 10); o = put(o, ", fgets "); o = put(o, g ? "GOT" : "NULL");
+        o = put(o, ", seek "); o = put(o, sk == -1 ? "-1" : "other"); o = put(o, ", tell "); o = put(o, tl == -1 ? "-1" : "other");
+        o = put(o, ", printf "); o = put(o, w == -1 ? "-1" : "other"); o = put(o, ", fclose of a stack buffer "); o = put(o, cj == -1 ? "-1" : "other");
         *o = 0; api->Log("filedll", b);
     }
     { // a name that is not valid UTF-16 (a lone surrogate)

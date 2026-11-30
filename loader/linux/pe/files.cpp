@@ -449,23 +449,42 @@ FILE* sh_fopen(const char* path, const char* mode) {
   }
   return f;
 }
-// (a mod must not close the host's own stdin, stdout or stderr, which __acrt_iob_func hands out)
+// A FILE* is used only if fopen gave it out and fclose has not taken it back: a stale or made-up pointer (a double fclose, a read
+// after fclose, a pointer into the host) is EBADF, never handed to libc. The host's own stdin, stdout and stderr are not ours either.
+// g_mu is held across the libc call, so a concurrent fclose cannot free a stream that another thread is reading (the calls on a
+// regular file are short, and none of them takes another lock: no lock order to keep).
 int sh_fclose(FILE* f) {
-  if (!f || f == stdin || f == stdout || f == stderr) { errno = EBADF; return -1; }
-  { std::lock_guard<std::mutex> g(g_mu); g_streams.erase(f); }   // (before fclose: the address may be handed out again at once)
+  std::lock_guard<std::mutex> g(g_mu);
+  if (g_streams.erase(f) == 0) { errno = EBADF; return -1; }
   return fclose(f);
 }
-// (nor may it read the host's own streams)
 size_t sh_fread(void* buf, size_t size, size_t n, FILE* f) {
-  if (!f || f == stdin || f == stdout || f == stderr) { errno = EBADF; return 0; }
+  std::lock_guard<std::mutex> g(g_mu);
+  if (!g_streams.count(f)) { errno = EBADF; return 0; }
   return fread(buf, size, n, f);
 }
 char* sh_fgets(char* buf, int n, FILE* f) {
-  if (!f || f == stdin || f == stdout || f == stderr) { errno = EBADF; return nullptr; }
+  std::lock_guard<std::mutex> g(g_mu);
+  if (!g_streams.count(f)) { errno = EBADF; return nullptr; }
   return fgets(buf, n, f);
 }
-int sh_fseeki64(FILE* f, int64_t off, int whence) { return f ? fseeko(f, (off_t)off, whence) : -1; }
-int64_t sh_ftelli64(FILE* f) { return f ? (int64_t)ftello(f) : -1; }
+int sh_fseeki64(FILE* f, int64_t off, int whence) {
+  std::lock_guard<std::mutex> g(g_mu);
+  if (!g_streams.count(f)) { errno = EBADF; return -1; }
+  return fseeko(f, (off_t)off, whence);
+}
+int64_t sh_ftelli64(FILE* f) {
+  std::lock_guard<std::mutex> g(g_mu);
+  if (!g_streams.count(f)) { errno = EBADF; return -1; }
+  return (int64_t)ftello(f);
+}
+// The write of the printf family: to a stream of ours, or to the host's stdout or stderr (which __acrt_iob_func hands out).
+bool sh_stream_write(FILE* f, const void* p, size_t n) {
+  if (f == stdout || f == stderr) return fwrite(p, 1, n, f) == n;
+  std::lock_guard<std::mutex> g(g_mu);
+  if (!g_streams.count(f)) { errno = EBADF; return false; }
+  return fwrite(p, 1, n, f) == n;
+}
 
 // ---- KERNEL32 ----
 
