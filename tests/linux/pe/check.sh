@@ -10,6 +10,7 @@
 # dereference in HsmlInit that the crash line names as <dll>+0x<offset>.
 cd "$1" || exit 1
 fail=0
+PY3=; command -v python3 > /dev/null 2>&1 && PY3=1   # (the cases built by byte edits need it)
 ok() { echo "ok   $1"; }
 no() { echo "FAIL $1"; fail=1; }
 has() { if grep -qF -- "$1" hsml.log; then ok "$2"; else no "$2 (no \"$1\" in hsml.log)"; fi; }
@@ -116,7 +117,7 @@ else
     has "m2/hsml/m2.dll: load failed (missing MZ signature)" "m2: no MZ"
     has "m3/hsml/m3.dll: load failed (e_lfanew outside the file)" "m3: e_lfanew outside the file"
     has "m4/hsml/m4.dll: load failed (not an x86-64 PE (machine type))" "m4: wrong machine"
-    has "m5/hsml/m5.dll: load failed (SizeOfImage zero or too large)" "m5: SizeOfImage too large"
+    has "m5/hsml/m5.dll: load failed (SizeOfImage over the 64 MB cap)" "m5: SizeOfImage over the cap"
     has "3 mod(s) loaded, some failed" "the count: a, g and up loaded"
     count "loaded through the PE loader" 2 "only g and up were loaded through the PE loader"
     gone marker-fake "f: its DllMain never ran (marker absent)"
@@ -172,9 +173,12 @@ else
     gone marker-good "nm: no code of it ran"
     # byte-patched: an HsmlInit export that is not in an executable section is refused before any code of the DLL runs, and
     # the next mod still loads (null.dll would crash the host if its HsmlInit were called; it writes marker-null in DllMain)
-    for k in data gap; do
-        rm -rf mods marker-*; cp dll/null.dll "x$k.dll"
-        python3 -I - "x$k.dll" $k <<'PY'
+    if [ -z "$PY3" ]; then
+        echo "not run (no python3): the byte-patched HsmlInit cases"
+    else
+        for k in data gap; do
+            rm -rf mods marker-*; cp dll/null.dll "x$k.dll"
+            python3 -I - "x$k.dll" $k <<'PY'
 import struct, sys
 f, mode = sys.argv[1], sys.argv[2]
 d = bytearray(open(f, 'rb').read())
@@ -200,15 +204,16 @@ for i in range(nnam):
         open(f, 'wb').write(d); sys.exit(0)
 raise SystemExit('no HsmlInit')
 PY
-        [ $? -eq 0 ] || no "x$k: could not patch the test DLL"
-        mkdir -p "mods/x$k/hsml"; cp "x$k.dll" "mods/x$k/hsml/x$k.dll"; rm -f "x$k.dll"; dll zz good.dll zz.dll
-        ( host ) 2> /dev/null || true
-        has "x$k/hsml/x$k.dll: load failed (HsmlInit export not in an executable section)" "x$k: HsmlInit pointing at a $k area is refused, by name"
-        has "[stub-ui] x$k: state 2 (HsmlUiModStatus): x$k.dll did not load (HsmlInit export not in an executable section)" "x$k: the menu row says so"
-        gone marker-null "x$k: no code of it ran"
-        has "zz/hsml/zz.dll: loaded through the PE loader" "x$k: the next mod still loads"
-        has "zz/hsml/zz.dll: init" "x$k: ... and is initialised"
-    done
+            [ $? -eq 0 ] || no "x$k: could not patch the test DLL"
+            mkdir -p "mods/x$k/hsml"; cp "x$k.dll" "mods/x$k/hsml/x$k.dll"; rm -f "x$k.dll"; dll zz good.dll zz.dll
+            ( host ) 2> /dev/null || true
+            has "x$k/hsml/x$k.dll: load failed (HsmlInit export not in an executable section)" "x$k: HsmlInit pointing at a $k area is refused, by name"
+            has "[stub-ui] x$k: state 2 (HsmlUiModStatus): x$k.dll did not load (HsmlInit export not in an executable section)" "x$k: the menu row says so"
+            gone marker-null "x$k: no code of it ran"
+            has "zz/hsml/zz.dll: loaded through the PE loader" "x$k: the next mod still loads"
+            has "zz/hsml/zz.dll: init" "x$k: ... and is initialised"
+        done
+    fi
     # the PE headers are mapped read-only: a write to them faults (HsmlInit of hdr.dll writes there)
     rm -rf mods marker-*; dll hw hdr.dll hw.dll
     ( host ) 2> /dev/null || true
@@ -231,6 +236,68 @@ PY
     has "wx/hsml/wx.dll: loaded through the PE loader (section .text is both writable and executable)" "wx: a W+X section is logged, by name"
     has "wx/hsml/wx.dll: loaded" "wx: and the DLL still loads"
     count "is both writable and executable" 1 "wx: that line, once"
+    if [ -z "$PY3" ]; then
+        echo "not run (no python3): the hostile-file cases"
+    else
+        # ---- hostile files: tests/linux/pe/hostile.py byte-patches bad.dll into one case each (one fixed refusal text per case),
+        # all in one run; a refusal is a log line and the next mod still loads, never a crash, and nothing of them ran (the marker)
+        rm -rf mods marker-* hostile; mod a hsml/a.so
+        python3 -I "$2/tests/linux/pe/hostile.py" dll/bad.dll hostile || no "hostile: could not make the DLLs"
+        tab=$(printf '\t'); nh=0; nn=0
+        while IFS=$tab read -r n t; do
+            [ "$t" = notmod ] && continue
+            mkdir -p "mods/$n/hsml"; cp "hostile/$n.dll" "mods/$n/hsml/$n.dll"; nh=$((nh + 1))
+        done < hostile/cases.tsv
+        dll zz good.dll zz.dll
+        ( host ) 2> /dev/null || no "hostile: the stand-in died"
+        while IFS=$tab read -r n t; do
+            [ "$t" = notmod ] && continue
+            has "$n/hsml/$n.dll: load failed ($t)" "hostile $n: refused ($t)"
+        done < hostile/cases.tsv
+        count "load failed" $nh "hostile: $nh refusals, one line each"
+        hasnt "CRASH" "hostile: no crash line"
+        has "zz/hsml/zz.dll: loaded through the PE loader" "hostile: the good mod after them all still loads"
+        has "2 mod(s) loaded, some failed" "hostile: the count: a and zz"
+        gone marker-bad "hostile: no DllMain of any of them ran"
+        # a well-formed export table without a usable HsmlInit (a forwarder, an unterminated name, no names): the DLL maps and is
+        # then "not a mod", as a .so without HsmlInit is (the cases marked notmod; a corrupt table is a refusal above, before DllMain)
+        rm -rf mods marker-*; mod a hsml/a.so
+        while IFS=$tab read -r n t; do
+            [ "$t" = notmod ] || continue
+            mkdir -p "mods/$n/hsml"; cp "hostile/$n.dll" "mods/$n/hsml/$n.dll"; nn=$((nn + 1))
+        done < hostile/cases.tsv
+        dll zz good.dll zz.dll
+        ( host ) 2> /dev/null || no "hostile export tables: the stand-in died"
+        while IFS=$tab read -r n t; do
+            [ "$t" = notmod ] || continue
+            has "$n/hsml/$n.dll: no HsmlInit export: not a HSML mod (unloaded)" "hostile $n: well formed, no HsmlInit: 'not a mod'"
+        done < hostile/cases.tsv
+        hasnt "CRASH" "hostile export tables: no crash line"
+        has "zz/hsml/zz.dll: loaded through the PE loader" "hostile export tables: the good mod after them still loads"
+        # files that are not files: a FIFO and a directory (never opened for reading, so no hang), an empty file, one over the cap
+        rm -rf mods marker-*; mod a hsml/a.so
+        mkdir -p mods/ff/hsml mods/dd/hsml/dd.dll mods/em/hsml mods/ov/hsml
+        mkfifo mods/ff/hsml/ff.dll; : > mods/em/hsml/em.dll; truncate -s 67108865 mods/ov/hsml/ov.dll
+        dll zz good.dll zz.dll
+        timeout 30 env LD_PRELOAD=./hsml/libhsml_preload.so ./bin/standin > /dev/null; [ $? -eq 0 ] && ok "special files: the stand-in ended (no hang)" || no "special files: the stand-in hung or died"
+        has "ff/hsml/ff.dll: load failed (not a regular file)" "ff: a FIFO is refused, not opened for reading"
+        hasnt "dd/hsml/dd.dll" "dd: a directory called .dll is never offered to the loader (the core's listing skips directories)"
+        has "em/hsml/em.dll: load failed (file empty or too large)" "em: an empty file"
+        has "ov/hsml/ov.dll: load failed (file empty or too large)" "ov: a file one byte over the 64 MB cap"
+        has "zz/hsml/zz.dll: loaded through the PE loader" "special files: the good mod after them still loads"
+        rm -f mods/ov/hsml/ov.dll   # (the sparse 64 MB file)
+        # the mapper alone, every file in a buffer that ends at a PROT_NONE page (no ASan here): a read past the file faults
+        ./bin/pemap --guard > pemap.out; [ $? -eq 0 ] && ok "pemap: both guards bite (a read past the file, and past the mapped image, faults)" || no "pemap: the guard page does not fault: $(cat pemap.out)"
+        ./bin/pemap hostile/*.dll > pemap.out; [ $? -eq 0 ] && ok "pemap: every hostile file read inside its guard buffer (no fault)" || no "pemap: a hostile file faulted"
+        while IFS=$tab read -r n t; do
+            if [ "$t" = notmod ]; then w="$n.dll: mapped"; else w="$n.dll: refused ($t)"; fi
+            grep -qxF -- "$w" pemap.out || no "pemap $n: not \"$w\""
+        done < hostile/cases.tsv
+        ok "pemap: the mapper's text for each of the $(wc -l < hostile/cases.tsv) hostile files checked"
+        # a fixed-seed loop of mutated headers, fast: each is refused with a text or maps; the process never dies
+        ./bin/pemap --fuzz 50000 1 dll/bad.dll > pemap.out; [ $? -eq 0 ] && ok "pemap: $(cat pemap.out)" || no "pemap fuzz: $(cat pemap.out)"
+        ./bin/pemap --fuzz 50000 2 dll/good.dll > pemap.out; [ $? -eq 0 ] && ok "pemap: $(cat pemap.out)" || no "pemap fuzz: $(cat pemap.out)"
+    fi
 fi
 
 [ $fail -eq 0 ] && echo "test-pe: ok" || echo "test-pe: FAILED"
