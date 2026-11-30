@@ -22,6 +22,9 @@
 //   HOOKMANY   HsmlInit hooks f_80001000 until Hook refuses (the thunk pool is full: two thunks a hook), then hooks
 //              f_80001200 once more and logs what Hook answered; with POOLODD it first takes one thunk (HostSym), so the
 //              pool is left with one thunk or none, whichever the API bridges used (the cases below run both)
+//   SHIMDLL    HsmlInit calls a representative of each shim group (KERNEL32 memory, sync, time, WriteProcessMemory and
+//              RtlLookupFunctionEntry; the UCRT string and onexit sets; bcrypt's BCryptHash) and logs each result as a
+//              "[shimdll] ..." line that check.sh compares with the contract.
 // Every variant's DllMain writes the file MARK in the current directory (raw Linux syscalls: this DLL runs on Linux),
 // so a test can tell that process-attach ran (the file is there) or did not (it is not).
 #include "hsml.h"
@@ -80,6 +83,50 @@ typedef u64 (*Fn1)(void*);
 static Fn1 g_nextOf;
 [[maybe_unused]] static u64 DetOf(void* c) { return g_nextOf(c) + 100; }
 [[maybe_unused]] static u64 DetScale(u64 a, u64 b, u64 c, u64 d) { return g_nextScale(a, b, c, d) + 1; }
+#endif
+
+#ifdef SHIMDLL
+typedef unsigned long long u64;
+extern "C" {
+// (the import library each of these comes from is in build.sh: KERNEL32.dll, the two UCRT sets and bcrypt.dll)
+__declspec(dllimport) void* VirtualAlloc(void*, u64, unsigned, unsigned);
+__declspec(dllimport) int VirtualProtect(void*, u64, unsigned, unsigned*);
+__declspec(dllimport) int VirtualFree(void*, u64, unsigned);
+__declspec(dllimport) void InitializeSRWLock(void*);
+__declspec(dllimport) void AcquireSRWLockExclusive(void*);
+__declspec(dllimport) void ReleaseSRWLockExclusive(void*);
+__declspec(dllimport) unsigned char TryAcquireSRWLockExclusive(void*);
+__declspec(dllimport) void InitializeCriticalSection(void*);
+__declspec(dllimport) void EnterCriticalSection(void*);
+__declspec(dllimport) int TryEnterCriticalSection(void*);
+__declspec(dllimport) void LeaveCriticalSection(void*);
+__declspec(dllimport) void DeleteCriticalSection(void*);
+__declspec(dllimport) unsigned TlsAlloc(void);
+__declspec(dllimport) int TlsSetValue(unsigned, void*);
+__declspec(dllimport) void* TlsGetValue(unsigned);
+__declspec(dllimport) int TlsFree(unsigned);
+__declspec(dllimport) u64 GetTickCount64(void);
+__declspec(dllimport) void Sleep(unsigned);
+__declspec(dllimport) void* GetCurrentProcess(void);
+__declspec(dllimport) int WriteProcessMemory(void*, void*, const void*, u64, u64*);
+__declspec(dllimport) u64 RtlLookupFunctionEntry(u64, u64*, void*);
+__declspec(dllimport) int strncmp(const char*, const char*, u64);
+__declspec(dllimport) u64 strcspn(const char*, const char*);
+struct OnexitTable { void* first; void* last; void* end; };
+__declspec(dllimport) int _initialize_onexit_table(OnexitTable*);
+__declspec(dllimport) int _register_onexit_function(OnexitTable*, int (*)(void));
+__declspec(dllimport) int _execute_onexit_table(OnexitTable*);
+__declspec(dllimport) unsigned BCryptHash(void*, unsigned char*, unsigned, unsigned char*, unsigned, unsigned char*, unsigned);
+}
+static char g_exitOrder[8];
+static int g_exitN;
+static int ExitA(void) { g_exitOrder[g_exitN++] = '1'; return 0; }
+static int ExitB(void) { g_exitOrder[g_exitN++] = '2'; return 0; }
+static int ExitC(void) { g_exitOrder[g_exitN++] = '3'; return 0; }
+static char g_wbuf[16] = "AAAAAAAA";
+static u64 g_srw, g_cs[5];
+static char* hex2(char* o, unsigned v) { *o++ = "0123456789abcdef"[(v >> 4) & 15]; *o++ = "0123456789abcdef"[v & 15]; return o; }
+static char* hex8(char* o, unsigned v) { for (int i = 28; i >= 0; i -= 4) *o++ = "0123456789abcdef"[(v >> i) & 15]; return o; }
 #endif
 
 #ifdef TLSDLL
@@ -227,6 +274,135 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
     o = put(o, ", MenuTakesPad = "); o = putn(o, static_cast<unsigned>(api->MenuTakesPad()), 10);
     *o = 0; api->Log("apidll", b);
     return g_nextScale != 0 && g_nextOf != 0;
+#elif defined(SHIMDLL)
+    char b[512], *o;
+    { // BCryptHash: SHA-256 of "abc" (pseudo handle 0x41), the FIPS 180-4 test vector, and of nothing
+        unsigned char out[32], none[32];
+        unsigned st = BCryptHash(reinterpret_cast<void*>(0x41), nullptr, 0, reinterpret_cast<unsigned char*>(const_cast<char*>("abc")), 3, out, 32);
+        o = put(b, "sha256(abc) = "); for (int i = 0; i < 32; i++) o = hex2(o, out[i]);
+        o = put(o, ", status "); o = hex8(o, st); *o = 0; api->Log("shimdll", b);
+        st = BCryptHash(reinterpret_cast<void*>(0x41), nullptr, 0, nullptr, 0, none, 32);
+        o = put(b, "sha256(empty) = "); for (int i = 0; i < 32; i++) o = hex2(o, none[i]);
+        o = put(o, ", status "); o = hex8(o, st); *o = 0; api->Log("shimdll", b);
+        unsigned char* in = reinterpret_cast<unsigned char*>(const_cast<char*>("abc"));
+        unsigned bad = BCryptHash(reinterpret_cast<void*>(0x1234), nullptr, 0, in, 3, out, 32);
+        unsigned sha1 = BCryptHash(reinterpret_cast<void*>(0x31), nullptr, 0, in, 3, out, 32);
+        unsigned small = BCryptHash(reinterpret_cast<void*>(0x41), nullptr, 0, in, 3, out, 16);
+        unsigned hmac = BCryptHash(reinterpret_cast<void*>(0x41), in, 3, in, 3, out, 32);
+        unsigned nullin = BCryptHash(reinterpret_cast<void*>(0x41), nullptr, 0, nullptr, 3, out, 32);
+        o = put(b, "BCryptHash statuses: unknown handle "); o = hex8(o, bad); o = put(o, ", SHA-1 "); o = hex8(o, sha1);
+        o = put(o, ", 16-byte output "); o = hex8(o, small); o = put(o, ", HMAC secret "); o = hex8(o, hmac);
+        o = put(o, ", null input with a length "); o = hex8(o, nullin); *o = 0; api->Log("shimdll", b);
+    }
+    { // strings
+        int eq3 = strncmp("abcd", "abcz", 3), lt4 = strncmp("abcd", "abcz", 4);
+        o = put(b, "strncmp(3) = "); o = putn(o, static_cast<unsigned>(eq3), 10); o = put(o, ", strncmp(4) < 0: "); o = put(o, lt4 < 0 ? "yes" : "NO");
+        o = put(o, ", strcspn = "); o = putn(o, strcspn("hello, world", ", "), 10); *o = 0; api->Log("shimdll", b);
+    }
+    { // the onexit trio: run last registered first, then the table is empty
+        OnexitTable t = {reinterpret_cast<void*>(1), reinterpret_cast<void*>(2), reinterpret_cast<void*>(3)};
+        int r0 = _initialize_onexit_table(&t);
+        bool empty = !t.first && !t.last && !t.end;
+        int r1 = _register_onexit_function(&t, ExitA) | _register_onexit_function(&t, ExitB) | _register_onexit_function(&t, ExitC);
+        int r2 = _execute_onexit_table(&t);
+        int r3 = _execute_onexit_table(&t);   // (nothing left to run)
+        o = put(b, "onexit: init "); o = putn(o, static_cast<unsigned>(r0), 10); o = put(o, empty ? " (empty)" : " (NOT empty)");
+        o = put(o, ", register "); o = putn(o, static_cast<unsigned>(r1), 10); o = put(o, ", ran "); o = put(o, g_exitOrder);
+        o = put(o, ", execute "); o = putn(o, static_cast<unsigned>(r2), 10); o = put(o, ", again "); o = putn(o, static_cast<unsigned>(r3), 10);
+        o = put(o, ", after "); o = put(o, g_exitN == 3 ? "3 calls" : "WRONG count"); *o = 0; api->Log("shimdll", b);
+    }
+    { // memory
+        char* p = static_cast<char*>(VirtualAlloc(nullptr, 4096, 0x3000, 4));
+        bool w = false;
+        if (p) { p[0] = 'x'; p[4095] = 'y'; w = p[0] == 'x' && p[4095] == 'y'; }
+        unsigned old = 0xffff;
+        int pr = p ? VirtualProtect(p, 4096, 2, &old) : 0;
+        int fr = p ? VirtualFree(p, 0, 0x8000) : 0;
+        SetLastError(0);
+        void* huge = VirtualAlloc(nullptr, 1ull << 41, 0x3000, 4);
+        o = put(b, "memory: VirtualAlloc "); o = put(o, p ? "ok" : "NULL"); o = put(o, ", writable "); o = put(o, w ? "yes" : "NO");
+        o = put(o, ", VirtualProtect "); o = putn(o, static_cast<unsigned>(pr), 10); o = put(o, " old "); o = putn(o, old, 10);
+        o = put(o, ", VirtualFree "); o = putn(o, static_cast<unsigned>(fr), 10); o = put(o, ", absurd size "); o = put(o, huge ? "NOT null" : "null");
+        o = put(o, " error "); o = putn(o, GetLastError(), 10); *o = 0; api->Log("shimdll", b);
+    }
+    { // sync
+        InitializeSRWLock(&g_srw);
+        AcquireSRWLockExclusive(&g_srw);
+        int heldTry = TryAcquireSRWLockExclusive(&g_srw) & 0xff;
+        ReleaseSRWLockExclusive(&g_srw);
+        int freeTry = TryAcquireSRWLockExclusive(&g_srw) & 0xff;
+        ReleaseSRWLockExclusive(&g_srw);
+        InitializeCriticalSection(g_cs);
+        EnterCriticalSection(g_cs);
+        int again = TryEnterCriticalSection(g_cs);   // (the owner may re-enter)
+        LeaveCriticalSection(g_cs); LeaveCriticalSection(g_cs);
+        DeleteCriticalSection(g_cs);
+        unsigned t1 = TlsAlloc(), t2 = TlsAlloc();
+        int s1 = TlsSetValue(t1, reinterpret_cast<void*>(0x1234)), s2 = TlsSetValue(t2, reinterpret_cast<void*>(0x5678));
+        u64 v1 = reinterpret_cast<u64>(TlsGetValue(t1)), v2 = reinterpret_cast<u64>(TlsGetValue(t2));
+        int fr = TlsFree(t1) & TlsFree(t2);
+        o = put(b, "sync: SRW try while held "); o = putn(o, static_cast<unsigned>(heldTry), 10); o = put(o, ", after release ");
+        o = putn(o, static_cast<unsigned>(freeTry), 10); o = put(o, "; CS re-enter "); o = putn(o, static_cast<unsigned>(again), 10);
+        o = put(o, "; TLS "); o = put(o, t1 != t2 && t1 != 0xffffffffu && t2 != 0xffffffffu ? "distinct" : "NOT distinct");
+        o = put(o, " set "); o = putn(o, static_cast<unsigned>(s1 & s2), 10); o = put(o, " read "); o = putn(o, v1, 16); o = put(o, ","); o = putn(o, v2, 16);
+        o = put(o, " free "); o = putn(o, static_cast<unsigned>(fr), 10); *o = 0; api->Log("shimdll", b);
+    }
+    { // time
+        u64 t0 = GetTickCount64();
+        Sleep(50);
+        u64 d = GetTickCount64() - t0;
+        o = put(b, "time: Sleep(50) moved GetTickCount64 by 50..1999 ms: "); o = put(o, d >= 50 && d < 2000 ? "yes" : "NO"); *o = 0; api->Log("shimdll", b);
+    }
+    { // WriteProcessMemory: own process only
+        void* me = GetCurrentProcess();
+        u64 w1 = 99, w2 = 99, w3 = 99, w4 = 99, w5 = 99;
+        int r1 = WriteProcessMemory(me, g_wbuf, "ZZZ", 3, &w1);
+        char* p = static_cast<char*>(VirtualAlloc(nullptr, 4096, 0x3000, 4));
+        p[0] = 'a'; p[1] = 'b';
+        unsigned old;
+        VirtualProtect(p, 4096, 2, &old);   // read-only: only /proc/self/mem gets a write through
+        int r2 = WriteProcessMemory(me, p, "QQ", 2, &w2);
+        char c0 = p[0], c1 = p[1];
+        SetLastError(0);
+        int r3 = WriteProcessMemory(reinterpret_cast<void*>(0x1234), g_wbuf + 8, "BAD", 3, &w3);
+        unsigned e3 = GetLastError();
+        SetLastError(0);
+        int r4 = WriteProcessMemory(me, reinterpret_cast<void*>(8), "x", 1, &w4);
+        unsigned e4 = GetLastError();
+        int r5 = WriteProcessMemory(me, g_wbuf, "", 0, &w5);
+        o = put(b, "WriteProcessMemory: own data "); o = putn(o, static_cast<unsigned>(r1), 10); o = put(o, " wrote "); o = putn(o, w1, 10);
+        o = put(o, " now "); g_wbuf[8] = 0; o = put(o, g_wbuf);
+        o = put(o, "; read-only page "); o = putn(o, static_cast<unsigned>(r2), 10); o = put(o, " wrote "); o = putn(o, w2, 10);
+        o = put(o, " now "); *o++ = c0; *o++ = c1;
+        o = put(o, "; other process "); o = putn(o, static_cast<unsigned>(r3), 10); o = put(o, " error "); o = putn(o, e3, 10);
+        o = put(o, " wrote "); o = putn(o, w3, 10); o = put(o, "; unmapped "); o = putn(o, static_cast<unsigned>(r4), 10);
+        o = put(o, " error "); o = putn(o, e4, 10); o = put(o, " wrote "); o = putn(o, w4, 10);
+        o = put(o, "; zero bytes "); o = putn(o, static_cast<unsigned>(r5), 10); *o = 0; api->Log("shimdll", b);
+    }
+    { // RtlLookupFunctionEntry: the game ELF's sized function symbols (hos_addr_f1000 holds f_80001000's raw host address)
+        u64 raw = *reinterpret_cast<u64*>(api->HostSym("hos_addr_f1000"));
+        u64 base = 0xdead, base2 = 0xdead, base3 = 0xdead, base4 = 0xdead, base5 = 0xdead;
+        const unsigned* rf = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(raw, &base, nullptr));
+        u64 begin = rf ? base + rf[0] : 0, size = rf ? static_cast<u64>(rf[1]) - rf[0] : 0;
+        const unsigned* mid = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(raw + 1, &base2, nullptr));
+        bool midSame = mid && mid == rf && base2 == base;   // (the same stable entry, as on Windows: a caller may hold several)
+        const unsigned* last = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(raw + size - 1, &base4, nullptr));
+        const unsigned* past = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(raw + size, &base5, nullptr));
+        u64 data = reinterpret_cast<u64>(&g_val);
+        bool dataNull = RtlLookupFunctionEntry(data, &base3, nullptr) == 0 && base3 == 0;
+        bool dllNull = RtlLookupFunctionEntry(reinterpret_cast<u64>(&__ImageBase) + 0x1000, &base3, nullptr) == 0;
+        bool zeroNull = RtlLookupFunctionEntry(0, &base3, nullptr) == 0;
+        o = put(b, "RtlLookupFunctionEntry(f_80001000): found "); o = put(o, rf ? "yes" : "NO"); o = put(o, ", ImageBase + Begin == the host address: ");
+        o = put(o, rf && begin == raw ? "yes" : "NO"); o = put(o, ", size "); o = putn(o, size, 10);
+        o = put(o, ", UnwindData "); o = putn(o, rf ? rf[2] : 99, 10);
+        o = put(o, ", middle finds it: "); o = put(o, midSame ? "yes" : "NO");
+        o = put(o, ", last byte finds it: "); o = put(o, last && last[0] == rf[0] ? "yes" : "NO");
+        o = put(o, ", first byte after: "); o = put(o, past != rf ? "another or none" : "SAME");
+        o = put(o, ", data NULL: "); o = put(o, dataNull ? "yes" : "NO");
+        o = put(o, ", DLL NULL: "); o = put(o, dllNull ? "yes" : "NO");
+        o = put(o, ", 0 NULL: "); o = put(o, zeroNull ? "yes" : "NO"); *o = 0; api->Log("shimdll", b);
+    }
+    return 1;
 #else
     char b[256], *o;
 #ifdef FAKEIMP
