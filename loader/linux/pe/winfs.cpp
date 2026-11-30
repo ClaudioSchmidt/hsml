@@ -66,6 +66,7 @@ std::vector<std::string> roots_now() {
 }
 
 // The entry of dir named name: exactly, else without regard to case (ASCII). False: none.
+// (its lstat and opendir are path-based but only choose a name: the real open goes through the confined open, so a race here cannot escape the roots)
 bool match_entry(const std::string& dir, const std::string& name, std::string& found) {
   std::string full = dir == "/" ? "/" + name : dir + "/" + name;
   struct stat st;
@@ -204,6 +205,14 @@ int open_walk(int rootfd, const std::string& rel, int flags, unsigned mode) {
   }
   int fd = openat(cur, comps.back().c_str(), flags | O_NOFOLLOW, mode);
   int e = errno;
+  struct stat st;
+  // like openat2 (a link that leads out is refused): a final component that is a symlink is EACCES, whatever the flags made of it.
+  // A directory-only open of a link gives ENOTDIR, an O_PATH open gives the link itself. A plain file under O_DIRECTORY stays ENOTDIR.
+  if (fd < 0 && e == ENOTDIR && (flags & O_DIRECTORY) && fstatat(cur, comps.back().c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode))
+    e = ELOOP;
+  else if (fd >= 0 && (flags & O_PATH) && fstat(fd, &st) == 0 && S_ISLNK(st.st_mode)) {
+    close(fd); fd = -1; e = ELOOP;
+  }
   close(cur);
   if (fd < 0) errno = e == ELOOP ? EACCES : e;
   return fd;
