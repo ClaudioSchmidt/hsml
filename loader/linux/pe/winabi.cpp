@@ -13,6 +13,8 @@
 #include <cstring>
 #include <mutex>
 
+#include "tls.hpp"
+
 
 extern "C" {
 __attribute__((visibility("hidden"))) void hsml_win_entry();
@@ -160,6 +162,7 @@ namespace {
 
 thread_local uint8_t* t_teb = nullptr;
 constexpr size_t kTebSize = 0x2000;
+constexpr size_t kTebTlsArray = 0x1800;   // 128 entries, ending where the stand-in PEB starts (0x1c00)
 
 }  // namespace
 
@@ -195,7 +198,10 @@ uint64_t fake_main_image() {
 }
 
 bool teb_ensure() {
-    if (t_teb) return true;
+    if (t_teb) {
+        if (!tls_thread_current()) tls_sync_thread(t_teb + kTebTlsArray);   // a DLL was registered or released since
+        return true;
+    }
     // Not a GET_GS == 0 check: a new thread inherits its creator's gs base, so it would share that TEB.
     // t_teb (per thread) is the only record of "this thread set up its own".
     void* m = mmap(nullptr, kTebSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -217,7 +223,7 @@ bool teb_ensure() {
     put(kTebSelf, reinterpret_cast<uint64_t>(t));
     put(kTebPid, static_cast<uint64_t>(getpid()));
     put(kTebTid, static_cast<uint64_t>(syscall(SYS_gettid)));
-    put(kTebTlsPtr, reinterpret_cast<uint64_t>(t + 0x1800));   // (no static TLS yet: an empty array)
+    put(kTebTlsPtr, reinterpret_cast<uint64_t>(t + kTebTlsArray));   // the static TLS blocks by _tls_index (tls.cpp)
     put(kTebPeb, reinterpret_cast<uint64_t>(t + 0x1c00));      // zeroed stand-in PEB ...
     put(0x1c10, fake_main_image());                            // ... whose ImageBaseAddress (+0x10) is the fake header
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, reinterpret_cast<unsigned long>(t)) != 0) {
@@ -229,6 +235,7 @@ bool teb_ensure() {
         ~Free() { if (t_teb) { munmap(t_teb, kTebSize); t_teb = nullptr; } }
     } freeAtExit;
     (void)freeAtExit;
+    tls_sync_thread(t + kTebTlsArray);   // this thread's blocks, and DLL_THREAD_ATTACH for the active DLLs
     return true;
 }
 

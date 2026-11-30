@@ -25,6 +25,7 @@
 #include "../../../hsml.h"
 #include "image.hpp"
 #include "shims.hpp"
+#include "tls.hpp"
 #include "winabi.hpp"
 
 namespace pe {
@@ -175,13 +176,17 @@ void DllMainCrash(const char* what, uint64_t at, const char* file, uint64_t off)
     (void)at;
     siglongjmp(g_dmJmp, 1);
 }
-// true: DllMain returned (its value in r); false: it faulted (crash = what and where)
-bool __attribute__((noinline)) RunDllMain(uint8_t* entry, uint8_t* base, const Guard& guard, uint64_t& r, DmFault& crash) {
+// The DLL's first entry: its TLS callbacks with DLL_PROCESS_ATTACH (when it has a TLS slot), then DllMain (when it has an
+// entry point), both under the guard.
+// true: they returned (DllMain's value in r, 1 without a DllMain); false: one faulted (crash = what and where)
+bool __attribute__((noinline)) RunDllMain(uint8_t* entry, uint8_t* base, int tlsSlot, const Guard& guard, uint64_t& r, DmFault& crash) {
     void* gd = guard.on(DllMainCrash);
     g_dmTid.store(syscall(SYS_gettid));
     volatile bool returned = false;
     if (sigsetjmp(g_dmJmp, 1) == 0) {
-        r = win_callv(entry, base, 1, 0);
+        r = 1;
+        if (tlsSlot >= 0) tls_process_attach(tlsSlot);
+        if (entry) r = win_callv(entry, base, 1, 0);
         returned = true;
     }
     g_dmTid.store(0);
@@ -189,6 +194,13 @@ bool __attribute__((noinline)) RunDllMain(uint8_t* entry, uint8_t* base, const G
     if (!returned) crash = g_dmFault;
     return returned;
 }
+
+// A TLS slot taken by a load that is not (yet) accepted: given back on every way out but the accepted one.
+struct TlsHold {
+    int slot = -1;
+    bool kept = false;
+    ~TlsHold() { if (slot >= 0 && !kept) tls_release(slot); }
+};
 
 void fail(char* log, size_t logCap, char* reason, size_t reasonCap, const std::string& why) {
     snprintf(log, logCap, "%s", why.c_str());
@@ -223,6 +235,16 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
     if (initRva && !InCode(img, initRva)) { fail(log, logCap, reason, reasonCap, "HsmlInit export not in an executable section"); return nullptr; }
     std::string perr, wx;
     if (!Protect(img, perr, wx)) { fail(log, logCap, reason, reasonCap, perr); return nullptr; }
+    // static TLS: the slot's number goes into the image's _tls_index before any of its code runs
+    TlsHold tls;
+    if (img.tls.present) {
+        std::vector<uint64_t> cbs;
+        for (uint32_t rva : img.tls.callbackRvas) cbs.push_back(reinterpret_cast<uint64_t>(img.base + rva));
+        tls.slot = tls_register(img.base + img.tls.dataRva, img.tls.dataSize, img.tls.zeroFill, img.tls.align, cbs, reinterpret_cast<uint64_t>(img.base), err);
+        if (tls.slot < 0) { fail(log, logCap, reason, reasonCap, err); return nullptr; }
+        uint32_t index = static_cast<uint32_t>(tls.slot);
+        memcpy(img.base + img.tls.indexRva, &index, sizeof index);
+    }
     m.base = reinterpret_cast<uint64_t>(img.base); m.size = img.size;
     snprintf(m.path, sizeof m.path, "%s", path);
     // registered before DllMain runs (it may be the code that faults: the crash handler names <dll>+0x<offset> from
@@ -235,11 +257,11 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
         if (!player.empty()) snprintf(reason, reasonCap, "%s", player.c_str());
         return nullptr;   // (the image unmaps with img: no code of it runs again)
     };
-    if (img.entry) {
-        // DllMain(hinst, DLL_PROCESS_ATTACH, 0); FALSE refuses the load
+    if (img.entry || tls.slot >= 0) {
+        // the TLS callbacks, then DllMain(hinst, DLL_PROCESS_ATTACH, 0); FALSE refuses the load
         uint64_t r = 0;
         DmFault crash;
-        if (!RunDllMain(img.base + img.entry, img.base, guard, r, crash)) {
+        if (!RunDllMain(img.entry ? img.base + img.entry : nullptr, img.base, tls.slot, guard, r, crash)) {
             char where[320];
             snprintf(where, sizeof where, "%s+0x%llx", crash.file, static_cast<unsigned long long>(crash.off));
             return refuse(std::string("DllMain crashed: ") + crash.what + " at " + where, std::string("DllMain crashed at ") + where);
@@ -248,6 +270,7 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
         if (!(static_cast<uint32_t>(r))) return refuse("DllMain returned FALSE", "");
     }
     m.initRva = initRva;
+    if (tls.slot >= 0) { tls_activate(tls.slot); tls.kept = true; }   // (threads get DLL_THREAD_ATTACH from now on)
     img.Release();   // stays mapped: a DLL is never unloaded
     if (how && howCap) {
         snprintf(how, howCap, "loaded through the PE loader");

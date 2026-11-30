@@ -9,11 +9,13 @@
 //   3  the negative cases: the checks above must notice a callee that clobbers rbx and r12, and a trampoline that is
 //      the bare System V function (no thunk): without them, a check that never fails would pass.
 // Exit 0: all of it held; every line is "ok ..." or "FAIL ...".
+#include "../../../loader/linux/pe/tls.hpp"
 #include "../../../loader/linux/pe/winabi.hpp"
 
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 
 extern "C" {
 // the Windows x64 callee of test 1: records what it was given. (Hidden: reached from the assembly below by name.)
@@ -146,6 +148,26 @@ call_marked:                                # System V: after its six pushes and
     ret
 )");
 
+extern "C" {
+__attribute__((visibility("hidden"))) uint64_t tls_cb_reasons;   // 1 per reason-1 call, 0x100 per reason-2 call
+uint64_t win_tls_cb(uint64_t, uint64_t, uint64_t);               // (Windows x64 TLS callback; only reached through win_callv)
+}
+asm(R"(
+    .text
+    .globl win_tls_cb
+    .type win_tls_cb,@function
+win_tls_cb:                                 # rcx = image base, rdx = reason, r8 = reserved
+    cmp $1, %edx
+    jne 1f
+    addq $1, tls_cb_reasons(%rip)
+    jmp 2f
+1:  cmp $2, %edx
+    jne 2f
+    addq $0x100, tls_cb_reasons(%rip)
+2:  mov $1, %eax
+    ret
+)");
+
 namespace {
 int g_fail = 0;
 void ok(bool good, const char* what) { printf("%s %s\n", good ? "ok  " : "FAIL", what); if (!good) g_fail = 1; }
@@ -191,6 +213,58 @@ int main() {
     reinterpret_cast<uint64_t (*)(uint64_t)>(det)(41);
     ok(det_rsi_after == 0 && det_rdi_after == 0 && memcmp(xmm_after, xmm_before, sizeof xmm_after) != 0,
        "negative: without make_win_thunk the trampoline clobbers rsi, rdi and xmm6-15, and the check sees it");
+    // 5: static TLS on its own (loader/linux/pe/tls.cpp): what Load's validation never lets reach tls_register is refused
+    // there too (checked here directly), and a thread gets its attach callback once however often the registry changes
+    {
+        std::string e;
+        std::vector<uint64_t> none, many(pe::kTlsMaxCallbacks + 1, 1);
+        const uint8_t tm[4] = {1, 2, 3, 4};
+        ok(pe::tls_register(tm, pe::kTlsMaxBlock + 1, 0, 16, none, 0, e) == -1 && e == "thread-local data is too large", "tls_register: a template over 1 MiB is refused");
+        e.clear();
+        ok(pe::tls_register(tm, 4, SIZE_MAX, 16, none, 0, e) == -1 && e == "thread-local data is too large", "tls_register: a zero fill that overflows the sum is refused");
+        e.clear();
+        ok(pe::tls_register(tm, 4, 0, 16, many, 0, e) == -1 && e == "too many TLS callbacks", "tls_register: 17 callbacks are refused");
+        for (size_t bad : {size_t(0), size_t(3), size_t(16384)}) {
+            e.clear();
+            ok(pe::tls_register(tm, 4, 0, bad, none, 0, e) == -1 && e == "bad TLS alignment", "tls_register: an alignment of 0, 3 or 16384 is refused");
+        }
+        std::vector<uint64_t> cb{reinterpret_cast<uint64_t>(&win_tls_cb)};
+        std::vector<uint64_t> cb16(pe::kTlsMaxCallbacks, reinterpret_cast<uint64_t>(&win_tls_cb));
+        e.clear();
+        int s16 = pe::tls_register(tm, 4, 0, 16, cb16, 0, e);
+        ok(s16 >= 0, "tls_register: 16 callbacks and an alignment of 16 are accepted");
+        pe::tls_release(s16);
+        int slot = pe::tls_register(tm, 4, 12, 4096, cb, 0, e);
+        ok(slot >= 0, "tls_register: a template with an alignment of 4096 is accepted");
+        tls_cb_reasons = 0;
+        pe::tls_process_attach(slot);   // (this thread: reason 1 only)
+        ok(tls_cb_reasons == 1, "tls_process_attach: the callback runs once, with reason 1");
+        pe::tls_activate(slot);
+        pe::teb_ensure();
+        ok(tls_cb_reasons == 1, "tls_activate: the loading thread never gets a thread-attach as well");
+        uint64_t seen = 0, again = 0, aligned = 0, fresh = 0;
+        std::thread th([&] {
+            pe::teb_ensure();
+            seen = tls_cb_reasons;
+            std::string e2;
+            int other = pe::tls_register(tm, 4, 0, 16, none, 0, e2);   // (the registry changes: this thread syncs again)
+            pe::teb_ensure();
+            again = tls_cb_reasons;
+            { uint64_t a2, p2; memcpy(&a2, pe::teb_current() + pe::kTebTlsPtr, 8); memcpy(&p2, reinterpret_cast<uint8_t*>(a2) + 8 * other, 8); fresh = p2 != 0; }
+            pe::tls_release(other);
+            pe::teb_ensure();
+            uint64_t arr, p;
+            memcpy(&arr, pe::teb_current() + pe::kTebTlsPtr, 8);
+            memcpy(&p, reinterpret_cast<uint8_t*>(arr) + 8 * slot, 8);
+            aligned = (p % 4096 == 0 && p != 0 && memcmp(reinterpret_cast<void*>(p), tm, 4) == 0) ? 1 : 0;
+        });
+        th.join();
+        ok(seen == 0x101, "tls sync: a new thread gets one thread-attach callback at its first entry");
+        ok(again == 0x101, "tls sync: it does not get it again when the registry changes later");
+        ok(fresh == 1, "tls sync: a slot registered after the thread's first sync gets its block at the thread's next entry");
+        ok(aligned == 1, "tls sync: the thread's block is aligned to 4096 and starts with the template");
+        pe::tls_release(slot);
+    }
     // 4: thunk_room tells how many thunks are left, so a caller can check before an act it cannot undo; at the end the
     // pool is full, thunk_room is 0 and the next make fails with the "full" text
     size_t room = pe::thunk_room();

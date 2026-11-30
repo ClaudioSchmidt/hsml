@@ -14,6 +14,14 @@
 //   APIDLL     HsmlInit uses the rest of the API: version and size, HostOf (called, and hooked through HookHost), null detours
 //              (refused), HostSym (a function with 8 arguments, data,
 //              a name that is not there), HookHost (hos_scale: adds 1), Log and LogLevel, the four menu functions
+//   TLSDLL     a native static TLS directory (hand-made: mingw g++ emulates thread_local, and there is no CRT): an int
+//              counter that starts at 7 in the template, 64 bytes of zero fill, and a TLS callback. The callback and
+//              DllMain append "<who> reason <n> cnt <value of the counter on this thread>" to the file tls-events; HsmlInit
+//              hooks f_80001000 with a detour that adds 1 to the counter and logs it and the first zero-fill int.
+//              With TLSCRASH the callback writes through a null pointer on DLL_PROCESS_ATTACH. (DMFALSE works with it.)
+//   HOOKMANY   HsmlInit hooks f_80001000 until Hook refuses (the thunk pool is full: two thunks a hook), then hooks
+//              f_80001200 once more and logs what Hook answered; with POOLODD it first takes one thunk (HostSym), so the
+//              pool is left with one thunk or none, whichever the API bridges used (the cases below run both)
 // Every variant's DllMain writes the file MARK in the current directory (raw Linux syscalls: this DLL runs on Linux),
 // so a test can tell that process-attach ran (the file is there) or did not (it is not).
 #include "hsml.h"
@@ -54,7 +62,7 @@ static long long sc(long long n, long long a, long long b, long long c, long lon
     return o;
 }
 
-#if defined(HOOKDLL) || defined(APIDLL)
+#if defined(HOOKDLL) || defined(APIDLL) || defined(TLSDLL) || defined(HOOKMANY)
 typedef unsigned long long u64;
 // (a Windows x64 function: what mingw makes of any function here. HSML must reach it through a SysV-callable bridge)
 typedef u64 (*Fn4)(void*, u64, u64, u64);
@@ -74,10 +82,58 @@ static Fn1 g_nextOf;
 [[maybe_unused]] static u64 DetScale(u64 a, u64 b, u64 c, u64 d) { return g_nextScale(a, b, c, d) + 1; }
 #endif
 
+#ifdef TLSDLL
+extern "C" {
+unsigned _tls_index = 0;                                 // the loader writes the slot here
+extern char __tls_start__ asm("___tls_start__");         // the linker's bounds of the .tls section (the template)
+extern char __tls_end__ asm("___tls_end__");
+}
+__attribute__((section(".tls"), used)) static int tls_cnt = 7;
+// this thread's block: gs:[0x58] is the TLS array, entry _tls_index the block, the template at its start
+static char* tls_block() {
+    char* arr; asm volatile("movq %%gs:0x58,%0" : "=r"(arr));
+    return *reinterpret_cast<char**>(arr + 8ull * _tls_index);
+}
+static int* tls_counter() { return reinterpret_cast<int*>(tls_block() + (&reinterpret_cast<char&>(tls_cnt) - &__tls_start__)); }
+static int* tls_fill() { return reinterpret_cast<int*>(tls_block() + (&__tls_end__ - &__tls_start__)); }   // (SizeOfZeroFill 64)
+static void tls_event(const char* who, unsigned long reason) {
+    char b[96], *o = put(b, who); o = put(o, " reason "); o = putn(o, reason, 10); o = put(o, " cnt "); o = putn(o, static_cast<unsigned>(*tls_counter()), 10); *o++ = '\n';
+    long long fd = sc(257, -100, reinterpret_cast<long long>("tls-events"), 0x441, 0644);   // O_WRONLY|O_CREAT|O_APPEND
+    if (fd >= 0) { sc(1, fd, reinterpret_cast<long long>(b), o - b, 0); sc(3, fd, 0, 0, 0); }
+}
+static void __stdcall TlsCb(void*, unsigned long reason, void*) {
+#ifdef TLSCRASH
+    if (reason == 1) *static_cast<volatile int*>(nullptr) = 1;
+#endif
+    tls_event("tls-callback", reason);
+}
+__attribute__((used)) static void (__stdcall* const g_tlsCbs[])(void*, unsigned long, void*) = {TlsCb, nullptr};
+struct TlsDir { u64 start, end, index, callbacks; unsigned zeroFill, chars; };
+extern "C" { __attribute__((section(".rdata$T"))) extern const TlsDir _tls_used; }
+__attribute__((used, section(".rdata$T"))) extern const TlsDir _tls_used = {
+    reinterpret_cast<u64>(&__tls_start__), reinterpret_cast<u64>(&__tls_end__), reinterpret_cast<u64>(&_tls_index),
+    reinterpret_cast<u64>(g_tlsCbs), 64, 0};
+static const HsmlApi* g_tlsApi;
+static Fn4 g_nextT;
+static u64 DetT(void* c, u64 a, u64 b, u64 d) {
+    int v = ++*tls_counter();
+    char m[96], *o = put(m, "f_80001000: counter now "); o = putn(o, static_cast<unsigned>(v), 10);
+    o = put(o, ", fill "); o = putn(o, static_cast<unsigned>(*tls_fill()), 10); *o = 0;
+    g_tlsApi->Log("tlsdll", m);
+    return g_nextT(c, a, b, d);
+}
+#endif
+#ifdef HOOKMANY
+static u64 DetMany(void*, u64, u64, u64) { return 777; }   // (never calls on: nothing here needs the trampolines)
+#endif
+
 extern "C" int __stdcall DllMain(void*, unsigned long reason, void*) {
     if (reason == 1) {
         long long fd = sc(257, -100, static_cast<long long>(reinterpret_cast<unsigned long long>(MARK)), 0x241, 0644);   // openat(AT_FDCWD, MARK, O_WRONLY|O_CREAT|O_TRUNC)
         if (fd >= 0) { sc(3, fd, 0, 0, 0); }                                    // close
+#ifdef TLSDLL
+        tls_event("DllMain", reason);
+#endif
 #ifdef DMCRASH
         *static_cast<volatile int*>(nullptr) = 1;
 #endif
@@ -97,6 +153,22 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
 #endif
 #ifdef NULLINIT
     *static_cast<volatile int*>(nullptr) = 1;
+    return 1;
+#elif defined(TLSDLL)
+    g_tlsApi = api;
+    g_nextT = reinterpret_cast<Fn4>(api->Hook("tlsdll", 0x80001000, reinterpret_cast<void*>(DetT)));
+    api->Log("tlsdll", g_nextT ? "hooked" : "hook refused");
+    return g_nextT != nullptr;
+#elif defined(HOOKMANY)
+#ifdef POOLODD
+    api->HostSym("hos_sum8");
+#endif
+    int n = 0;
+    while (n < 5000 && api->Hook("hookmany", 0x80001000, reinterpret_cast<void*>(DetMany))) n++;
+    void* last = api->Hook("hookmany", 0x80001200, reinterpret_cast<void*>(DetMany));
+    char m[96], *o = put(m, "hooks until refusal: "); o = putn(o, static_cast<unsigned>(n), 10);
+    o = put(o, ", then Hook(f_80001200) = "); o = putn(o, reinterpret_cast<u64>(last), 10); *o = 0;
+    api->Log("hookmany", m);
     return 1;
 #elif defined(HOOKDLL)
     g_next1000 = reinterpret_cast<Fn4>(api->Hook("hookdll", 0x80001000, reinterpret_cast<void*>(Det1000)));

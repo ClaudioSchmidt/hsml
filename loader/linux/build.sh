@@ -181,7 +181,7 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
     $CXX $FLAGS $SO -Isdk -o $T/bin/startmod.so tests/linux/startmod.cpp   # (a .so mod hooking f_80001000, the chain partner of the DLL)
     $CXX $FLAGS $SO -o $T/bin/menuui.so tests/linux/pe/menuui.cpp         # (a hsml-ui that answers 1 to IsOpen and TakesPad)
     # (the call bridges alone, against Windows x64 code written in assembly there: tests/linux/pe/abitest.cpp)
-    $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/abitest tests/linux/pe/abitest.cpp loader/linux/pe/winabi.cpp
+    $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/abitest tests/linux/pe/abitest.cpp loader/linux/pe/winabi.cpp loader/linux/pe/tls.cpp
     # (the mapper alone, files read at the end of a guard page: no ASan, UBSan or valgrind here; tests/linux/pe/pemap.cpp)
     $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/pemap tests/linux/pe/pemap.cpp loader/linux/pe/image.cpp
     W=
@@ -213,6 +213,11 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         $W $WF -DMARK='"marker-hookfail"' -DHOOKDLL -DHOOKFAIL -o $D/hookfail.dll tests/linux/pe/testdll.cpp $D/libk32.a
         $W $WF -DMARK='"marker-hooktwice"' -DHOOKDLL -DHOOKTWICE -o $D/hooktwice.dll tests/linux/pe/testdll.cpp $D/libk32.a
         $W $WF -DMARK='"marker-api"' -DAPIDLL -o $D/apidll.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-tls"' -DTLSDLL -o $D/tlsdll.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-tlsfalse"' -DTLSDLL -DDMFALSE -o $D/tlsfalse.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-tlscrash"' -DTLSDLL -DTLSCRASH -o $D/tlscrash.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-hookmany"' -DHOOKMANY -o $D/hookmany.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-hookodd"' -DHOOKMANY -DPOOLODD -o $D/hookodd.dll tests/linux/pe/testdll.cpp $D/libk32.a
     fi
     exec sh tests/linux/pe/check.sh $T "$(pwd)"
     ;;
