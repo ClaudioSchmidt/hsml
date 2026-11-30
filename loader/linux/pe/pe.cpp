@@ -330,4 +330,6 @@ bool ModuleOf(const void* addr, char* path, size_t cap, uint64_t* base) {
     return false;
 }
 
+void NoteToLog(const char* text) { Say(text); }
+
 }  // namespace pe

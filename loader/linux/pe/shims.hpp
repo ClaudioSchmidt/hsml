@@ -9,6 +9,9 @@ namespace pe {
 // The Win64 entry for an import (cached per function), or nullptr: not in the table (or an import by ordinal, which
 // the table has no names for), or no bridge could be made for a known import (then bridgeFail is true, and
 // thunk_failure() says why), else false.
+// Writes text to the core's log (hsml.log) as a "pe:" line; nothing before the core has handed over its API.
+void NoteToLog(const char* text);
+
 void* Resolve(const Import& imp, bool& bridgeFail);
 
 }  // namespace pe

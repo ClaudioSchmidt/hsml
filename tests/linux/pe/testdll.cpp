@@ -86,6 +86,9 @@ static Fn1 g_nextOf;
 #endif
 
 #ifdef SHIMDLL
+typedef unsigned long long (*FnP)(void*);
+static FnP g_nextPass;
+static unsigned long long DetPass(void* c) { return g_nextPass(c); }
 typedef unsigned long long u64;
 extern "C" {
 // (the import library each of these comes from is in build.sh: KERNEL32.dll, the two UCRT sets and bcrypt.dll)
@@ -110,6 +113,11 @@ __declspec(dllimport) void Sleep(unsigned);
 __declspec(dllimport) void* GetCurrentProcess(void);
 __declspec(dllimport) int WriteProcessMemory(void*, void*, const void*, u64, u64*);
 __declspec(dllimport) u64 RtlLookupFunctionEntry(u64, u64*, void*);
+__declspec(dllimport) void* CreateFileMappingA(void*, void*, unsigned, unsigned, unsigned, const char*);
+__declspec(dllimport) void* MapViewOfFile(void*, unsigned, unsigned, unsigned, u64);
+__declspec(dllimport) int UnmapViewOfFile(void*);
+__declspec(dllimport) int CloseHandle(void*);
+__declspec(dllimport) int __stdio_common_vsprintf(u64, char*, u64, const char*, void*, char*);
 __declspec(dllimport) int strncmp(const char*, const char*, u64);
 __declspec(dllimport) u64 strcspn(const char*, const char*);
 struct OnexitTable { void* first; void* last; void* end; };
@@ -118,6 +126,23 @@ __declspec(dllimport) int _register_onexit_function(OnexitTable*, int (*)(void))
 __declspec(dllimport) int _execute_onexit_table(OnexitTable*);
 __declspec(dllimport) unsigned BCryptHash(void*, unsigned char*, unsigned, unsigned char*, unsigned, unsigned char*, unsigned);
 }
+// The lowest free file descriptor (open and close /dev/null): a leak of descriptors moves it up.
+static long long probe_fd() { long long fd = sc(2, reinterpret_cast<long long>("/dev/null"), 0, 0, 0); if (fd >= 0) sc(3, fd, 0, 0, 0); return fd; }
+static int vs(u64 opts, char* buf, u64 n, const char* fmt, ...) {
+    __builtin_va_list ap; __builtin_va_start(ap, fmt);
+    int r = __stdio_common_vsprintf(opts, buf, n, fmt, nullptr, reinterpret_cast<char*>(ap));
+    __builtin_va_end(ap);
+    return r;
+}
+static unsigned long long vm_bytes() {   // the first number of /proc/self/statm is the address space in pages
+    char t[64]; long long fd = sc(2, reinterpret_cast<long long>("/proc/self/statm"), 0, 0, 0);
+    if (fd < 0) return 0;
+    long long n = sc(0, fd, reinterpret_cast<long long>(t), 63, 0); sc(3, fd, 0, 0, 0);
+    unsigned long long v = 0;
+    for (long long i = 0; i < n && t[i] >= '0' && t[i] <= '9'; i++) v = v * 10 + static_cast<unsigned>(t[i] - '0');
+    return v * 4096;
+}
+static char g_bigfmt[130000];
 static char g_exitOrder[8];
 static int g_exitN;
 static int ExitA(void) { g_exitOrder[g_exitN++] = '1'; return 0; }
@@ -347,6 +372,76 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(o, " set "); o = putn(o, static_cast<unsigned>(s1 & s2), 10); o = put(o, " read "); o = putn(o, v1, 16); o = put(o, ","); o = putn(o, v2, 16);
         o = put(o, " free "); o = putn(o, static_cast<unsigned>(fr), 10); *o = 0; api->Log("shimdll", b);
     }
+    { // TLS indexes: an index that was never allocated or is already freed is refused, as on Windows; a freed one is not handed out again
+        unsigned t = TlsAlloc();
+        int f1 = TlsFree(t);
+        SetLastError(0); int f2 = TlsFree(t); unsigned e2 = GetLastError();
+        SetLastError(0); int f3 = TlsFree(63 == t ? 62 : 63); unsigned e3 = GetLastError();
+        SetLastError(0); void* g4 = TlsGetValue(t); unsigned e4 = GetLastError();
+        SetLastError(0); int s5 = TlsSetValue(t, reinterpret_cast<void*>(1)); unsigned e5 = GetLastError();
+        unsigned t2 = TlsAlloc(); int f6 = TlsFree(t2); TlsFree(t2);
+        o = put(b, "TLS indexes: free 1st "); o = putn(o, static_cast<unsigned>(f1), 10);
+        o = put(o, ", free again "); o = putn(o, static_cast<unsigned>(f2), 10); o = put(o, " error "); o = putn(o, e2, 10);
+        o = put(o, ", free never allocated "); o = putn(o, static_cast<unsigned>(f3), 10); o = put(o, " error "); o = putn(o, e3, 10);
+        o = put(o, ", get freed "); o = putn(o, reinterpret_cast<u64>(g4), 10); o = put(o, " error "); o = putn(o, e4, 10);
+        o = put(o, ", set freed "); o = putn(o, static_cast<unsigned>(s5), 10); o = put(o, " error "); o = putn(o, e5, 10);
+        o = put(o, ", never reused "); o = put(o, t2 != t ? "yes" : "NO"); o = put(o, ", fresh one frees "); o = putn(o, static_cast<unsigned>(f6), 10);
+        *o = 0; api->Log("shimdll", b);
+    }
+    { // file mappings: the handle and its views are counted, the last of them frees an unnamed mapping; a named one is shared
+        long long fd0 = probe_fd(); unsigned fails = 0;
+        for (int i = 0; i < 2000; i++) {
+            void* h = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, nullptr);
+            if (!h) { fails++; continue; }
+            void* v = MapViewOfFile(h, 2, 0, 0, 0);
+            if (i & 1) { CloseHandle(h); if (v) UnmapViewOfFile(v); }
+            else { if (v) UnmapViewOfFile(v); CloseHandle(h); }
+        }
+        long long fd1 = probe_fd();
+        void* h = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, nullptr);
+        char* v = static_cast<char*>(MapViewOfFile(h, 2, 0, 0, 0));
+        v[0] = 'k'; CloseHandle(h);
+        bool alive = v[0] == 'k';
+        int un = UnmapViewOfFile(v);
+        SetLastError(0); int again = UnmapViewOfFile(v); unsigned eAgain = GetLastError();
+        void* n1 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, "hsml-test-map");
+        char* nv = static_cast<char*>(MapViewOfFile(n1, 2, 0, 0, 0)); nv[0] = 'n'; UnmapViewOfFile(nv); CloseHandle(n1);
+        SetLastError(0);
+        void* n2 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, "hsml-test-map");
+        unsigned eNamed = GetLastError();
+        char* nv2 = static_cast<char*>(MapViewOfFile(n2, 2, 0, 0, 0));
+        bool kept = nv2 && nv2[0] == 'n';
+        o = put(b, "mappings: 2000 create/map/close/unmap rounds, failures "); o = putn(o, fails, 10);
+        o = put(o, ", descriptors leaked "); o = putn(o, static_cast<unsigned>(fd1 - fd0), 10);
+        o = put(o, "; view outlives its closed handle: "); o = put(o, alive ? "yes" : "NO"); o = put(o, ", unmap "); o = putn(o, static_cast<unsigned>(un), 10);
+        o = put(o, ", unmap again "); o = putn(o, static_cast<unsigned>(again), 10); o = put(o, " error "); o = putn(o, eAgain, 10);
+        o = put(o, "; named mapping after all handles closed: error "); o = putn(o, eNamed, 10); o = put(o, ", data kept: "); o = put(o, kept ? "yes" : "NO");
+        *o = 0; api->Log("shimdll", b);
+        if (nv2) UnmapViewOfFile(nv2);
+        if (n2) CloseHandle(n2);
+    }
+    { // printf: exact fit, caps on width and precision, no exception out of a thunk
+        char z[8] = "ZZZZZZ";
+        int r1 = vs(0, z, 5, "%s", "abcde");
+        bool exact = r1 == 5 && z[5] == 'Z' && z[0] == 'a' && z[4] == 'e';
+        char t1[8] = "ZZZZZZ", t2[8] = "ZZZZZZ";
+        int r2 = vs(0, t1, 4, "%s", "abcde"), r3 = vs(2, t2, 5, "%s", "abcde");
+        char small[16];
+        int w1 = vs(2, small, 16, "%2000000000d", 1), w2 = vs(2, small, 16, "%99999999999999999999d", 1);
+        int w3 = vs(2, small, 16, "%*d", -2147483647 - 1, 5), w4 = vs(2, small, 16, "%.2000000000d", 1), w5 = vs(2, small, 16, "%4096d", 1);
+        char* f = g_bigfmt; for (int i = 0; i < 20000; i++) f = put(f, "%4096d"); *f = 0;
+        struct { u64 cur, max; } rl, lim;
+        sc(97, 9, reinterpret_cast<long long>(&rl), 0, 0);
+        lim = rl; lim.cur = vm_bytes() + (40ull << 20);
+        if (lim.cur < rl.cur) sc(160, 9, reinterpret_cast<long long>(&lim), 0, 0);
+        int big = vs(2, small, 16, g_bigfmt, 1);
+        sc(160, 9, reinterpret_cast<long long>(&rl), 0, 0);
+        o = put(b, "printf: legacy exact fit returns "); o = putn(o, static_cast<unsigned>(r1), 10); o = put(o, exact ? ", no NUL written" : ", WRONG bytes");
+        o = put(o, "; legacy truncation "); o = put(o, r2 == -1 ? "-1" : "NOT -1"); o = put(o, " ["); o = put(o, t1); o = put(o, "], standard "); o = putn(o, static_cast<unsigned>(r3), 10);
+        o = put(o, " ["); o = put(o, t2); o = put(o, "]; caps "); o = putn(o, static_cast<unsigned>(w1), 10); *o++ = ' '; o = putn(o, static_cast<unsigned>(w2), 10); *o++ = ' ';
+        o = putn(o, static_cast<unsigned>(w3), 10); *o++ = ' '; o = putn(o, static_cast<unsigned>(w4), 10); *o++ = ' '; o = putn(o, static_cast<unsigned>(w5), 10);
+        o = put(o, "; out of memory returns "); o = put(o, big == -1 ? "-1" : "NOT -1"); *o = 0; api->Log("shimdll", b);
+    }
     { // time
         u64 t0 = GetTickCount64();
         Sleep(50);
@@ -401,6 +496,27 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(o, ", data NULL: "); o = put(o, dataNull ? "yes" : "NO");
         o = put(o, ", DLL NULL: "); o = put(o, dllNull ? "yes" : "NO");
         o = put(o, ", 0 NULL: "); o = put(o, zeroNull ? "yes" : "NO"); *o = 0; api->Log("shimdll", b);
+    }
+    { // RtlLookupFunctionEntry of a thunk: HostOf's address is a Win64 thunk, and on Windows it is the function itself
+        u64 raw = *reinterpret_cast<u64*>(api->HostSym("hos_addr_f1000"));
+        u64 base0 = 0, base1 = 0;
+        const unsigned* rr = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(raw, &base0, nullptr));
+        u64 th = api->HostOf(0x80001000);
+        u64 base = 0xdead, bm = 0xdead, bk = 0xdead, bs = 0xdead, bt = 0xdead;
+        const unsigned* rf = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(th, &base, nullptr));
+        bool same = rf && rr && th != raw && base + rf[0] == raw && rf[1] - rf[0] == rr[1] - rr[0] && base == base0;
+        const unsigned* m1 = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(th + 1, &bm, nullptr));
+        const unsigned* m2 = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(th + 16, &bk, nullptr));
+        // a detour's SysV thunk sits just before the Windows thunk of its trampoline (BridgeHook makes them in that order)
+        g_nextPass = reinterpret_cast<FnP>(api->Hook("shimdll", 0x80001100, reinterpret_cast<void*>(DetPass)));
+        u64 tr = reinterpret_cast<u64>(g_nextPass);
+        const unsigned* sv = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(tr - 32, &bs, nullptr));
+        const unsigned* tw = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(tr, &bt, nullptr));
+        o = put(b, "RtlLookupFunctionEntry(thunk of f_80001000): the function's own entry "); o = put(o, same ? "yes" : "NO");
+        o = put(o, "; mid-thunk NULL: "); o = put(o, !m1 && !m2 && !bm && !bk ? "yes" : "NO");
+        o = put(o, "; SysV detour thunk NULL: "); o = put(o, g_nextPass && !sv && !bs ? "yes" : "NO");
+        o = put(o, "; thunk of a trampoline NULL: "); o = put(o, g_nextPass && !tw && !bt ? "yes" : "NO"); *o = 0; api->Log("shimdll", b);
+        (void)base1;
     }
     return 1;
 #else

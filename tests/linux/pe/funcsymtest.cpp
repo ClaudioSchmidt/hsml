@@ -119,6 +119,17 @@ int main() {
         uint64_t b = 0;
         check(find(s, 0x10ff, &b) && b == 0x1000 && find(s, 0x1100, &b) && b == 0x1100, "neighbours: the boundary belongs to the next");
     }
+    {   // nested symbols: an inner function (a cold part, a local alias) must not hide the outer one past its end
+        FuncSyms s;
+        load(s, make_elf({{kFunc, 1, 0x1000, 64}, {kFunc, 1, 0x1010, 8}, {kFunc, 1, 0x2000, 16}, {kFunc, 1, 0x2004, 4}, {kFunc, 1, 0x2008, 4}}));
+        uint64_t b = 0, z = 0;
+        check(find(s, 0x1010, &b, &z) && b == 0x1010 && z == 8, "nested: inside the inner function the inner one is found");
+        check(find(s, 0x1018, &b, &z) && b == 0x1000 && z == 64, "nested: just after the inner one the outer one is found again");
+        check(find(s, 0x103f, &b, &z) && b == 0x1000 && z == 64, "nested: the outer one's last byte finds the outer one");
+        check(!find(s, 0x1040), "nested: past the outer one nothing is found");
+        check(find(s, 0x200c, &b, &z) && b == 0x2000 && z == 16, "nested: after two inner ones the outer one is found");
+        check(find(s, 0x2008, &b, &z) && b == 0x2008, "nested: the later inner one is found inside itself");
+    }
     {   // an empty symbol table, and the file's own bounds
         FuncSyms s;
         check(load(s, make_elf({})) && s.Count() == 0 && !find(s, 0x1000), "a table with no symbols loads empty and finds nothing");

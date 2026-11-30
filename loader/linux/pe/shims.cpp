@@ -63,19 +63,29 @@ std::string format_win(const char* fmt, const char* va) {
     if (*f == '%') { out += '%'; f++; continue; }
     std::string flags;
     while (*f && strchr("-+ #0", *f)) flags += *f++;
-    int width = -1, prec = -1;
+    // Width and precision are capped (kMaxField): a format of a mod must not make this allocate gigabytes. The digits
+    // are read in a wider type that stops growing at the cap, so no input overflows it.
+    constexpr long long kMaxField = 4096;
+    long long width = -1, prec = -1;
     if (*f == '*') {
-      width = (int)(int32_t)ap.next(); f++;
-      if (width < 0) { flags += '-'; width = -width; }
+      long long w = (int32_t)ap.next(); f++;   // (as long long, so that INT_MIN has an absolute value)
+      if (w < 0) { flags += '-'; w = -w; }
+      width = w > kMaxField ? kMaxField : w;
     } else if (*f >= '0' && *f <= '9') {
       width = 0;
-      while (*f >= '0' && *f <= '9') width = width * 10 + (*f++ - '0');
+      while (*f >= '0' && *f <= '9') { if (width < kMaxField) width = width * 10 + (*f - '0'); f++; }
+      if (width > kMaxField) width = kMaxField;
     }
     if (*f == '.') {
       f++;
       prec = 0;
-      if (*f == '*') { prec = (int)(int32_t)ap.next(); f++; }
-      else while (*f >= '0' && *f <= '9') prec = prec * 10 + (*f++ - '0');
+      if (*f == '*') {
+        long long q = (int32_t)ap.next(); f++;
+        prec = q < 0 ? -1 : q > kMaxField ? kMaxField : q;   // (a negative precision counts as none)
+      } else {
+        while (*f >= '0' && *f <= '9') { if (prec < kMaxField) prec = prec * 10 + (*f - '0'); f++; }
+        if (prec > kMaxField) prec = kMaxField;
+      }
     }
     std::string len;
     for (;;) {
@@ -149,16 +159,20 @@ std::string format_win(const char* fmt, const char* va) {
   return out;
 }
 
+// No exception may leave a shim: it would unwind through a Win64 thunk into DLL code. An allocation failure (or any
+// other exception) in the formatting is -1.
 u64 sh_vfprintf(u64, FILE* stream, const char* fmt, u64, const char* va) {
   if (!stream || !fmt) return (u64)-1;
-  std::string s = format_win(fmt, va);
+  std::string s;
+  try { s = format_win(fmt, va); } catch (...) { return (u64)-1; }
   size_t n = fwrite(s.data(), 1, s.size(), stream);
   return n == s.size() ? (u64)s.size() : (u64)-1;
 }
 
 u64 sh_vsprintf(u64 options, char* buf, u64 count, const char* fmt, u64, const char* va) {
   if (!fmt) return (u64)-1;
-  std::string s = format_win(fmt, va);
+  std::string s;
+  try { s = format_win(fmt, va); } catch (...) { return (u64)-1; }
   if (count == (u64)-1) {  // unbounded _vsprintf
     if (!buf) return (u64)-1;
     memcpy(buf, s.c_str(), s.size() + 1);
@@ -170,6 +184,10 @@ u64 sh_vsprintf(u64 options, char* buf, u64 count, const char* fmt, u64, const c
   if (s.size() < count) {
     memcpy(buf, s.c_str(), s.size() + 1);
     return s.size();
+  }
+  if (!standard && s.size() == count) {  // legacy, an exact fit: count characters, no NUL, and count is the result (as UCRT's _vsnprintf)
+    memcpy(buf, s.data(), count);
+    return count;
   }
   memcpy(buf, s.data(), count - 1);
   buf[count - 1] = 0;
@@ -265,30 +283,37 @@ void sh_cs_leave(Cs* c) {
 void sh_cs_delete(Cs* c) { sh_cs_init(c); }
 
 // ---- TLS ----
+// Which indexes are allocated, and which were ever handed out. A freed index is not handed out again (a stale
+// TlsGetValue of it would otherwise read another DLL's slot; 64 slots are far more than the surveyed mods take), but
+// it is no longer valid: Free, Get and Set of an index that is not allocated fail with ERROR_INVALID_PARAMETER.
+std::mutex g_tlsMu;
+bool g_tlsUsed[kTebTlsSlotCount], g_tlsLive[kTebTlsSlotCount];
+bool tls_valid(u32 i) {
+  std::lock_guard<std::mutex> g(g_tlsMu);
+  return i < kTebTlsSlotCount && g_tlsLive[i];
+}
 u32 sh_tls_alloc() {
-  static std::mutex mu;
-  static bool used[kTebTlsSlotCount];
-  std::lock_guard<std::mutex> g(mu);
+  std::lock_guard<std::mutex> g(g_tlsMu);
   for (u32 i = 0; i < kTebTlsSlotCount; i++)
-    if (!used[i]) { used[i] = true; return i; }
+    if (!g_tlsUsed[i]) { g_tlsUsed[i] = g_tlsLive[i] = true; return i; }
   set_last_error(ERR_NOT_ENOUGH_MEMORY);
   return 0xFFFFFFFFu;
 }
-// Slots are never handed out twice: a freed index stays used (a stale TlsGetValue of it still reads that DLL's own slot,
-// never another's). 64 slots are far more than the surveyed mods take.
 u32 sh_tls_free(u32 i) {
-  if (i >= kTebTlsSlotCount) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+  std::lock_guard<std::mutex> g(g_tlsMu);
+  if (i >= kTebTlsSlotCount || !g_tlsLive[i]) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+  g_tlsLive[i] = false;
   return 1;
 }
 u64 sh_tls_get(u32 i) {
-  if (!teb_ensure() || i >= kTebTlsSlotCount) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+  if (!tls_valid(i) || !teb_ensure()) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
   u64 v;
   memcpy(&v, teb_current() + kTebTlsSlots + 8 * i, 8);
   set_last_error(0);
   return v;
 }
 u32 sh_tls_set(u32 i, u64 v) {
-  if (!teb_ensure() || i >= kTebTlsSlotCount) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+  if (!tls_valid(i) || !teb_ensure()) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
   memcpy(teb_current() + kTebTlsSlots + 8 * i, &v, 8);
   return 1;
 }
@@ -489,11 +514,17 @@ void sh_get_system_info(uint8_t* si) {
 }
 
 // ---- file mappings (named, in-process) ----
-struct Mapping { int fd; u64 size; };
+// refs counts the handles and the views of it. The last one to go frees an unnamed mapping (its memfd with it); a named
+// one stays for sharing, as before (one per name).
+struct Mapping { int fd; u64 size; u64 refs; bool named; };
+struct View { u64 len; Mapping* m; };
 std::mutex g_fmu;
 std::map<std::string, Mapping*> g_named;
 std::set<void*> g_handles;       // valid file-mapping handles
-std::map<u64, u64> g_views;      // view address -> length
+std::map<u64, View> g_views;     // view address -> length and its mapping
+void release(Mapping* m) {   // (g_fmu held)
+  if (--m->refs == 0 && !m->named) { close(m->fd); delete m; }
+}
 
 u64 sh_create_file_mapping(u64 hFile, void*, u32 protect, u32 hi, u32 lo, const char* name) {
   teb_ensure();
@@ -516,9 +547,10 @@ u64 sh_create_file_mapping(u64 hFile, void*, u32 protect, u32 hi, u32 lo, const 
       set_last_error(ERR_NOT_ENOUGH_MEMORY);
       return 0;
     }
-    m = new Mapping{fd, size};
+    m = new Mapping{fd, size, 0, !nm.empty()};
     if (!nm.empty()) g_named[nm] = m;
   }
+  m->refs++;
   // a handle is a heap pointer to the mapping pointer
   Mapping** h = new Mapping*(m);
   g_handles.insert(h);
@@ -538,7 +570,8 @@ u64 sh_map_view(void* h, u32 access, u32 offHi, u32 offLo, u64 bytes) {
   int prot = PROT_READ | ((access & 2) ? PROT_WRITE : 0);
   void* v = mmap(nullptr, bytes, prot, MAP_SHARED, m->fd, (off_t)off);
   if (v == MAP_FAILED) { set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
-  g_views[(u64)v] = bytes;
+  m->refs++;
+  g_views[(u64)v] = View{bytes, m};
   return (u64)v;
 }
 
@@ -547,8 +580,10 @@ u32 sh_unmap_view(u64 addr) {
   std::lock_guard<std::mutex> g(g_fmu);
   auto it = g_views.find(addr);
   if (it == g_views.end()) { set_last_error(ERR_INVALID_ADDRESS); return 0; }
-  munmap((void*)addr, it->second);
+  munmap((void*)addr, it->second.len);
+  Mapping* m = it->second.m;
   g_views.erase(it);
+  release(m);
   return 1;
 }
 
@@ -558,7 +593,9 @@ u32 sh_close_handle(void* h) {
   auto it = g_handles.find(h);
   if (it == g_handles.end()) { set_last_error(ERR_INVALID_HANDLE); return 0; }
   g_handles.erase(it);
-  delete (Mapping**)h;  // the mapping itself stays for named sharing
+  Mapping* m = *(Mapping**)h;
+  delete (Mapping**)h;
+  release(m);
   return 1;
 }
 
@@ -696,6 +733,8 @@ const HostFuncs& host_funcs() {
         &h.bias);
     std::string err;
     h.ok = h.syms.LoadFile("/proc/self/exe", err);
+    // Said once (this runs once): every lookup answers "no function" from now on, and the log says why.
+    if (!h.ok) NoteToLog(("RtlLookupFunctionEntry: the game's symbol table cannot be read (" + err + "), so every lookup answers no function").c_str());
   });
   return h;
 }
@@ -706,6 +745,9 @@ u64 sh_rtl_lookup_function_entry(u64 pc, u64* imageBase, void*) {
   static std::map<uint32_t, Rf> rfs;   // one entry per function, never erased (nodes keep their address), at most one per symbol
   const HostFuncs& h = host_funcs();
   uint64_t b = 0, sz = 0;
+  // A DLL gets the game's functions as thunks (HostOf, HostSym); on Windows that address is the function itself, so a
+  // lookup of a thunk answers for the function behind it. Any other address stays as it is.
+  pc = win_thunk_target(pc);
   if (h.ok && pc >= h.bias && h.syms.Find(pc - h.bias, b, sz) && b <= 0xffffffffull && sz <= 0xffffffffull - b) {
     if (imageBase) *imageBase = h.bias;
     // UnwindData 0 is a placeholder: nothing here can unwind through it, since

@@ -302,6 +302,9 @@ DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the sec
     has "[shimdll] onexit: init 0 (empty), register 0, ran 321, execute 0, again 0, after 3 calls" "shims: the onexit table runs last registered first, once"
     has "[shimdll] memory: VirtualAlloc ok, writable yes, VirtualProtect 1 old 4, VirtualFree 1, absurd size null error 87" "shims: memory (an absurd size is NULL with ERROR_INVALID_PARAMETER)"
     has "[shimdll] sync: SRW try while held 0, after release 1; CS re-enter 1; TLS distinct set 1 read 1234,5678 free 1" "shims: SRW lock, critical section, TLS slots"
+    has "[shimdll] TLS indexes: free 1st 1, free again 0 error 87, free never allocated 0 error 87, get freed 0 error 87, set freed 0 error 87, never reused yes, fresh one frees 1" "shims: TlsFree of an index that was never allocated or is freed already is ERROR_INVALID_PARAMETER, and so are Get and Set of it; no index is handed out twice"
+    has "[shimdll] mappings: 2000 create/map/close/unmap rounds, failures 0, descriptors leaked 0; view outlives its closed handle: yes, unmap 1, unmap again 0 error 487; named mapping after all handles closed: error 183, data kept: yes" "shims: unnamed file mappings are freed with their last handle or view (2000 rounds leak no descriptor); a view outlives its closed handle; a named mapping keeps its data and sharing"
+    has "[shimdll] printf: legacy exact fit returns 5, no NUL written; legacy truncation -1 [abc], standard 5 [abcd]; caps 4096 4096 4096 4096 4096; out of memory returns -1" "shims: _vsnprintf of exactly count characters returns count and writes no NUL; width and precision (also from * and past int) are capped at 4096; running out of memory is -1, not an exception through the thunk"
     has "[shimdll] time: Sleep(50) moved GetTickCount64 by 50..1999 ms: yes" "shims: Sleep and GetTickCount64"
     has "[shimdll] WriteProcessMemory: own data 1 wrote 3 now ZZZAAAAA; read-only page 1 wrote 2 now QQ; other process 0 error 6 wrote 0; unmapped 0 error 998 wrote 0; zero bytes 1" "shims: WriteProcessMemory goes into our own memory only (another process handle: ERROR_INVALID_HANDLE; unmapped: ERROR_NOACCESS)"
     FSZ=$(nm -S bin/standin | awk '$4 == "f_80001000" { print $2 }'); [ -n "$FSZ" ] && FSZ=$((0x$FSZ))
@@ -310,11 +313,36 @@ DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the sec
     else
         no "shims: could not read f_80001000's size from nm -S bin/standin"
     fi
+    has "[shimdll] RtlLookupFunctionEntry(thunk of f_80001000): the function's own entry yes; mid-thunk NULL: yes; SysV detour thunk NULL: yes; thunk of a trampoline NULL: yes" "shims: RtlLookupFunctionEntry of HostOf's thunk answers for the game function behind it (as on Windows, where HostOf is the function); mid-thunk, detour-thunk and trampoline-thunk addresses are NULL"
     has "fc/hsml/fc.dll: load failed (import api-ms-win-crt-stdio-l1-1-0.dll!fopen is not supported)" "shims: a file call is still refused by name (slice 07 ports them)"
     has "fb/hsml/fb.dll: load failed (import bcrypt.dll!BCryptGenRandom is not supported)" "shims: an unknown bcrypt import is refused by name"
     gone marker-fakecrt "shims: the fopen DLL's DllMain never ran"
     gone marker-fakebc "shims: the BCryptGenRandom DLL's DllMain never ran"
     ./bin/funcsymtest > funcsymtest.out; [ $? -eq 0 ] && ok "funcsymtest: $(tail -1 funcsymtest.out)" || no "funcsymtest: $(grep FAIL funcsymtest.out | head -3 | tr '\n' ' ')"
+    # ---- a game ELF whose symbol table the shims cannot read (the core's own reader takes it, FuncSyms does not: the
+    # .symtab's entry size is zeroed in a copy of the stand-in): RtlLookupFunctionEntry says so once, in hsml.log ----
+    if [ -n "$PY3" ]; then
+        python3 -I - bin/standin bin/standin-badsym <<'PY'
+import struct, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+shoff, shentsize, shnum = struct.unpack_from('<Q', d, 40)[0], struct.unpack_from('<H', d, 58)[0], struct.unpack_from('<H', d, 60)[0]
+hit = 0
+for i in range(shnum):
+    o = shoff + i * shentsize
+    if struct.unpack_from('<I', d, o + 4)[0] == 2:   # SHT_SYMTAB
+        struct.pack_into('<Q', d, o + 56, 0); hit += 1
+assert hit == 1
+open(sys.argv[2], 'wb').write(d)
+PY
+        chmod +x bin/standin-badsym
+        rm -rf mods marker-* standin.out; dll sh shim.dll sh.dll
+        LD_PRELOAD=./hsml/libhsml_preload.so ./bin/standin-badsym > standin.out
+        count "pe: RtlLookupFunctionEntry: the game's symbol table cannot be read (.symtab entry size is not 24), so every lookup answers no function" 1 "shims: a game ELF whose symbol table cannot be read is said once in hsml.log (with the reason), not once per lookup"
+        has "[shimdll] RtlLookupFunctionEntry(f_80001000): found NO," "shims: ... and every lookup answers no function (the DLL still loads and runs)"
+        rm -f bin/standin-badsym
+    else
+        echo "not run (no python3): the unreadable game symbol table case"
+    fi
     # ---- the thunk pool full (BridgeHook): hookmany.dll hooks f_80001000 until Hook says no, then f_80001200 once more.
     # Two thunks a hook, so the DLL gets about 4090 hooks; the pool has to be refused cleanly: no hook line for the one
     # that did not fit, the function stays unhooked, no crash. hookodd.dll takes one thunk first (HostSym), which leaves

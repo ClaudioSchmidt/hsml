@@ -26,7 +26,8 @@ T rd(const uint8_t* p, uint64_t off) { T v; memcpy(&v, p + off, sizeof v); retur
 
 bool FuncSyms::LoadImage(const uint8_t* d, size_t n, std::string& err) {
     funcs_.clear();
-    auto fail = [&](const char* why) { err = why; funcs_.clear(); return false; };
+    reach_.clear();
+    auto fail = [&](const char* why) { err = why; funcs_.clear(); reach_.clear(); return false; };
     if (!d || n < kEhdrSize) return fail("too small for an ELF header");
     if (memcmp(d, "\x7f""ELF", 4) != 0) return fail("not an ELF file");
     if (d[4] != 2 || d[5] != 1) return fail("not a little-endian ELF64 file");
@@ -62,11 +63,16 @@ bool FuncSyms::LoadImage(const uint8_t* d, size_t n, std::string& err) {
     std::sort(funcs_.begin(), funcs_.end(), [](const Func& a, const Func& b) { return a.value != b.value ? a.value < b.value : a.size > b.size; });
     funcs_.erase(std::unique(funcs_.begin(), funcs_.end(), [](const Func& a, const Func& b) { return a.value == b.value; }), funcs_.end());
     funcs_.shrink_to_fit();
+    // reach_[i]: of the functions 0..i, the one that ends last (an inner symbol must not hide the outer one past its end)
+    reach_.resize(funcs_.size());
+    for (size_t i = 0; i < funcs_.size(); i++)
+        reach_[i] = (i && funcs_[reach_[i - 1]].value + funcs_[reach_[i - 1]].size >= funcs_[i].value + funcs_[i].size) ? reach_[i - 1] : static_cast<uint32_t>(i);
     return true;
 }
 
 bool FuncSyms::LoadFile(const char* path, std::string& err) {
     funcs_.clear();
+    reach_.clear();
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);   // a FIFO must not block the open
     if (fd < 0) { err = "cannot open the file"; return false; }
     struct stat st;
@@ -88,7 +94,8 @@ bool FuncSyms::Find(uint64_t addr, uint64_t& begin, uint64_t& size) const {
     auto it = std::upper_bound(funcs_.begin(), funcs_.end(), addr, [](uint64_t a, const Func& f) { return a < f.value; });
     if (it == funcs_.begin()) return false;
     --it;
-    if (addr - it->value >= it->size) return false;
+    if (addr - it->value >= it->size) it = funcs_.begin() + reach_[static_cast<size_t>(it - funcs_.begin())];   // (the one that reaches furthest)
+    if (addr < it->value || addr - it->value >= it->size) return false;
     begin = it->value; size = it->size;
     return true;
 }
