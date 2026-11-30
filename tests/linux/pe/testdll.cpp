@@ -190,6 +190,7 @@ __declspec(dllimport) u64 fread(void*, u64, u64, CFile*);
 __declspec(dllimport) char* fgets(char*, int, CFile*);
 __declspec(dllimport) int _fseeki64(CFile*, long long, int);
 __declspec(dllimport) long long _ftelli64(CFile*);
+__declspec(dllimport) CFile* __acrt_iob_func(unsigned);
 }
 static void* const BAD = reinterpret_cast<void*>(~0ull);
 static char g_mod[512];                  // the mod folder: HsmlInit's dir
@@ -501,6 +502,118 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(o, ", PE signature "); o = put(o, pe ? "yes" : "NO"); o = put(o, ", TimeDateStamp "); o = putn(o, stamp, 10);
         o = put(o, ", sections "); o = putn(o, nsec, 10); o = put(o, ", not this DLL: "); o = put(o, h && h != static_cast<const void*>(&__ImageBase) ? "yes" : "NO");
         o = put(o, ", PEB ImageBaseAddress is it: "); o = put(o, img == reinterpret_cast<u64>(h) ? "yes" : "NO");
+        *o = 0; api->Log("filedll", b);
+    }
+    // ---- fix round 1 of slice 07 (each line is one claim; tests/linux/pe/check.sh holds the expected text) ----
+    { // a FIFO in the mod folder is refused at once (not waited for), by CreateFile in both forms and by fopen
+        o = put(b, "FIFO: read "); o = verdict(o, false, M("\\pipe"), 0x80000000u, 3); *o++ = '/'; o = verdict(o, true, M("\\pipe"), 0x80000000u, 3);
+        o = put(o, ", write "); o = verdict(o, false, M("\\pipe"), 0x40000000u, 3); *o++ = '/'; o = verdict(o, true, M("\\pipe"), 0x40000000u, 3);
+        o = put(o, ", fopen r "); o = put(o, fopen(M("\\pipe"), "r") ? "OPENED" : "NULL");
+        o = put(o, ", fopen w "); o = put(o, fopen(M("\\pipe"), "w") ? "OPENED" : "NULL");
+        *o = 0; api->Log("filedll", b);
+    }
+    { // CloseHandle on a Find handle is refused, and FindClose still works after it
+        SetLastError(0);
+        void* h = FindFirstFileA(M("\\*.txt"), g_fd);
+        SetLastError(0); int c = CloseHandle(h); unsigned ec = GetLastError();
+        int f1 = FindClose(h);
+        SetLastError(0); int f2 = FindClose(h); unsigned e2 = GetLastError();
+        o = put(b, "find handle: CloseHandle "); o = putn(o, static_cast<unsigned>(c), 10); o = put(o, " error "); o = putn(o, ec, 10);
+        o = put(o, ", FindClose after it "); o = putn(o, static_cast<unsigned>(f1), 10); o = put(o, ", FindClose again "); o = putn(o, static_cast<unsigned>(f2), 10);
+        o = put(o, " error "); o = putn(o, e2, 10);
+        *o = 0; api->Log("filedll", b);
+    }
+    { // the handle cap: 1024 open at once, the next fails with ERROR_TOO_MANY_OPEN_FILES, all can be closed, then one opens again
+        static void* hs[1100];
+        unsigned n = 0, last = 0;
+        for (; n < 1100; n++) { SetLastError(0); hs[n] = opn(false, M("\\Config.INI"), 0x80000000u, 3); if (hs[n] == BAD) { last = GetLastError(); break; } }
+        unsigned closed = 0; for (unsigned i = 0; i < n; i++) closed += CloseHandle(hs[i]) ? 1 : 0;
+        void* again = opn(false, M("\\Config.INI"), 0x80000000u, 3);
+        o = put(b, "handles: opened "); o = putn(o, n, 10); o = put(o, " then error "); o = putn(o, last, 10); o = put(o, ", closed "); o = putn(o, closed, 10);
+        o = put(o, ", then one more "); o = put(o, again != BAD ? "ok" : "FAILED"); if (again != BAD) CloseHandle(again);
+        *o = 0; api->Log("filedll", b);
+    }
+    { // a symlink in a listing is the link itself: reparse-point attribute, size 0, not what it points at
+        o = put(b, "list symlinks: "); o = list(o, false, M("\\evil.*")); o = put(o, "; "); o = list(o, true, M("\\outdir*"));
+        *o = 0; api->Log("filedll", b);
+    }
+    { // the folder of a mod that did not stay loaded is no root; the one of a loaded mod is (read, create, truncate, attributes: A then W)
+        refused(api, "unloaded mod folder", M("\\..\\02ti\\secret.cfg"));
+        refused(api, "unloaded no-HsmlInit mod folder", M("\\..\\03ni\\secret.cfg"));
+        refused(api, "refused mod folder", M("\\..\\01dm\\secret.cfg"));
+        int r = slurp(false, M("\\..\\00ld\\secret.cfg"), buf, 64);
+        o = put(b, "loaded mod folder: read "); o = putn(o, static_cast<unsigned>(r), 10); o = put(o, " bytes ["); o = put(o, r > 0 ? buf : ""); o = put(o, "]");
+        *o = 0; api->Log("filedll", b);
+    }
+    { // the host's own streams: not closed, not read; and the file calls of the CRT still work on a stream of ours
+        CFile* in = __acrt_iob_func(0); CFile* out = __acrt_iob_func(1);
+        char line[32]; line[0] = 0;
+        char* g1 = fgets(line, 32, in);
+        char big[8] = {0};
+        u64 r1 = fread(big, 1, 4, in);
+        char* g2 = fgets(line, 32, out);
+        int c1 = fclose(out), c0 = fclose(in);
+        o = put(b, "std streams: fgets(stdin) "); o = put(o, g1 ? "GOT DATA" : "NULL"); o = put(o, ", fread(stdin) "); o = putn(o, r1, 10);
+        o = put(o, ", fgets(stdout) "); o = put(o, g2 ? "GOT DATA" : "NULL"); o = put(o, ", fclose(stdout) "); o = put(o, c1 == -1 ? "-1" : "other");
+        o = put(o, ", fclose(stdin) "); o = put(o, c0 == -1 ? "-1" : "other");
+        *o = 0; api->Log("filedll", b);
+    }
+    { // a name that is not valid UTF-16 (a lone surrogate)
+        u16* w = g_wb[g_pi++ & 3]; u16* e = w;
+        const char* m = M("\\bad"); while (*m) *e++ = static_cast<unsigned char>(*m++);
+        *e++ = 0xD800; *e++ = 'x'; *e = 0;
+        o = put(b, "lone surrogate: read ");
+        SetLastError(0); void* h = CreateFileW(w, 0x80000000u, 7, nullptr, 3, 0x80, nullptr); unsigned e1 = GetLastError();
+        if (h != BAD) CloseHandle(h);
+        SetLastError(0); unsigned a = GetFileAttributesW(w); unsigned e2 = GetLastError();
+        o = put(o, h == BAD ? "refused" : "OPENED"); o = put(o, " error "); o = putn(o, e1, 10);
+        o = put(o, ", attributes "); o = put(o, a == 0xffffffffu ? "refused" : "FOUND"); o = put(o, " error "); o = putn(o, e2, 10);
+        *o = 0; api->Log("filedll", b);
+    }
+    { // fopen "w" over a longer file leaves it empty
+        CFile* f = fopen(M("\\trunc.txt"), "w");
+        int c = f ? fclose(f) : -1;
+        int r = slurp(false, M("\\trunc.txt"), buf, 64);
+        o = put(b, "fopen w over 10 bytes: "); o = put(o, f ? "ok" : "NULL"); o = put(o, ", fclose "); o = putn(o, static_cast<unsigned>(c), 10);
+        o = put(o, ", then it holds "); o = putn(o, static_cast<unsigned>(r), 10); o = put(o, " bytes");
+        *o = 0; api->Log("filedll", b);
+    }
+    { // the file is swapped for a symlink out of the folder after the path was checked and before it is opened (the test core does
+      // the swap itself, between the mapping and open(): HSML_PE_TEST_SWAP_TARGET); the opened descriptor is checked again
+        o = put(b, "swapped after the check: read A "); o = verdict(o, false, M("\\sw\\swap-a.txt"), 0x80000000u, 3);
+        o = put(o, ", create W "); o = verdict(o, true, M("\\sw\\swap-b.txt"), 0x40000000u, 2);
+        o = put(o, ", fopen r "); o = put(o, fopen(M("\\sw\\swap-c.txt"), "r") ? "OPENED" : "NULL");
+        o = put(o, ", fopen w "); o = put(o, fopen(M("\\sw\\swap-d.txt"), "w") ? "OPENED" : "NULL");
+        *o = 0; api->Log("filedll", b);
+    }
+    { // the Find handles together may hold only so many entries (the test core lowers the limit to 5; each *.txt listing holds 2)
+        void* h1 = FindFirstFileA(M("\\*.txt"), g_fd);
+        void* h2 = FindFirstFileA(M("\\*.txt"), g_fd);
+        SetLastError(0); void* h3 = FindFirstFileA(M("\\*.txt"), g_fd); unsigned e3 = GetLastError();
+        int c1 = h1 != BAD ? FindClose(h1) : 0;
+        SetLastError(0); void* h4 = FindFirstFileA(M("\\*.txt"), g_fd); unsigned e4 = GetLastError();
+        o = put(b, "find budget: 1st "); o = put(o, h1 != BAD ? "ok" : "FAILED"); o = put(o, ", 2nd "); o = put(o, h2 != BAD ? "ok" : "FAILED");
+        o = put(o, ", 3rd "); o = put(o, h3 == BAD ? "refused" : "OPENED"); o = put(o, " error "); o = putn(o, e3, 10);
+        o = put(o, ", after FindClose of the 1st ("); o = putn(o, static_cast<unsigned>(c1), 10); o = put(o, "): "); o = put(o, h4 != BAD ? "ok" : "refused");
+        o = put(o, " error "); o = putn(o, h4 != BAD ? 0 : e4, 10);
+        if (h2 != BAD) FindClose(h2);
+        if (h3 != BAD) FindClose(h3);
+        if (h4 != BAD) FindClose(h4);
+        *o = 0; api->Log("filedll", b);
+    }
+    { // CloseHandle while ReadFile is running on the same handle (the test core closes it inside the call, asking for 99 bytes):
+      // the read still finishes on its own file, and the handle is gone after it
+        char rb[128];
+        void* h = opn(false, M("\\Config.INI"), 0x80000000u, 3);
+        unsigned got = 0; SetLastError(0);
+        int ok = ReadFile(h, rb, 99, &got, nullptr); unsigned e1 = GetLastError();
+        if (ok && got < 100) rb[got] = 0; else rb[0] = 0;
+        SetLastError(0); unsigned got2 = 7; int ok2 = ReadFile(h, rb + 64, 4, &got2, nullptr); unsigned e2 = GetLastError();
+        SetLastError(0); int c = CloseHandle(h); unsigned e3 = GetLastError();
+        o = put(b, "close during ReadFile: read "); o = putn(o, static_cast<unsigned>(ok), 10); o = put(o, " error "); o = putn(o, ok ? 0 : e1, 10);
+        o = put(o, " got "); o = putn(o, got, 10); o = put(o, " ["); o = put(o, rb); o = put(o, "]; read after: "); o = putn(o, static_cast<unsigned>(ok2), 10);
+        o = put(o, " error "); o = putn(o, e2, 10); o = put(o, " got "); o = putn(o, got2, 10);
+        o = put(o, "; CloseHandle after: "); o = putn(o, static_cast<unsigned>(c), 10); o = put(o, " error "); o = putn(o, e3, 10);
         *o = 0; api->Log("filedll", b);
     }
     return 1;

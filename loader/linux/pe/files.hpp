@@ -11,6 +11,8 @@ namespace pe {
 // ---- the CRT ----
 FILE* sh_fopen(const char* path, const char* mode);
 int sh_fclose(FILE* f);
+size_t sh_fread(void* buf, size_t size, size_t n, FILE* f);
+char* sh_fgets(char* buf, int n, FILE* f);
 int sh_fseeki64(FILE* f, int64_t off, int whence);
 int64_t sh_ftelli64(FILE* f);
 

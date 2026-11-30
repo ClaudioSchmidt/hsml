@@ -9,8 +9,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -30,8 +33,30 @@ constexpr u32 kInvalidAttributes = 0xFFFFFFFFu;
 constexpr u32 ERR_FILE_NOT_FOUND = 2, ERR_PATH_NOT_FOUND = 3, ERR_TOO_MANY_OPEN = 4, ERR_ACCESS_DENIED = 5,
               ERR_INVALID_HANDLE = 6, ERR_FILE_EXISTS = 80, ERR_INVALID_PARAMETER = 87, ERR_DISK_FULL = 112,
               ERR_INVALID_NAME = 123, ERR_NO_MORE_FILES = 18, ERR_ALREADY_EXISTS = 183, ERR_NAME_TOO_LONG = 206,
-              ERR_NOACCESS = 998;
+              ERR_NOACCESS = 998, ERR_NOT_ENOUGH_MEMORY = 8;
 constexpr size_t kMaxHandles = 1024, kMaxFound = 65536, kMaxWide = 32768;
+constexpr size_t kMaxFoundTotal = 1u << 20;   // the entries all open Find handles may hold together (each keeps its snapshot)
+
+#ifdef HSML_PE_TEST
+// Test build only (build.sh test-pe compiles it in; the shipped core never has it): switches read from the environment that
+// make the races and the limits of this file reproducible. Each is inert without its variable.
+//   HSML_PE_TEST_SWAP_TARGET=<path>  just before open() of a file named swap*, that path becomes a symlink to <path>
+//   HSML_PE_TEST_FIND_BUDGET=<n>     the total entry budget of the Find handles
+//   HSML_PE_TEST_CLOSE_IN_READ=1     ReadFile of exactly 99 bytes has its handle closed by CloseHandle in the middle of the call
+void test_before_open(const std::string& host) {
+  const char* t = getenv("HSML_PE_TEST_SWAP_TARGET");
+  size_t k = host.rfind('/');
+  if (!t || k == std::string::npos || host.compare(k + 1, 4, "swap") != 0) return;
+  unlink(host.c_str());
+  if (symlink(t, host.c_str()) != 0) {}
+}
+size_t find_budget() { const char* e = getenv("HSML_PE_TEST_FIND_BUDGET"); return e ? (size_t)strtoul(e, nullptr, 10) : kMaxFoundTotal; }
+bool test_close_in_read(u32 n) { return n == 99 && getenv("HSML_PE_TEST_CLOSE_IN_READ"); }
+#else
+inline void test_before_open(const std::string&) {}
+inline size_t find_budget() { return kMaxFoundTotal; }
+inline bool test_close_in_read(u32) { return false; }
+#endif
 
 // ---- logging: a refusal is said in hsml.log (a mod probing the file system should be visible), the first few times ----
 void say_refusal(const char* api, const std::string& path, const char* why) {
@@ -88,22 +113,44 @@ bool utf8_to_wide(const std::string& s, std::vector<uint16_t>& out) {
 
 // ---- handles ----
 struct Found { std::string name; u32 attr; u64 ctime, atime, mtime, size; };
+std::atomic<size_t> g_findEntries{0};   // the entries of all open Find handles
+// What a handle stands for. Shared: a call in progress (ReadFile, WriteFile) holds a reference while it uses the descriptor,
+// so a CloseHandle meanwhile only removes the handle, and the descriptor closes with the last user (its number is not
+// handed to anything else before that).
 struct Obj {
   int fd = -1;                 // a file
   bool find = false;           // a Find handle: the snapshot and the next entry to give
   std::vector<Found> list;
   size_t next = 0;
+  size_t counted = 0;          // what it holds of g_findEntries
+  Obj() = default;
+  Obj(const Obj&) = delete;
+  Obj& operator=(const Obj&) = delete;
+  ~Obj() { if (fd >= 0) close(fd); g_findEntries -= counted; }
 };
+typedef std::shared_ptr<Obj> ObjP;
 std::mutex g_mu;
-std::map<u64, Obj> g_objs;
+std::map<u64, ObjP> g_objs;
 u64 g_nextHandle = 0x1000;     // (a heap pointer is never this small: no clash with the file mapping handles)
 
-u64 new_handle(Obj&& o) {
+// Takes the object in (it is dropped, and its descriptor closed, when no handle is made); 0 with the error set.
+u64 new_handle(const ObjP& o) {
   std::lock_guard<std::mutex> g(g_mu);
   if (g_objs.size() >= kMaxHandles) { set_last_error(ERR_TOO_MANY_OPEN); return 0; }
+  if (o->find) {
+    if (g_findEntries.load() + o->list.size() > find_budget()) { set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
+    o->counted = o->list.size();
+    g_findEntries += o->counted;
+  }
   u64 h = g_nextHandle; g_nextHandle += 8;
-  g_objs.emplace(h, std::move(o));
+  g_objs.emplace(h, o);
   return h;
+}
+// The file behind a handle (nullptr: not a file handle of ours), kept alive for the caller.
+ObjP file_of(void* h) {
+  std::lock_guard<std::mutex> g(g_mu);
+  auto it = g_objs.find((u64)h);
+  return it == g_objs.end() || it->second->find ? nullptr : it->second;
 }
 
 u32 win_error_of(int e, const std::string& host) {
@@ -181,13 +228,15 @@ u64 create_file(const char* api, const std::string& win, u32 access, u32 disp, u
   (void)kGenericRead; (void)kGenericWrite; (void)kGenericAll;
   std::string host;
   if (!map_path(api, win, host)) return kInvalidHandle;
-  int of = O_CLOEXEC | (wr ? (rd ? O_RDWR : O_WRONLY) : O_RDONLY);
+  // (O_NONBLOCK: opening a FIFO must not wait for its other end; the type is checked on the descriptor, then it is cleared)
+  int of = O_CLOEXEC | O_NONBLOCK | O_NOCTTY | (wr ? (rd ? O_RDWR : O_WRONLY) : O_RDONLY);
   if (access & 0x4 && !(access & (0x2 | 0x40000000u | 0x10000000u))) of |= O_APPEND;   // FILE_APPEND_DATA without write data
   struct stat st;
-  bool existed = lstat(host.c_str(), &st) == 0;
+  bool existed = lstat(host.c_str(), &st) == 0;   // (only for ERROR_ALREADY_EXISTS: the type is checked on the opened descriptor)
   if (disp == 1) of |= O_CREAT | O_EXCL;
   else if (disp == 2 || disp == 4) of |= O_CREAT;
   // (never O_TRUNC in open(): the descriptor is checked first, and only then is a file cut)
+  test_before_open(host);
   int fd = open(host.c_str(), of, 0644);
   if (fd < 0) { set_last_error(win_error_of(errno, host)); return kInvalidHandle; }
   if (!fs_fd_inside(fd)) {   // a symlink swapped in between the mapping and the open
@@ -196,14 +245,18 @@ u64 create_file(const char* api, const std::string& win, u32 access, u32 disp, u
     set_last_error(ERR_ACCESS_DENIED);
     return kInvalidHandle;
   }
-  if (!S_ISREG(st.st_mode) && existed) {   // a directory, a device, a FIFO: not a file this shim serves
-    struct stat fs;
-    if (fstat(fd, &fs) != 0 || !S_ISREG(fs.st_mode)) { close(fd); set_last_error(ERR_ACCESS_DENIED); return kInvalidHandle; }
+  struct stat fs;
+  if (fstat(fd, &fs) != 0 || !S_ISREG(fs.st_mode)) {   // a directory, a device, a FIFO: not a file this shim serves
+    close(fd);
+    say_refusal(api, win, "not a regular file");
+    set_last_error(ERR_ACCESS_DENIED);
+    return kInvalidHandle;
   }
+  { int fl = fcntl(fd, F_GETFL); if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
   if ((disp == 2 || disp == 5) && wr && ftruncate(fd, 0) != 0) { u32 e = win_error_of(errno, host); close(fd); set_last_error(e); return kInvalidHandle; }
-  Obj o; o.fd = fd;
-  u64 h = new_handle(std::move(o));
-  if (!h) { close(fd); return kInvalidHandle; }   // (the error is set)
+  ObjP o = std::make_shared<Obj>(); o->fd = fd;
+  u64 h = new_handle(o);
+  if (!h) return kInvalidHandle;   // (the error is set; o closes the descriptor)
   set_last_error((disp == 2 || disp == 4) && existed ? ERR_ALREADY_EXISTS : 0);
   return h;
 }
@@ -242,20 +295,20 @@ u64 find_first(const char* api, const std::string& pattern, void* data, bool wid
   if (!map_path(api, dirPart, host)) return kInvalidHandle;
   DIR* d = opendir(host.c_str());
   if (!d) { set_last_error(win_error_of(errno == ENOTDIR ? ENOENT : errno, host + "/x")); return kInvalidHandle; }
-  Obj o; o.find = true;
+  ObjP o = std::make_shared<Obj>(); o->find = true;
   while (dirent* e = readdir(d)) {
-    if (o.list.size() >= kMaxFound) break;
+    if (o->list.size() >= kMaxFound) break;
     if (!wild(namePart, e->d_name)) continue;
     struct stat st;
     if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;   // (lstat: a link's target outside is never described)
-    o.list.push_back(found_of(e->d_name, st));
+    o->list.push_back(found_of(e->d_name, st));
   }
   closedir(d);
   // the first entry whose name fits the structure; the handle keeps the rest
-  while (o.next < o.list.size() && !fill_find(data, wide, o.list[o.next])) o.next++;
-  if (o.next >= o.list.size()) { set_last_error(ERR_FILE_NOT_FOUND); return kInvalidHandle; }
-  o.next++;
-  u64 h = new_handle(std::move(o));
+  while (o->next < o->list.size() && !fill_find(data, wide, o->list[o->next])) o->next++;
+  if (o->next >= o->list.size()) { set_last_error(ERR_FILE_NOT_FOUND); return kInvalidHandle; }
+  o->next++;
+  u64 h = new_handle(o);
   if (!h) return kInvalidHandle;
   set_last_error(0);
   return h;
@@ -266,8 +319,8 @@ u32 find_next(void* h, void* data, bool wide) {
   if (!data) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
   std::lock_guard<std::mutex> g(g_mu);
   auto it = g_objs.find((u64)h);
-  if (it == g_objs.end() || !it->second.find) { set_last_error(ERR_INVALID_HANDLE); return 0; }
-  Obj& o = it->second;
+  if (it == g_objs.end() || !it->second->find) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+  Obj& o = *it->second;
   while (o.next < o.list.size()) {
     if (fill_find(data, wide, o.list[o.next++])) { set_last_error(0); return 1; }
   }
@@ -324,14 +377,16 @@ FILE* sh_fopen(const char* path, const char* mode) {
     errno = err == 123 || err == 3 ? ENOENT : (err == 206 ? ENAMETOOLONG : EACCES);
     return nullptr;
   }
-  int of = O_CLOEXEC | (plus ? O_RDWR : (first == 'r' ? O_RDONLY : O_WRONLY));
+  int of = O_CLOEXEC | O_NONBLOCK | O_NOCTTY | (plus ? O_RDWR : (first == 'r' ? O_RDONLY : O_WRONLY));
   if (first == 'w') of |= O_CREAT;
   if (first == 'a') of |= O_CREAT | O_APPEND;
-  int fd = open(host.c_str(), of, 0644);
+  test_before_open(host);
+  int fd = open(host.c_str(), of, 0644);   // (O_NONBLOCK: a FIFO is not waited for; it is refused below as not a regular file)
   if (fd < 0) return nullptr;   // (errno from open)
   if (!fs_fd_inside(fd)) { close(fd); say_refusal("fopen", win, "the opened file is outside the game and mod folders"); errno = EACCES; return nullptr; }
   struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); errno = EACCES; return nullptr; }
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); say_refusal("fopen", win, "not a regular file"); errno = EACCES; return nullptr; }
+  { int fl = fcntl(fd, F_GETFL); if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
   if (first == 'w' && ftruncate(fd, 0) != 0) { int e = errno; close(fd); errno = e; return nullptr; }
   FILE* f = fdopen(fd, first == 'r' ? (plus ? "r+" : "r") : first == 'w' ? (plus ? "w+" : "w") : (plus ? "a+" : "a"));
   if (!f) { int e = errno; close(fd); errno = e; }
@@ -341,6 +396,15 @@ FILE* sh_fopen(const char* path, const char* mode) {
 int sh_fclose(FILE* f) {
   if (!f || f == stdin || f == stdout || f == stderr) { errno = EBADF; return -1; }
   return fclose(f);
+}
+// (nor may it read the host's own streams)
+size_t sh_fread(void* buf, size_t size, size_t n, FILE* f) {
+  if (!f || f == stdin || f == stdout || f == stderr) { errno = EBADF; return 0; }
+  return fread(buf, size, n, f);
+}
+char* sh_fgets(char* buf, int n, FILE* f) {
+  if (!f || f == stdin || f == stdout || f == stderr) { errno = EBADF; return nullptr; }
+  return fgets(buf, n, f);
 }
 int sh_fseeki64(FILE* f, int64_t off, int whence) { return f ? fseeko(f, (off_t)off, whence) : -1; }
 int64_t sh_ftelli64(FILE* f) { return f ? (int64_t)ftello(f) : -1; }
@@ -364,9 +428,10 @@ u32 sh_read_file(void* h, void* buf, u32 n, u32* got, void* overlapped) {
   teb_ensure();
   if (got) *got = 0;
   if (overlapped) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
-  int fd;
-  { std::lock_guard<std::mutex> g(g_mu); auto it = g_objs.find((u64)h); fd = it == g_objs.end() || it->second.find ? -1 : it->second.fd; }
-  if (fd < 0) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+  ObjP o = file_of(h);   // (kept for the whole call: a CloseHandle meanwhile cannot close the descriptor under it)
+  if (!o) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+  int fd = o->fd;
+  if (test_close_in_read(n)) { u32 ok; file_close_handle(h, ok); }
   if (n && !buf) { set_last_error(ERR_NOACCESS); return 0; }
   u32 total = 0;
   while (total < n) {
@@ -384,9 +449,9 @@ u32 sh_write_file(void* h, const void* buf, u32 n, u32* put, void* overlapped) {
   teb_ensure();
   if (put) *put = 0;
   if (overlapped) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
-  int fd;
-  { std::lock_guard<std::mutex> g(g_mu); auto it = g_objs.find((u64)h); fd = it == g_objs.end() || it->second.find ? -1 : it->second.fd; }
-  if (fd < 0) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+  ObjP o = file_of(h);   // (kept for the whole call, as in ReadFile)
+  if (!o) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+  int fd = o->fd;
   if (n && !buf) { set_last_error(ERR_NOACCESS); return 0; }
   u32 total = 0;
   while (total < n) {
@@ -418,7 +483,7 @@ u32 sh_find_close(void* h) {
   teb_ensure();
   std::lock_guard<std::mutex> g(g_mu);
   auto it = g_objs.find((u64)h);
-  if (it == g_objs.end() || !it->second.find) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+  if (it == g_objs.end() || !it->second->find) { set_last_error(ERR_INVALID_HANDLE); return 0; }
   g_objs.erase(it);
   set_last_error(0);
   return 1;
@@ -441,9 +506,8 @@ bool file_close_handle(void* h, u32& ok) {
   std::lock_guard<std::mutex> g(g_mu);
   auto it = g_objs.find((u64)h);
   if (it == g_objs.end()) return false;
-  if (it->second.find) { set_last_error(ERR_INVALID_HANDLE); ok = 0; return true; }   // (a Find handle is closed by FindClose)
-  close(it->second.fd);
-  g_objs.erase(it);
+  if (it->second->find) { set_last_error(ERR_INVALID_HANDLE); ok = 0; return true; }   // (a Find handle is closed by FindClose)
+  g_objs.erase(it);   // (the descriptor closes with the last reference: see Obj)
   set_last_error(0);
   ok = 1;
   return true;

@@ -173,7 +173,10 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
            # x86_64-w64-mingw32-g++ when its headers define _UCRT); without one, those cases print "not run" and are skipped
     T=$L/tests/pe; rm -rf $T; mkdir -p $T/hsml $T/bin $T/dll
     stage0 $T/hsml/libhsml_preload.so
-    core $T/bin/libhsml.so
+    # (the test core has the hooks of files.cpp's HSML_PE_TEST block: a swap between mapping and open(), a lowered Find budget, a
+    # CloseHandle inside ReadFile; the plain core is the shipped one, which check.sh proves has none of them)
+    core $T/bin/libhsml.so -DHSML_PE_TEST
+    core $T/bin/libhsml-ship.so
     standin $T/bin/standin
     $CXX $FLAGS $SO -o $T/bin/depmod.so tests/deps/depmod.cpp
     $CXX $FLAGS $SO -o $T/bin/stubui.so tests/deps/stubui.cpp
@@ -232,7 +235,7 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         printf 'LIBRARY bcrypt.dll\nEXPORTS\nBCryptHash\n' > $D/shbc.def
         # the file calls (tests/linux/pe/testdll.cpp FILEDLL)
         printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nCreateFileW\nCreateFileA\nReadFile\nWriteFile\nFindFirstFileW\nFindFirstFileA\nFindNextFileW\nFindNextFileA\nFindClose\nGetFileAttributesW\nGetFileAttributesA\nCloseHandle\nGetModuleHandleW\n' > $D/filek32.def
-        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nfopen\nfclose\nfread\nfgets\n_fseeki64\n_ftelli64\n' > $D/filecrt.def
+        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nfopen\nfclose\nfread\nfgets\n_fseeki64\n_ftelli64\n__acrt_iob_func\n' > $D/filecrt.def
         # (names the table does not have: a CRT call that is not ported, and a bcrypt function that is not SHA-256)
         printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nremove\n' > $D/fakecrt.def
         printf 'LIBRARY bcrypt.dll\nEXPORTS\nBCryptGenRandom\n' > $D/fakebc.def
