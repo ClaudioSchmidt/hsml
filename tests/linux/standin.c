@@ -5,9 +5,11 @@
 // its crash helper) and waits a little, so a mod's late Hook (from a thread of its own) is tried while it runs.
 // standin_ctor_ran is exported (-rdynamic) for the test mod to read.
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -36,6 +38,17 @@ __attribute__((noipa, used)) uint64_t hos_scale(uint64_t a, uint64_t b, uint64_t
 int hos_data = 0x5a5a;
 void* hos_addr_f1000 = (void*)f_80001000;
 
+// With STANDIN_THREAD=1 main starts a second thread that calls f_80001000 twice (static TLS test of the .dll mods: the
+// thread's first entry into a DLL's detour is where its thread-attach callbacks run, the second must not run them again).
+static void* second_thread(void* arg) {
+    (void)arg;
+    uint64_t r[2];
+    for (int i = 0; i < 2; i++) { Ctx c = {{1, 2, 3, 4}}; r[i] = f_80001000(&c); }
+    printf("[exe] thread: f_80001000 returned %llu, then %llu\n", (unsigned long long)r[0], (unsigned long long)r[1]);
+    fflush(stdout);
+    return NULL;
+}
+
 int main(int argc, char** argv) {
     (void)argc; (void)argv;
     Ctx c = {{1, 2, 3, 4}};
@@ -51,6 +64,10 @@ int main(int argc, char** argv) {
         printf("[exe] main: hos_scale returned %llu (unhooked: 1234)\n", (unsigned long long)hos_scale(v[0], v[1], v[2], v[3]));
     }
     fflush(stdout);
+    if (getenv("STANDIN_THREAD")) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, second_thread, NULL) == 0) pthread_join(th, NULL);
+    }
     char* child[] = {(char*)"sh", (char*)"-c", (char*)"echo \"[child] LD_PRELOAD=${LD_PRELOAD:-unset}\"", NULL};
     pid_t pid;
     if (posix_spawnp(&pid, "sh", NULL, NULL, child, environ) == 0) waitpid(pid, NULL, 0);

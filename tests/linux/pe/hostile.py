@@ -122,8 +122,63 @@ add('imp_rva_wrap', 'import directory outside the image', lambda x: x.p32(x.dire
 add('imp_size0', 'import directory has zero size', lambda x: x.p32(x.dirent(1) + 4, 0))
 add('rel_rva_out', 'relocation directory outside the image', lambda x: x.p32(x.dirent(5), x.soi))
 add('rel_size_wrap', 'relocation directory outside the image', lambda x: x.p32(x.dirent(5) + 4, 0xffffffff))
-add('tls_out', 'TLS not supported yet', lambda x: (x.p32(x.dirent(9), 0xfffffff0), x.p32(x.dirent(9) + 4, 0xffffffff)))
-add('tls_size', 'TLS not supported yet', lambda x: x.p32(x.dirent(9) + 4, 0x28))
+
+
+def tls(x, **kw):
+    """A TLS directory (40 bytes, data directory 9) in a fresh area at the end of the image, with its VAs unrelocated
+    (ImageBase + RVA, no base relocation entries for them): 64 bytes of template at +0x100, a callback list at +0x200
+    (one callback: the DLL's own entry point, whose DllMain signature fits), the index in .data+0xc (padding of bad.dll, past its pointer and its value).
+    kw overrides: s e i c (the four VA fields), zf, ch, drva, dsize, area (the size of the fresh area), cbs (a list of
+    VAs written as the callback list, no NUL unless it ends with 0). Returns (rva of the area, size of the area)."""
+    ib = 0x10000000
+    rva, area = x.grow(kw.get('area', 4096))
+    ent = x.u32(x.O + 16)
+    d = dict(s=ib + rva + 0x100, e=ib + rva + 0x140, i=ib + 0x200c, c=ib + rva + 0x200, zf=0, ch=0)
+    d.update({k: v for k, v in kw.items() if k in d})
+    cbs = kw.get('cbs', [ib + ent, 0])
+    for n, v in enumerate(cbs): x.put(rva + 0x200 + 8 * n, struct.pack('<Q', v))
+    x.put(rva, struct.pack('<QQQQII', d['s'], d['e'], d['i'], d['c'], d['zf'], d['ch']))
+    drva = kw.get('drva', rva)
+    x.p32(x.dirent(9), rva + area - 20 if drva == 'end' else drva); x.p32(x.dirent(9) + 4, kw.get('dsize', 40))
+    return rva, area
+
+IB = 0x10000000
+add('tls_out', 'TLS directory outside the image', lambda x: (x.p32(x.dirent(9), 0xfffffff0), x.p32(x.dirent(9) + 4, 0xffffffff)))
+add('tls_size', 'TLS directory outside the image', lambda x: x.p32(x.dirent(9) + 4, 0x28))   # (RVA 0: the headers)
+add('tls_small', 'TLS directory outside the image', lambda x: tls(x, dsize=0x10))
+add('tls_dir_end', 'TLS directory outside the image', lambda x: tls(x, drva='end'))   # (its last 20 bytes lie past the image)
+add('tls_data_out', 'TLS data outside the image', lambda x: tls(x, e=IB + 0x1000000))
+add('tls_data_start_end', 'TLS data outside the image', lambda x: tls(x, s=IB + x.soi + 0x1000, e=IB + x.soi + 0x1000))   # (a start pointer one past the grown image)
+add('tls_data_below', 'TLS data outside the image', lambda x: tls(x, s=IB - 0x1000))
+add('tls_data_wrap', 'TLS data outside the image', lambda x: tls(x, e=0xffffffffffffffff))
+add('tls_end_before', 'TLS data ends before it starts', lambda x: tls(x, s=IB + 0x7140, e=IB + 0x7100))
+add('tls_zf_big', 'thread-local data is too large', lambda x: tls(x, zf=0x200000))
+add('tls_zf_max', 'thread-local data is too large', lambda x: tls(x, zf=0xffffffff))
+add('tls_zf_nodata', 'thread-local data is too large', lambda x: tls(x, s=0, e=0, zf=0x100001))   # (no template at all, only a zero fill)
+add('tls_zf_edge', 'thread-local data is too large', lambda x: tls(x, zf=0x100000 - 0x40 + 1))   # (64 + zf = 1 MiB + 1)
+add('tls_data_big', 'thread-local data is too large', lambda x: tls(x, area=0x200000 + 0x1000, e=IB + 0x7100 + 0x200000))
+add('tls_data_unsec', 'TLS data outside the sections', lambda x: tls(x, s=IB + 0x10, e=IB + 0x50))
+add('tls_data_span', 'TLS data outside the sections', lambda x: tls(x, s=IB + 0x2008, e=IB + 0x3008))   # (.data into .rdata)
+add('tls_align', 'bad TLS alignment', lambda x: tls(x, ch=15 << 20))
+add('tls_idx_out', 'TLS index outside the writable sections', lambda x: tls(x, i=IB + 0x1000000))
+add('tls_idx_ro', 'TLS index outside the writable sections', lambda x: tls(x, i=IB + 0x1000))
+add('tls_idx_edge', 'TLS index outside the writable sections', lambda x: tls(x, i=IB + 0x3000 - 2))   # (4 bytes across the end of .data)
+add('tls_idx_none', 'TLS directory without an index field', lambda x: tls(x, i=0))
+add('tls_cb_out', 'TLS callback list outside the image', lambda x: tls(x, c=IB + 0x1000000))
+add('tls_cb_many', 'too many TLS callbacks', lambda x: tls(x, cbs=[IB + x.u32(x.O + 16)] * 17 + [0]))
+add('tls_cb_data', 'TLS callback outside the code sections', lambda x: tls(x, cbs=[IB + 0x2000, 0]))
+add('tls_cb_wrap', 'TLS callback outside the code sections', lambda x: tls(x, cbs=[0xffffffffffffffff, 0]))
+
+
+def tls_cb_unterm(x):                   # 8 valid callbacks in the last 64 bytes of the image, no NUL after them
+    rva, area = tls(x)
+    ent = IB + x.u32(x.O + 16)
+    at = rva + area - 64
+    for n in range(8): x.put(at + 8 * n, struct.pack('<Q', ent))
+    x.put(rva + 0x18, struct.pack('<Q', IB + at))
+
+
+add('tls_cb_unterm', 'TLS callback list outside the image', tls_cb_unterm)
 add('delay', 'delay-load imports are not supported', lambda x: (x.p32(x.dirent(13), 0x1000), x.p32(x.dirent(13) + 4, 8)))
 add('clr', 'managed (CLR) images are not supported', lambda x: (x.p32(x.dirent(14), 0x1000), x.p32(x.dirent(14) + 4, 8)))
 add('ndirs0', 'image has no relocations and was not loaded at its ImageBase', lambda x: x.p32(x.O + 108, 0))
@@ -286,6 +341,19 @@ add('exp_ord_at_end', 'export ordinal past NumberOfFunctions', exp_ord_at_end)
 add('exp_tiny_end', 'notmod', exp_tiny_end)
 add('exp_tiny_end_tabs', 'export name table outside the image', exp_tiny_end_names)
 add('exp_name_last', 'notmod', lambda x: blob_at_end(x, b'H', lambda at: [x.p32(o, at) for o in names(x)]))   # unterminated: no match
+
+# the same directory made valid, for the loader to take (not cases of cases.tsv, which are all refusals): a DLL with a
+# well formed TLS directory the loader must not refuse, VAs left at ImageBase + RVA as no base relocation names them
+# (the other half of the VA rule: a mutation that always read them as relocated would refuse these)
+for name, cbs in (('tlsok', None), ('tlsok16', 16)):
+    x = Dll()
+    ent = IB + x.u32(x.O + 16)
+    tls(x, **({} if cbs is None else {'cbs': [ent] * cbs + [0]}))
+    open(os.path.join(out, name + '.dll'), 'wb').write(bytes(x.d))
+
+x = Dll()                               # an end pointer one past the last byte of the image is valid (it is inclusive)
+tls(x, s=IB + x.soi + 0x1000 - 64, e=IB + x.soi + 0x1000)   # (the area tls() adds is one page)
+open(os.path.join(out, 'tlsend.dll'), 'wb').write(bytes(x.d))
 
 with open(os.path.join(out, 'cases.tsv'), 'w') as f:
     for n, t in cases: f.write('%s\t%s\n' % (n, t))

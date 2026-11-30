@@ -18,6 +18,15 @@ struct Import {
     std::string display() const;   // "dll!name" or "dll!#ordinal"
 };
 
+// The TLS directory, translated to RVAs and checked against the sections (read by Map; present: there is static TLS to set up).
+struct Tls {
+    bool present = false;
+    uint32_t dataRva = 0, dataSize = 0, zeroFill = 0, indexRva = 0;
+    bool hasIndex = false;
+    size_t align = 16;
+    std::vector<uint32_t> callbackRvas;
+};
+
 struct Section { uint32_t va, vsize, rawSize, rawPtr, chars; uint64_t extent; char name[9]; };
 
 // A mapped image; unmaps itself unless Release()d.
@@ -30,6 +39,8 @@ struct Mapped {
     uint32_t sizeOfHeaders = 0;
     std::vector<Section> secs;
     std::vector<Import> imports;
+    std::vector<uint32_t> relocRvas;   // the RVAs of the 8-byte fields the relocation table rewrote
+    Tls tls;
     Mapped() {}
     Mapped(const Mapped&) = delete;
     Mapped& operator=(const Mapped&) = delete;
@@ -43,7 +54,7 @@ constexpr uint32_t kMaxImage = 64u << 20;
 // Reads a regular file (opened O_NONBLOCK, fstat S_ISREG, size cap).
 bool ReadFile(const char* path, size_t maxSize, std::vector<uint8_t>& out, std::string& err);
 // Validates the headers and sections, copies the image into a fresh mapping (anywhere), lists the imports, refuses
-// what is not supported (TLS, delay-load, CLR) and applies the base relocations. The mapping stays read-write until
+// what is not supported (delay-load, CLR), applies the base relocations and checks the TLS directory (m.tls). The mapping stays read-write until
 // Protect().
 bool Map(const uint8_t* data, size_t n, Mapped& m, std::string& err);
 // True when rva lies inside a section that is executable (not in a data section, not in a gap between sections).

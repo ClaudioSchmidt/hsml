@@ -10,6 +10,8 @@
 #include <cerrno>
 #include <cstring>
 
+#include "tls.hpp"
+
 namespace pe {
 namespace {
 
@@ -220,6 +222,7 @@ bool apply_relocs(Mapped& m, std::string& err) {
             if (!v.ok(target, 8)) return fail("relocation target outside the image");
             if (++count > kMaxRelocs) return fail("too many relocations");
             wrp<uint64_t>(m.base, target, rdp<uint64_t>(m.base, target) + delta);
+            m.relocRvas.push_back(static_cast<uint32_t>(target));
         }
         pos += bsz;
     }
@@ -227,9 +230,82 @@ bool apply_relocs(Mapped& m, std::string& err) {
 }
 
 bool check_unsupported(const Mapped& m, std::string& err) {
-    if (m.dirRva[kDirTls] || m.dirSize[kDirTls]) { err = "TLS not supported yet"; return false; }
     if (m.dirRva[kDirDelay] || m.dirSize[kDirDelay]) { err = "delay-load imports are not supported"; return false; }
     if (m.dirRva[kDirClr] || m.dirSize[kDirClr]) { err = "managed (CLR) images are not supported"; return false; }
+    return true;
+}
+
+// The section that holds [rva, rva+n) whole (its extent, page-rounded, as the mapping has it); nullptr: none.
+const Section* section_at(const Mapped& m, uint64_t rva, uint64_t n) {
+    for (const Section& sc : m.secs)
+        if (rva >= sc.va && n <= sc.extent && rva - sc.va <= sc.extent - n) return &sc;
+    return nullptr;
+}
+
+// The TLS directory (data directory 9, an IMAGE_TLS_DIRECTORY64 of 40 bytes), after the relocations. Its four VAs are
+// relocated only when the relocation table names them: otherwise they still hold ImageBase + RVA. Every VA, size and
+// count is checked before it is used; the callbacks are only listed here, none runs.
+bool parse_tls(Mapped& m, std::string& err) {
+    m.tls = Tls{};
+    uint32_t t = m.dirRva[kDirTls];
+    if (!t && !m.dirSize[kDirTls]) return true;
+    View v{m.base, m.size};
+    auto fail = [&](const char* why) { err = why; return false; };
+    if (m.dirSize[kDirTls] < 40 || !v.ok(t, 40) || !section_at(m, t, 40)) return fail("TLS directory outside the image");
+    std::vector<uint32_t> rel(m.relocRvas);
+    std::sort(rel.begin(), rel.end());
+    // an RVA is below SizeOfImage, or equal to it for an end pointer (one past the last byte)
+    auto to_rva = [&](uint64_t fieldRva, uint64_t va, uint32_t& rva, bool inclusive = false) {
+        uint64_t b = std::binary_search(rel.begin(), rel.end(), static_cast<uint32_t>(fieldRva)) ? reinterpret_cast<uint64_t>(m.base) : m.imageBase;
+        if (va < b || va - b > m.size || (!inclusive && va - b == m.size)) return false;
+        rva = static_cast<uint32_t>(va - b);
+        return true;
+    };
+    Tls& td = m.tls;
+    uint64_t start = rdp<uint64_t>(m.base, t), end = rdp<uint64_t>(m.base, t + 8);
+    uint64_t idx = rdp<uint64_t>(m.base, t + 16), cbs = rdp<uint64_t>(m.base, t + 24);
+    td.zeroFill = rdp<uint32_t>(m.base, t + 32);
+    uint32_t chars = rdp<uint32_t>(m.base, t + 36);
+    uint32_t al = (chars >> 20) & 0xf;   // 0: none, else 1 << (al - 1) bytes; 15 is not defined
+    if (al > 14) return fail("bad TLS alignment");
+    if (al) td.align = std::max<size_t>(16, static_cast<size_t>(1) << (al - 1));
+    if (start || end) {
+        uint32_t s = 0, e = 0;
+        if (!to_rva(t, start, s) || !to_rva(t + 8, end, e, true)) return fail("TLS data outside the image");
+        if (e < s) return fail("TLS data ends before it starts");
+        if (e - s > kTlsMaxBlock || td.zeroFill > kTlsMaxBlock - (e - s)) return fail("thread-local data is too large");
+        if (e > s && !section_at(m, s, e - s)) return fail("TLS data outside the sections");
+        td.dataRva = s;
+        td.dataSize = e - s;
+    } else if (td.zeroFill > kTlsMaxBlock) {
+        return fail("thread-local data is too large");
+    }
+    if (idx) {
+        uint32_t r = 0;
+        const Section* sc = nullptr;
+        if (!to_rva(t + 16, idx, r) || !(sc = section_at(m, r, 4)) || !(sc->chars & kScnWrite))
+            return fail("TLS index outside the writable sections");
+        td.indexRva = r;
+        td.hasIndex = true;
+    }
+    if (cbs) {
+        uint32_t r = 0;
+        if (!to_rva(t + 24, cbs, r)) return fail("TLS callback list outside the image");
+        for (unsigned i = 0;; i++) {
+            if (i > kTlsMaxCallbacks) return fail("too many TLS callbacks");   // (16 and the terminator are fine)
+            uint64_t at = static_cast<uint64_t>(r) + 8ull * i;
+            if (!v.ok(at, 8)) return fail("TLS callback list outside the image");
+            uint64_t va = rdp<uint64_t>(m.base, at);
+            if (!va) break;
+            uint32_t c = 0;
+            const Section* sc = nullptr;
+            if (!to_rva(at, va, c) || !(sc = section_at(m, c, 1)) || !(sc->chars & kScnExec))
+                return fail("TLS callback outside the code sections");
+            td.callbackRvas.push_back(c);
+        }
+    }
+    if ((td.dataSize || td.zeroFill || !td.callbackRvas.empty()) && !td.hasIndex) return fail("TLS directory without an index field");
+    td.present = td.dataSize || td.zeroFill || !td.callbackRvas.empty();
     return true;
 }
 
@@ -285,6 +361,7 @@ bool Map(const uint8_t* data, size_t n, Mapped& m, std::string& err) {
     if (!walk_imports(m, err)) return false;
     if (!check_unsupported(m, err)) return false;
     if (!apply_relocs(m, err)) return false;
+    if (!parse_tls(m, err)) return false;
     ExportTab t;
     return read_exports(m, t, err) != Exp::Bad;   // (before any code of the DLL runs: a corrupt export table is a refusal)
 }

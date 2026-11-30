@@ -93,7 +93,7 @@ else
     dll o ord.dll o.dll                        # imports KERNEL32.dll by ordinal 77
     cp dll/bad.dll t.dll; cp dll/bad.dll m1.dll; cp dll/bad.dll m2.dll; cp dll/bad.dll m3.dll; cp dll/bad.dll m4.dll; cp dll/bad.dll m5.dll
     L=$(lfanew dll/bad.dll); O=$((L + 24))
-    poke t.dll $((O + 112 + 9 * 8)) '\000\020\000\000\050\000\000\000'   # data directory 9 (TLS): RVA 0x1000, size 0x28
+    poke t.dll $((O + 112 + 9 * 8)) '\000\020\000\000\050\000\000\000'   # data directory 9 (TLS): RVA 0x1000, size 0x28 (points at code: its fields read as garbage)
     head -c 40 dll/bad.dll > m1.dll                                           # cut inside the DOS header
     poke m2.dll 0 'X'                                                         # no MZ
     poke m3.dll 60 '\377\377\377\177'                                       # e_lfanew far outside the file
@@ -114,7 +114,7 @@ else
     has "f/hsml/f.dll: load failed (import KERNEL32.dll!CreateWindowExW is not supported)" "f: refused by DLL and name"
     has "[stub-ui] f: state 2 (HsmlUiModStatus): f.dll did not load (import KERNEL32.dll!CreateWindowExW is not supported)" "f: the menu row names the import"
     has "o/hsml/o.dll: load failed (import KERNEL32.dll!#77 is not supported)" "o: refused by DLL and ordinal"
-    has "t/hsml/t.dll: load failed (TLS not supported yet)" "t: a TLS directory is refused"
+    has "t/hsml/t.dll: load failed (TLS data outside the image)" "t: a TLS directory that points at code is read and refused"
     has "m1/hsml/m1.dll: load failed (file too small for a DOS header)" "m1: truncated file"
     has "m2/hsml/m2.dll: load failed (missing MZ signature)" "m2: no MZ"
     has "m3/hsml/m3.dll: load failed (e_lfanew outside the file)" "m3: e_lfanew outside the file"
@@ -239,8 +239,59 @@ else
     hasnt "HsmlUiOpenPage called" "menu: MenuOpenPage is not forwarded"
     cp bin/stubui.so hsml/libhsml-ui.so
     rm -f standin.out
+    # ---- static TLS (loader/linux/pe/tls.cpp): tlsdll.dll has a native TLS directory (a counter that starts at 7 in the template,
+    # 64 bytes of zero fill, a callback) and hooks f_80001000; with STANDIN_THREAD=1 the stand-in calls f_80001000 from a second
+    # thread too (twice). tls-events is what the callback and DllMain wrote: who, the reason (1 process attach, 2 thread attach)
+    # and the counter of the thread they ran on ----
+    rm -rf mods marker-* standin.out tls-events; dll t-dll tlsdll.dll t.dll
+    STANDIN_THREAD=1; export STANDIN_THREAD; hostout; unset STANDIN_THREAD
+    has "t-dll/hsml/t.dll: loaded through the PE loader" "tls: the DLL with a TLS directory loads"
+    has "t-dll/hsml/t.dll: loaded" "tls: HsmlInit returned 1 (the DLL could hook)"
+    count "[tlsdll] f_80001000: counter now 8, fill 0" 2 "tls: main thread and the second thread each start from the template's 7 and see the zero fill as 0 (8 twice)"
+    count "[tlsdll] f_80001000: counter now 9, fill 0" 1 "tls: the second thread's re-entry sees its own 8 go to 9, the main thread's counter is not shared"
+    count "[tlsdll] f_80001000: counter now" 3 "tls: three entries into the detour in all"
+    said "[exe] thread: f_80001000 returned 50, then 50" "tls: the second thread's two calls went through the chain and back"
+    if [ "$(cat tls-events 2> /dev/null)" = "tls-callback reason 1 cnt 7
+DllMain reason 1 cnt 7
+tls-callback reason 2 cnt 7" ]; then ok "tls: process attach callback before DllMain (both see the template's 7), thread attach once for the second thread (not for the main thread, not again at its second entry)"; else no "tls: tls-events is not [callback 1, DllMain 1, callback 2]: $(tr '\n' '|' < tls-events 2> /dev/null)"; fi
+    # without the second thread: no thread-attach at all
+    rm -rf marker-* standin.out tls-events
+    hostout
+    if [ "$(cat tls-events 2> /dev/null)" = "tls-callback reason 1 cnt 7
+DllMain reason 1 cnt 7" ]; then ok "tls: one thread, no thread-attach callback"; else no "tls: tls-events without a second thread: $(tr '\n' '|' < tls-events 2> /dev/null)"; fi
+    # a refused load gives its slot back: 66 DLLs whose DllMain returns FALSE (more than the 64 slots), then one that loads
+    rm -rf mods marker-* standin.out tls-events; i=10
+    while [ $i -le 75 ]; do dll "f$i" tlsfalse.dll f.dll; i=$((i + 1)); done
+    dll zz tlsdll.dll zz.dll
+    hostout
+    count "load failed (DllMain returned FALSE)" 66 "tls: 66 DLLs refused by DllMain, each after its TLS slot was taken"
+    hasnt "no free TLS slot" "tls: every refused load gave its slot back"
+    has "zz/hsml/zz.dll: loaded through the PE loader" "tls: a DLL after them still gets a slot"
+    # a crash inside a process-attach TLS callback is the DLL's refusal, like one in DllMain; the next mod loads and runs
+    rm -rf mods marker-* standin.out tls-events; dll tc tlscrash.dll tc.dll; dll zz tlsdll.dll zz.dll
+    hostout
+    has "tc/hsml/tc.dll: load failed (DllMain crashed: signal 11 (segmentation fault, address 0) at tc.dll+0x" "tls: a crash in a TLS callback refuses the DLL and names it"
+    hasnt "CRASH in" "tls: ... the process goes on"
+    has "zz/hsml/zz.dll: loaded through the PE loader" "tls: the next mod loads after the crash"
+    gone marker-tlscrash "tls: the callback runs before DllMain (the marker DllMain writes is absent)"
+    said "f_80001000 returned 50 " "tls: the stand-in ran on"
+    # ---- the thunk pool full (BridgeHook): hookmany.dll hooks f_80001000 until Hook says no, then f_80001200 once more.
+    # Two thunks a hook, so the DLL gets about 4090 hooks; the pool has to be refused cleanly: no hook line for the one
+    # that did not fit, the function stays unhooked, no crash. hookodd.dll takes one thunk first (HostSym), which leaves
+    # one thunk, not two, at the end: the room check, not the thunk makers, has to see it ----
+    for v in hookmany hookodd; do
+        rm -rf mods marker-* standin.out; dll hm $v.dll hm.dll
+        hostout
+        if grep -qE "\[hookmany\] hooks until refusal: 4[01][0-9][0-9], then Hook\(f_80001200\) = 0$" hsml.log; then ok "$v: Hook refuses once the pool is full (about 4100 hooks went in, then 0)"; else no "$v: no 'hooks until refusal: 40xx, then Hook(f_80001200) = 0' in hsml.log: $(grep 'hooks until' hsml.log)"; fi
+        has "pe: call bridges unavailable" "$v: the refusal says the pool is full"
+        hasnt "[hookmany] hook f_80001200 at " "$v: no hook line for the function that did not fit"
+        said "f_80001200 returned 1432 " "$v: that function stays unhooked (1432, as unhooked)"
+        said "f_80001000 returned 777 " "$v: the hooks that went in work (the last detour's 777)"
+        hasnt "CRASH" "$v: no crash"
+        has "hm/hsml/hm.dll: loaded" "$v: the DLL still finishes loading"
+    done
     # the call bridges on their own (Windows x64 code in assembly: arguments in rcx/rdx/r8/r9, registers kept, stack aligned)
-    ./bin/abitest > abitest.out; [ $? -eq 0 ] && ok "abitest: $(grep -c '^ok' abitest.out) checks (sysv thunk arguments, alignment, callee-saved registers, rsi/rdi/xmm6-15 over a hook round trip, thunk_room and a full pool, 3 negatives)" || no "abitest: $(grep FAIL abitest.out | head -3 | tr '\n' ' ')"
+    ./bin/abitest > abitest.out; [ $? -eq 0 ] && ok "abitest: $(grep -c '^ok' abitest.out) checks (sysv thunk arguments, alignment, callee-saved registers, rsi/rdi/xmm6-15 over a hook round trip, TLS registration and attach, thunk_room and a full pool, negatives)" || no "abitest: $(grep FAIL abitest.out | head -3 | tr '\n' ' ')"
     # byte-patched: an HsmlInit export that is not in an executable section is refused before any code of the DLL runs, and
     # the next mod still loads (null.dll would crash the host if its HsmlInit were called; it writes marker-null in DllMain)
     if [ -z "$PY3" ]; then
@@ -344,6 +395,14 @@ PY
         done < hostile/cases.tsv
         hasnt "CRASH" "hostile export tables: no crash line"
         has "zz/hsml/zz.dll: loaded through the PE loader" "hostile export tables: the good mod after them still loads"
+        # TLS directories that are valid, with VAs no relocation names (ImageBase + RVA): 1 and 16 callbacks (the cap) load
+        rm -rf mods marker-*; mod a hsml/a.so
+        for n in tlsok tlsok16 tlsend; do mkdir -p "mods/$n/hsml"; cp "hostile/$n.dll" "mods/$n/hsml/$n.dll"; done
+        ( host ) 2> /dev/null || no "tlsok: the stand-in died"
+        has "tlsok/hsml/tlsok.dll: loaded through the PE loader" "tlsok: a valid TLS directory with unrelocated VAs loads"
+        has "tlsok16/hsml/tlsok16.dll: loaded through the PE loader" "tlsok16: 16 TLS callbacks (the cap) load"
+        has "tlsend/hsml/tlsend.dll: loaded through the PE loader" "tlsend: TLS data ending exactly at the end of the image loads (the end pointer is inclusive)"
+        hasnt "load failed" "tlsok: none of the three was refused"
         # files that are not files: a FIFO and a directory (never opened for reading, so no hang), an empty file, one over the cap
         rm -rf mods marker-*; mod a hsml/a.so
         mkdir -p mods/ff/hsml mods/dd/hsml/dd.dll mods/em/hsml mods/ov/hsml
