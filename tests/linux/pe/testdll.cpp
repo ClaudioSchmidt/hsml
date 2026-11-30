@@ -404,28 +404,59 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         bool alive = v[0] == 'k';
         int un = UnmapViewOfFile(v);
         SetLastError(0); int again = UnmapViewOfFile(v); unsigned eAgain = GetLastError();
+        // a named mapping: shared while a handle or view is open (183, same memory), gone with the last of them
         void* n1 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, "hsml-test-map");
-        char* nv = static_cast<char*>(MapViewOfFile(n1, 2, 0, 0, 0)); nv[0] = 'n'; UnmapViewOfFile(nv); CloseHandle(n1);
+        char* nv = static_cast<char*>(MapViewOfFile(n1, 2, 0, 0, 0)); nv[0] = 'n';
+        SetLastError(0);
+        void* n1b = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, "hsml-test-map");
+        unsigned eShared = GetLastError();
+        char* nvb = static_cast<char*>(MapViewOfFile(n1b, 2, 0, 0, 0));
+        bool shared = nvb && nvb[0] == 'n';
+        CloseHandle(n1); CloseHandle(n1b); UnmapViewOfFile(nvb);
+        bool viewHolds = nv[0] == 'n';          // one view is still open, so the name still shares it
+        SetLastError(0);
+        void* n1c = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, "hsml-test-map");
+        unsigned eHeld = GetLastError();
+        char* nvc = static_cast<char*>(MapViewOfFile(n1c, 2, 0, 0, 0));
+        bool heldSame = nvc && nvc[0] == 'n';
+        UnmapViewOfFile(nv); UnmapViewOfFile(nvc); CloseHandle(n1c);
         SetLastError(0);
         void* n2 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, "hsml-test-map");
         unsigned eNamed = GetLastError();
         char* nv2 = static_cast<char*>(MapViewOfFile(n2, 2, 0, 0, 0));
-        bool kept = nv2 && nv2[0] == 'n';
+        bool fresh = nv2 && nv2[0] == 0;
+        // distinct names, one per call: nothing may pile up (a leak ends in failures near the descriptor limit)
+        long long fd2 = probe_fd(); unsigned nfails = 0;
+        for (int i = 0; i < 2000; i++) {
+            char nm[32]; char* q = put(nm, "hsml-uniq-"); q = putn(q, static_cast<unsigned>(i), 10); *q = 0;
+            void* nh = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, nm);
+            if (!nh) { nfails++; continue; }
+            CloseHandle(nh);
+        }
+        long long fd3 = probe_fd();
         o = put(b, "mappings: 2000 create/map/close/unmap rounds, failures "); o = putn(o, fails, 10);
         o = put(o, ", descriptors leaked "); o = putn(o, static_cast<unsigned>(fd1 - fd0), 10);
         o = put(o, "; view outlives its closed handle: "); o = put(o, alive ? "yes" : "NO"); o = put(o, ", unmap "); o = putn(o, static_cast<unsigned>(un), 10);
         o = put(o, ", unmap again "); o = putn(o, static_cast<unsigned>(again), 10); o = put(o, " error "); o = putn(o, eAgain, 10);
-        o = put(o, "; named mapping after all handles closed: error "); o = putn(o, eNamed, 10); o = put(o, ", data kept: "); o = put(o, kept ? "yes" : "NO");
+        o = put(o, "; named, while open: error "); o = putn(o, eShared, 10); o = put(o, " shared: "); o = put(o, shared ? "yes" : "NO");
+        o = put(o, ", with only a view open: error "); o = putn(o, eHeld, 10); o = put(o, " "); o = put(o, viewHolds && heldSame ? "same" : "NOT same");
+        o = put(o, "; named after all closed: error "); o = putn(o, eNamed, 10); o = put(o, ", fresh zeroed memory: "); o = put(o, fresh ? "yes" : "NO");
+        o = put(o, "; 2000 distinct names: failures "); o = putn(o, nfails, 10); o = put(o, ", descriptors leaked "); o = putn(o, static_cast<unsigned>(fd3 - fd2), 10);
         *o = 0; api->Log("shimdll", b);
         if (nv2) UnmapViewOfFile(nv2);
         if (n2) CloseHandle(n2);
     }
     { // printf: exact fit, caps on width and precision, no exception out of a thunk
         char z[8] = "ZZZZZZ";
-        int r1 = vs(0, z, 5, "%s", "abcde");
+        int r1 = vs(1, z, 5, "%s", "abcde");   // _vsnprintf passes bit 0 (legacy null termination)
         bool exact = r1 == 5 && z[5] == 'Z' && z[0] == 'a' && z[4] == 'e';
-        char t1[8] = "ZZZZZZ", t2[8] = "ZZZZZZ";
-        int r2 = vs(0, t1, 4, "%s", "abcde"), r3 = vs(2, t2, 5, "%s", "abcde");
+        char t1[8] = "ZZZZZZ", t2[8] = "ZZZZZZ", t3[8] = "ZZZZZZ";
+        int r2 = vs(1, t1, 4, "%s", "abcde"), r3 = vs(2, t2, 5, "%s", "abcde"), r4 = vs(0, t3, 4, "%s", "abcde");
+        bool cut = t1[0] == 'a' && t1[3] == 'd' && t1[4] == 'Z';   // count characters, no NUL, nothing past them
+        char sink[4] = "ZZZ";
+        int n1 = vs(1, nullptr, 0, "%s", "abcde"), n2 = vs(2, nullptr, 0, "%s", "abcde"), n3 = vs(0, nullptr, 0, "%s", "abcde");
+        int z1 = vs(1, sink, 0, "%s", "abcde"), z2 = vs(1, sink, 0, "%s", ""), z3 = vs(2, sink, 0, "%s", "abcde"), z4 = vs(0, sink, 0, "%s", "abcde");
+        bool untouched = sink[0] == 'Z';
         char small[16];
         int w1 = vs(2, small, 16, "%2000000000d", 1), w2 = vs(2, small, 16, "%99999999999999999999d", 1);
         int w3 = vs(2, small, 16, "%*d", -2147483647 - 1, 5), w4 = vs(2, small, 16, "%.2000000000d", 1), w5 = vs(2, small, 16, "%4096d", 1);
@@ -437,8 +468,13 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         int big = vs(2, small, 16, g_bigfmt, 1);
         sc(160, 9, reinterpret_cast<long long>(&rl), 0, 0);
         o = put(b, "printf: legacy exact fit returns "); o = putn(o, static_cast<unsigned>(r1), 10); o = put(o, exact ? ", no NUL written" : ", WRONG bytes");
-        o = put(o, "; legacy truncation "); o = put(o, r2 == -1 ? "-1" : "NOT -1"); o = put(o, " ["); o = put(o, t1); o = put(o, "], standard "); o = putn(o, static_cast<unsigned>(r3), 10);
-        o = put(o, " ["); o = put(o, t2); o = put(o, "]; caps "); o = putn(o, static_cast<unsigned>(w1), 10); *o++ = ' '; o = putn(o, static_cast<unsigned>(w2), 10); *o++ = ' ';
+        o = put(o, "; legacy truncation "); o = put(o, r2 == -1 ? "-1" : "NOT -1"); o = put(o, cut ? ", count characters and no NUL" : ", WRONG bytes");
+        o = put(o, ", standard "); o = putn(o, static_cast<unsigned>(r3), 10);
+        o = put(o, " ["); o = put(o, t2); o = put(o, "], neither bit "); o = put(o, r4 == -2 ? "-2" : "NOT -2"); o = put(o, " ["); o = put(o, t3);
+        o = put(o, "]; no buffer, count 0: "); o = putn(o, static_cast<unsigned>(n1), 10); *o++ = ' '; o = putn(o, static_cast<unsigned>(n2), 10); *o++ = ' '; o = putn(o, static_cast<unsigned>(n3), 10);
+        o = put(o, "; buffer, count 0: "); o = put(o, z1 == -1 ? "-1" : "NOT -1"); o = put(o, " "); o = putn(o, static_cast<unsigned>(z2), 10); o = put(o, " ");
+        o = putn(o, static_cast<unsigned>(z3), 10); o = put(o, " "); o = put(o, z4 == -1 ? "-1" : "NOT -1"); o = put(o, untouched ? ", untouched" : ", WRITTEN");
+        o = put(o, "; caps "); o = putn(o, static_cast<unsigned>(w1), 10); *o++ = ' '; o = putn(o, static_cast<unsigned>(w2), 10); *o++ = ' ';
         o = putn(o, static_cast<unsigned>(w3), 10); *o++ = ' '; o = putn(o, static_cast<unsigned>(w4), 10); *o++ = ' '; o = putn(o, static_cast<unsigned>(w5), 10);
         o = put(o, "; out of memory returns "); o = put(o, big == -1 ? "-1" : "NOT -1"); *o = 0; api->Log("shimdll", b);
     }
