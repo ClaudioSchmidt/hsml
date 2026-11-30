@@ -344,20 +344,6 @@ size_t thunk_room() {
     if (room < 2) thunk_fail(nullptr, 0);   // (a caller that needs two thunks and is told so reports the pool as full, not "unavailable")
     return room;
 }
-uint64_t win_thunk_target(uint64_t pc) {
-    std::lock_guard<std::mutex> g(g_poolMu);
-    const Pool& pool = g_pool;
-    uint64_t lo = reinterpret_cast<uint64_t>(pool.rx);
-    if (!pool.rx || pc < lo || pc - lo >= pool.used || (pc - lo) % Pool::kThunk != 0) return pc;
-    const uint8_t* p = pool.rw + (pc - lo);
-    uint64_t entry, target;
-    memcpy(&entry, p + 22, 8);
-    memcpy(&target, p + 8, 8);
-    // the stub make_thunk writes (mov r10d / movabs r11 / jmp [rip+0]) and the Windows-side entry, not hsml_sysv_entry
-    if (p[0] != 0x41 || p[1] != 0xba || p[6] != 0x49 || p[7] != 0xbb || p[16] != 0xff || p[17] != 0x25) return pc;
-    if (entry != reinterpret_cast<uint64_t>(&hsml_win_entry)) return pc;
-    return target;
-}
 const char* thunk_failure() { return t_failure[0] ? t_failure : "call bridges unavailable"; }
 void* make_win_thunk(const void* fn) { return make_thunk(fn, reinterpret_cast<const void*>(&hsml_win_entry)); }
 void* make_sysv_thunk(const void* winFn) { return make_thunk(winFn, reinterpret_cast<const void*>(&hsml_sysv_entry)); }

@@ -768,9 +768,6 @@ u64 sh_rtl_lookup_function_entry(u64 pc, u64* imageBase, void*) {
   static std::map<uint32_t, Rf> rfs;   // one entry per function, never erased (nodes keep their address), at most one per symbol
   const HostFuncs& h = host_funcs();
   uint64_t b = 0, sz = 0;
-  // A DLL gets the game's functions as thunks (HostOf, HostSym); on Windows that address is the function itself, so a
-  // lookup of a thunk answers for the function behind it. Any other address stays as it is.
-  pc = win_thunk_target(pc);
   if (h.ok && pc >= h.bias && h.syms.Find(pc - h.bias, b, sz) && b <= 0xffffffffull && sz <= 0xffffffffull - b) {
     if (imageBase) *imageBase = h.bias;
     // UnwindData 0 is a placeholder: nothing here can unwind through it, since

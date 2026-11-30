@@ -314,7 +314,7 @@ DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the sec
     else
         no "shims: could not read f_80001000's size from nm -S bin/standin"
     fi
-    has "[shimdll] RtlLookupFunctionEntry(thunk of f_80001000): the function's own entry yes; mid-thunk NULL: yes; SysV detour thunk NULL: yes; thunk of a trampoline NULL: yes" "shims: RtlLookupFunctionEntry of HostOf's thunk answers for the game function behind it (as on Windows, where HostOf is the function); mid-thunk, detour-thunk and trampoline-thunk addresses are NULL"
+    has "[shimdll] RtlLookupFunctionEntry(thunk of f_80001000): NULL yes; mid-thunk NULL: yes; SysV detour thunk NULL: yes; thunk of a trampoline NULL: yes" "shims: RtlLookupFunctionEntry answers from the game's own symbols only: the thunk HostOf gives, a point in it, a detour's SysV thunk and a trampoline's thunk are NULL"
     has "fc/hsml/fc.dll: load failed (import api-ms-win-crt-stdio-l1-1-0.dll!remove is not supported)" "shims: a CRT call that is not ported is refused by name"
     has "fb/hsml/fb.dll: load failed (import bcrypt.dll!BCryptGenRandom is not supported)" "shims: an unknown bcrypt import is refused by name"
     gone marker-fakecrt "shims: the remove DLL's DllMain never ran"
