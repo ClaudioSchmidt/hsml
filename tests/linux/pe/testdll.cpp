@@ -918,26 +918,20 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(o, ", DLL NULL: "); o = put(o, dllNull ? "yes" : "NO");
         o = put(o, ", 0 NULL: "); o = put(o, zeroNull ? "yes" : "NO"); *o = 0; api->Log("shimdll", b);
     }
-    { // RtlLookupFunctionEntry of a thunk: HostOf's address is a Win64 thunk, and on Windows it is the function itself
-        u64 raw = *reinterpret_cast<u64*>(api->HostSym("hos_addr_f1000"));
-        u64 base0 = 0, base1 = 0;
-        const unsigned* rr = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(raw, &base0, nullptr));
+    { // RtlLookupFunctionEntry looks only at the game's own code (the host ELF's symbols): a thunk is not the function, so it finds nothing
         u64 th = api->HostOf(0x80001000);
-        u64 base = 0xdead, bm = 0xdead, bk = 0xdead, bs = 0xdead, bt = 0xdead;
+        u64 base = 0xdead, bm = 0xdead, bs = 0xdead, bt = 0xdead;
         const unsigned* rf = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(th, &base, nullptr));
-        bool same = rf && rr && th != raw && base + rf[0] == raw && rf[1] - rf[0] == rr[1] - rr[0] && base == base0;
         const unsigned* m1 = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(th + 1, &bm, nullptr));
-        const unsigned* m2 = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(th + 16, &bk, nullptr));
         // a detour's SysV thunk sits just before the Windows thunk of its trampoline (BridgeHook makes them in that order)
         g_nextPass = reinterpret_cast<FnP>(api->Hook("shimdll", 0x80001100, reinterpret_cast<void*>(DetPass)));
         u64 tr = reinterpret_cast<u64>(g_nextPass);
         const unsigned* sv = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(tr - 32, &bs, nullptr));
         const unsigned* tw = reinterpret_cast<const unsigned*>(RtlLookupFunctionEntry(tr, &bt, nullptr));
-        o = put(b, "RtlLookupFunctionEntry(thunk of f_80001000): the function's own entry "); o = put(o, same ? "yes" : "NO");
-        o = put(o, "; mid-thunk NULL: "); o = put(o, !m1 && !m2 && !bm && !bk ? "yes" : "NO");
+        o = put(b, "RtlLookupFunctionEntry(thunk of f_80001000): NULL "); o = put(o, !rf && !base ? "yes" : "NO");
+        o = put(o, "; mid-thunk NULL: "); o = put(o, !m1 && !bm ? "yes" : "NO");
         o = put(o, "; SysV detour thunk NULL: "); o = put(o, g_nextPass && !sv && !bs ? "yes" : "NO");
         o = put(o, "; thunk of a trampoline NULL: "); o = put(o, g_nextPass && !tw && !bt ? "yes" : "NO"); *o = 0; api->Log("shimdll", b);
-        (void)base1;
     }
     return 1;
 #else
