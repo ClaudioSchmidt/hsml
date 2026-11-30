@@ -44,7 +44,7 @@ imgui() {   # ImGui for the mods' pages (their pages register only where a menu 
 }
 core() {   # core <out> [flags]
     o=$1; shift
-    $CXX $FLAGS "$@" $SO -o "$o" loader/core.cpp
+    $CXX $FLAGS "$@" $SO -o "$o" loader/core.cpp loader/linux/pe/*.cpp
 }
 stage0() {
     $CC -O2 -Wall -Wextra $COMPAT -fPIC -fvisibility=hidden -shared -Wl,-z,defs -Wl,-z,noexecstack -o "$1" loader/linux/preload.c
@@ -126,7 +126,7 @@ ui-test)   # the Linux host's input and layer guard in a stand-in port, no GPU (
 test)
     shift
     [ $# -gt 0 ] || set -- h82c415e0   # the example's hook: Link's update
-    $CXX -O2 -std=c++17 -Wall -Wno-unused-function -Wno-format-truncation $COMPAT -DHS_TEST -o $L/hsmltest loader/core.cpp
+    $CXX -O2 -std=c++17 -Wall -Wno-unused-function -Wno-format-truncation $COMPAT -DHS_TEST -o $L/hsmltest loader/core.cpp loader/linux/pe/*.cpp
     exec $L/hsmltest "$ELF" "$@"
     ;;
 test-reloc)
@@ -168,6 +168,16 @@ test-deps)
     $CXX $FLAGS $SO -DOLD_MENU -o $T/bin/stubui-old.so tests/deps/stubui.cpp
     exec sh tests/deps/check.sh $T linux
     ;;
+test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh). Test DLLs built from source need
+           # x86_64-w64-mingw32 ucrt g++ (later slices); this part uses placeholder .dll files, no cross-compiler
+    T=$L/tests/pe; rm -rf $T; mkdir -p $T/hsml $T/bin
+    stage0 $T/hsml/libhsml_preload.so
+    core $T/bin/libhsml.so
+    standin $T/bin/standin
+    $CXX $FLAGS $SO -o $T/bin/depmod.so tests/deps/depmod.cpp
+    $CXX $FLAGS $SO -o $T/bin/stubui.so tests/deps/stubui.cpp
+    exec sh tests/linux/pe/check.sh $T
+    ;;
 try-mod)   # a mod in the stand-in port: how far its HsmlInit gets without the game (the stand-in has none of its f_
            # functions, so a mod that needs them stops there), hsml.log and the mod's own logs.
            #   sh build.sh linux try-mod <mod .so> [<file>[=<name>] ...]   files go beside hsml/ in its folder (absolute paths)
@@ -200,5 +210,5 @@ glibc)   # L7: the newest GLIBC_ version each .so needs; Hookshot's Linux build 
     [ $bad = 0 ] && echo "glibc: ok (nothing above GLIBC_2.35, no system libstdc++)" || { echo "glibc: FAILED"; exit 1; }
     ;;
 *)
-    echo "sh build.sh linux [test | test-reloc | test-log | test-start | test-deps | test-mods | glibc | ui-check | ui-check-mod | ui-preview-mod | ui-test]"; exit 2 ;;
+    echo "sh build.sh linux [test | test-reloc | test-log | test-start | test-pe | test-deps | test-mods | glibc | ui-check | ui-check-mod | ui-preview-mod | ui-test]"; exit 2 ;;
 esac
