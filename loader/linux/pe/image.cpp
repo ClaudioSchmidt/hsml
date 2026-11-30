@@ -80,7 +80,8 @@ bool map_image(const uint8_t* d, size_t n, Mapped& m, std::string& err) {
     uint32_t ndirs = rdp<uint32_t>(oh, 108);
     if (!pow2(secAlign) || secAlign < kPage || secAlign > (1u << 20)) return fail("bad SectionAlignment");
     if (!pow2(fileAlign) || fileAlign < 512 || fileAlign > 65536) return fail("bad FileAlignment");
-    if (sizeOfImage == 0 || sizeOfImage > kMaxImage) return fail("SizeOfImage zero or too large");
+    if (sizeOfImage == 0) return fail("SizeOfImage is zero");
+    if (sizeOfImage > kMaxImage) return fail("SizeOfImage over the 64 MB cap");
     if (sizeOfImage % secAlign) return fail("SizeOfImage not a multiple of SectionAlignment");
     if (imageBase % 65536) return fail("ImageBase not 64 KB aligned");
     if (imageBase > 0x7ffffffeffffull - sizeOfImage) return fail("ImageBase outside user space");
@@ -93,6 +94,11 @@ bool map_image(const uint8_t* d, size_t n, Mapped& m, std::string& err) {
         return fail("SizeOfHeaders inconsistent with the file");
     uint64_t firstVa = round_up(sizeOfHeaders, secAlign);
     if (entry >= sizeOfImage) return fail("entry point outside the image");
+    // (the export directory is read later, for HsmlInit; one that does not lie in the image is refused here, not
+    // mistaken for a DLL that is just not a mod)
+    if (ndirs > kDirExport && rdp<uint32_t>(oh, 112 + kDirExport * 8) &&
+        !in_range(rdp<uint32_t>(oh, 112 + kDirExport * 8), rdp<uint32_t>(oh, 116 + kDirExport * 8), sizeOfImage))
+        return fail("export directory outside the image");
 
     m.imageBase = imageBase; m.entry = entry; m.size = sizeOfImage; m.sizeOfHeaders = sizeOfHeaders;
     for (uint32_t i = 0; i < ndirs; i++) {
@@ -110,7 +116,8 @@ bool map_image(const uint8_t* d, size_t n, Mapped& m, std::string& err) {
         sc.extent = round_up(span, secAlign);
         if (sc.va % secAlign) return fail("section VirtualAddress not aligned");
         if (sc.va < firstVa) return fail("section overlaps the headers");
-        if (!in_range(sc.va, sc.extent, sizeOfImage)) return fail("section outside the image");
+        if (sc.va >= sizeOfImage) return fail("section VirtualAddress outside the image");
+        if (!in_range(sc.va, sc.extent, sizeOfImage)) return fail(sc.vsize ? "section VirtualSize runs past the image" : "section SizeOfRawData (VirtualSize 0) runs past the image");
         if (sc.rawSize && !in_range(sc.rawPtr, sc.rawSize, n)) return fail("section raw data beyond the file");
         m.secs.push_back(sc);
     }
@@ -147,6 +154,7 @@ bool walk_imports(Mapped& m, std::string& err) {
     uint32_t rva = m.dirRva[kDirImport], sz = m.dirSize[kDirImport];
     if (rva == 0) return true;
     if (sz == 0) return fail("import directory has zero size");
+    if (!v.ok(rva, sz)) return fail("import directory outside the image");
     for (uint32_t i = 0;; i++) {
         if (i >= kMaxDescriptors) return fail("too many import descriptors");
         uint64_t at = static_cast<uint64_t>(rva) + static_cast<uint64_t>(i) * 20;
@@ -243,28 +251,55 @@ bool InCode(const Mapped& m, uint32_t rva) {
     return false;
 }
 
+namespace {
+// The export directory, read once for the refusal in Map and for the lookup in FindExport, so both use the same checks.
+// None: the DLL has no export table (not an error); Bad: it has one that cannot be used (err says why).
+enum class Exp { None, Ok, Bad };
+struct ExportTab { uint32_t dir, dsz, nfun, nnam, fun, nam, ord; };
+Exp read_exports(const Mapped& m, ExportTab& t, std::string& err) {
+    View v{m.base, m.size};
+    t.dir = m.dirRva[kDirExport]; t.dsz = m.dirSize[kDirExport];
+    if (!t.dir || !t.dsz) return Exp::None;
+    if (t.dsz < 40 || !v.ok(t.dir, 40)) { err = "export directory too small or outside the image"; return Exp::Bad; }
+    t.nfun = rdp<uint32_t>(m.base, t.dir + 20); t.nnam = rdp<uint32_t>(m.base, t.dir + 24);
+    t.fun = rdp<uint32_t>(m.base, t.dir + 28); t.nam = rdp<uint32_t>(m.base, t.dir + 32); t.ord = rdp<uint32_t>(m.base, t.dir + 36);
+    if (t.nnam > kMaxExportNames || t.nfun > kMaxExportNames) { err = "too many exports"; return Exp::Bad; }
+    if (!v.ok(t.nam, static_cast<uint64_t>(t.nnam) * 4)) { err = "export name table outside the image"; return Exp::Bad; }
+    if (!v.ok(t.ord, static_cast<uint64_t>(t.nnam) * 2)) { err = "export ordinal table outside the image"; return Exp::Bad; }
+    if (!v.ok(t.fun, static_cast<uint64_t>(t.nfun) * 4)) { err = "export function table outside the image"; return Exp::Bad; }
+    for (uint32_t i = 0; i < t.nnam; i++) {
+        if (rdp<uint32_t>(m.base, static_cast<uint64_t>(t.nam) + i * 4ull) >= m.size) { err = "export name outside the image"; return Exp::Bad; }
+        if (rdp<uint16_t>(m.base, static_cast<uint64_t>(t.ord) + i * 2ull) >= t.nfun) { err = "export ordinal past NumberOfFunctions"; return Exp::Bad; }
+    }
+    for (uint32_t i = 0; i < t.nfun; i++) {
+        uint32_t r = rdp<uint32_t>(m.base, static_cast<uint64_t>(t.fun) + i * 4ull);
+        bool forwarder = r >= t.dir && r - t.dir < t.dsz;
+        if (r && !forwarder && r >= m.size) { err = "export function RVA outside the image"; return Exp::Bad; }
+    }
+    return Exp::Ok;
+}
+}  // namespace
+
 bool Map(const uint8_t* data, size_t n, Mapped& m, std::string& err) {
     if (!map_image(data, n, m, err)) return false;
     if (!walk_imports(m, err)) return false;
     if (!check_unsupported(m, err)) return false;
-    return apply_relocs(m, err);
+    if (!apply_relocs(m, err)) return false;
+    ExportTab t;
+    return read_exports(m, t, err) != Exp::Bad;   // (before any code of the DLL runs: a corrupt export table is a refusal)
 }
 
 bool FindExport(const Mapped& m, const char* name, uint32_t& rva) {
     View v{m.base, m.size};
-    uint32_t dir = m.dirRva[kDirExport], dsz = m.dirSize[kDirExport];
-    if (!dir || !dsz || !v.ok(dir, 40)) return false;
-    uint32_t nfun = rdp<uint32_t>(m.base, dir + 20), nnam = rdp<uint32_t>(m.base, dir + 24);
-    uint32_t fun = rdp<uint32_t>(m.base, dir + 28), nam = rdp<uint32_t>(m.base, dir + 32), ord = rdp<uint32_t>(m.base, dir + 36);
-    if (nnam > kMaxExportNames || nfun > kMaxExportNames) return false;
-    if (!v.ok(nam, static_cast<uint64_t>(nnam) * 4) || !v.ok(ord, static_cast<uint64_t>(nnam) * 2) || !v.ok(fun, static_cast<uint64_t>(nfun) * 4)) return false;
-    for (uint32_t i = 0; i < nnam; i++) {
+    ExportTab t;
+    std::string err;
+    if (read_exports(m, t, err) != Exp::Ok) return false;
+    for (uint32_t i = 0; i < t.nnam; i++) {
         std::string s;
-        if (!v.cstr(rdp<uint32_t>(m.base, static_cast<uint64_t>(nam) + i * 4ull), s) || s != name) continue;
-        uint16_t o = rdp<uint16_t>(m.base, static_cast<uint64_t>(ord) + i * 2ull);
-        if (o >= nfun) return false;
-        uint32_t r = rdp<uint32_t>(m.base, static_cast<uint64_t>(fun) + o * 4ull);
-        if (r >= dir && r - dir < dsz) return false;   // a forwarder string, not code
+        if (!v.cstr(rdp<uint32_t>(m.base, static_cast<uint64_t>(t.nam) + i * 4ull), s) || s != name) continue;
+        uint16_t o = rdp<uint16_t>(m.base, static_cast<uint64_t>(t.ord) + i * 2ull);
+        uint32_t r = rdp<uint32_t>(m.base, static_cast<uint64_t>(t.fun) + o * 4ull);
+        if (r >= t.dir && r - t.dir < t.dsz) return false;   // a forwarder string, not code
         if (r == 0 || r >= m.size) return false;
         rva = r;
         return true;

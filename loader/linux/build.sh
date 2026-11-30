@@ -178,6 +178,8 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
     $CXX $FLAGS $SO -o $T/bin/depmod.so tests/deps/depmod.cpp
     $CXX $FLAGS $SO -o $T/bin/stubui.so tests/deps/stubui.cpp
     $CXX $FLAGS $SO -o $T/bin/dlclosespy.so tests/linux/pe/dlclosespy.cpp -ldl
+    # (the mapper alone, files read at the end of a guard page: no ASan, UBSan or valgrind here; tests/linux/pe/pemap.cpp)
+    $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/pemap tests/linux/pe/pemap.cpp loader/linux/pe/image.cpp
     W=
     for c in x86_64-w64-mingw32ucrt-g++ x86_64-w64-mingw32-g++; do
         command -v $c > /dev/null 2>&1 || continue
@@ -204,7 +206,7 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         $W $WF -DMARK='"marker-dmfalse"' -DDMFALSE -o $D/dmfalse.dll tests/linux/pe/testdll.cpp $D/libk32.a
         $W $WF -DMARK='"marker-hdr"' -DHDRWRITE -o $D/hdr.dll tests/linux/pe/testdll.cpp $D/libk32.a
     fi
-    exec sh tests/linux/pe/check.sh $T
+    exec sh tests/linux/pe/check.sh $T "$(pwd)"
     ;;
 try-mod)   # a mod in the stand-in port: how far its HsmlInit gets without the game (the stand-in has none of its f_
            # functions, so a mod that needs them stops there), hsml.log and the mod's own logs.
