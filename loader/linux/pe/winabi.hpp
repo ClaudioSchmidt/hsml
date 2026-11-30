@@ -45,6 +45,9 @@ void* make_win_thunk(const void* fn);
 // A SysV entry that calls the Windows-ABI function winFn with up to four integer or pointer arguments, after setting
 // up the calling thread's TEB. Float arguments are not carried. nullptr when the pool is full.
 void* make_sysv_thunk(const void* winFn);
+// How many more thunks the pool holds (maps the pool first if it is not there yet; 0 with thunk_failure() set when it
+// cannot be). Lets a caller that must make thunks after an act it cannot undo check the room before the act.
+size_t thunk_room();
 // Why the last make_win_thunk / make_sysv_thunk of this thread returned nullptr: "out of call bridges (the thunk pool is
 // full)", or "call bridges unavailable (could not map the thunk pool: <errno text>)" when the pool could not be made.
 const char* thunk_failure();

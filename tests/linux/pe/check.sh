@@ -20,6 +20,8 @@ count() {   # count <text> <n> <what>: the text is in hsml.log exactly n times
     if [ "$n" = "$2" ]; then ok "$3"; else no "$3 ($n lines with \"$1\", not $2)"; fi
 }
 host() { LD_PRELOAD=./hsml/libhsml_preload.so ./bin/standin > /dev/null; }   # (relative: LD_PRELOAD splits at spaces)
+hostout() { LD_PRELOAD=./hsml/libhsml_preload.so ./bin/standin > standin.out; }   # (the same, keeping what the stand-in printed)
+said() { if grep -qF -- "$1" standin.out; then ok "$2"; else no "$2 (no \"$1\" in the stand-in's output: $(grep 'main:' standin.out | tr '\n' ' '))"; fi; }
 mod() {   # mod <folder> <file> ...: files are bin/depmod.so (a .so) or a placeholder (a .dll), in hsml/ or hookshot/
     f=$1; shift
     for p in "$@"; do
@@ -104,8 +106,8 @@ else
     has "[alpha] relocated pointer reads 42, points at its own variable, string reads \"relocated string\"" "g: a relocated pointer and string read back right"
     has "moved from its preferred base 10000000" "g: the image sits elsewhere than its preferred base, and was relocated"
     has "[alpha] last error through KERNEL32: 1234" "g: SetLastError and GetLastError through the shims"
-    has "[hsml] HostOf: not available yet" "g: an API function not bridged yet says so"
-    has "[alpha] api version 4, HostOf returns 0, modDir ends ds/g" "g: HsmlApi v4, the unbridged function returns 0"
+    hasnt "not available yet" "g: every API function is bridged now"
+    has "[alpha] api version 4, HostOf returns 0, modDir ends ds/g" "g: HsmlApi v4, HostOf of an address the port has no function at is 0"
     has "g/hsml/g.dll: loaded" "g: HsmlInit returned 1"
     here marker-good "g: DllMain ran (process attach)"
     has "up/hsml/x.DLL: loaded through the PE loader" "up: an upper-case .DLL loads"
@@ -171,6 +173,74 @@ else
     has "nm/hsml/nm.dll: load failed (call bridges unavailable (could not map the thunk pool: Too many open files))" "nm: a pool that cannot be made says so"
     hasnt "the thunk pool is full" "nm: ... and not that it is full"
     gone marker-good "nm: no code of it ran"
+    # ---- the API bridged (loader/linux/pe/pe.cpp): a DLL hooks what a .so hooks, the two chain in load order ----
+    # (the stand-in prints what its functions return: f_80001000 is 50 unhooked, a-chain adds 100, a b-chain .so 1000,
+    # hookdll 20000; f_80001200 is 1432 unhooked, hookdll adds 5 and returns 0 if it was not given its four arguments)
+    rm -rf mods marker-* standin.out; mkdir -p mods/a-chain/hsml mods/b-dll/hsml
+    cp bin/startmod.so mods/a-chain/hsml/a-chain.so; dll b-dll hookdll.dll b.dll
+    hostout
+    has "[hookdll] hook f_80001200 at " "hook: the DLL's hook of a function nobody hooked goes in through Hook"
+    has "[hookdll] hook f_80001000: chained (in front of a-chain)" "hook: the DLL chains in front of the .so mod (load order: a-chain, then b-dll)"
+    said "f_80001000 returned 20150 " "hook: both detours ran, the .so's (+100) behind the DLL's (+20000)"
+    said "f_80001200 returned 1437 " "hook: the DLL's detour got its four arguments and the context, passed them on, and its result came back"
+    has "[hookdll] both hooks went in" "hook: Hook returned a trampoline both times (the DLL called it)"
+    has "b-dll/hsml/b.dll: loaded" "hook: HsmlInit returned 1"
+    # two DLLs on the same function: the second chains in front of the first, both trampolines are Windows-callable
+    rm -rf mods marker-* standin.out; mkdir -p mods/b-dll/hsml
+    dll a-dll hookdll.dll a.dll; dll b-dll hookdll.dll b.dll
+    hostout
+    has "[hookdll] hook f_80001000: chained (in front of hookdll)" "hook: a DLL chains in front of an earlier DLL"
+    said "f_80001000 returned 40050 " "hook: two DLL detours (+20000 each) ran, one behind the other"
+    said "f_80001200 returned 1442 " "hook: two DLL detours (+5 each) ran, each got its four arguments"
+    # one DLL, the same function twice: the core chains the second in front of the first (+300 in front of +20000)
+    rm -rf mods marker-* standin.out
+    dll a-twice hooktwice.dll a.dll
+    hostout
+    has "[hookdll] hook f_80001000: chained (in front of hookdll)" "hook: one DLL hooking the same function twice chains the second in front of the first"
+    said "f_80001000 returned 20350 " "hook: both detours of the one DLL ran (50 + 20000 + 300)"
+    # the other order: the DLL first, the .so chains in front of it
+    rm -rf mods marker-* standin.out; mkdir -p mods/b-chain/hsml
+    cp bin/startmod.so mods/b-chain/hsml/b-chain.so; dll a-dll hookdll.dll a.dll
+    hostout
+    has "[b-chain] hook f_80001000: chained (in front of hookdll)" "hook: a .so loading after the DLL chains in front of the DLL"
+    said "f_80001000 returned 21050 " "hook: both detours ran in the other order too (+1000 and +20000 over 50)"
+    # a DLL whose HsmlInit returns 0 has its hooks taken out, as a .so's are
+    rm -rf mods marker-* standin.out; mkdir -p mods/a-chain/hsml
+    cp bin/startmod.so mods/a-chain/hsml/a-chain.so; dll b-dll hookfail.dll b.dll
+    hostout
+    has "[hookdll] hook f_80001000: chained (in front of a-chain)" "hookfail: it chained first"
+    has "[hookdll] hook f_80001000 taken out: calls go to a-chain again" "hookfail: HsmlInit returned 0, the hook is taken out"
+    said "f_80001000 returned 150 " "hookfail: the call goes to a-chain's detour only (50 + 100)"
+    said "f_80001200 returned 1432 " "hookfail: the second hook is out too (1432, as unhooked)"
+    # the rest of the API, one DLL
+    rm -rf mods marker-* standin.out; dll c-api apidll.dll c.dll
+    hostout
+    has "[apidll] api version 4, ok; size " "api: version 4"
+    has ", the core's own" "api: size is the core's own sizeof(HsmlApi)"
+    has "[apidll] HostOf(f_80001100)(ctx) = 12; HostOf(f_80001000) is a thunk, not the raw address; HostOf(no such function) 0" "HostOf: a guest function's host address is callable from the DLL (ctx[0] 5 + 7 = 12), not the raw address; 0 for an unknown one"
+    has "[apidll] null detour: Hook 0, HookHost 0" "Hook, HookHost: a null detour is refused"
+    said "f_80001000 returned 50 " "Hook: the refused null detour hooked nothing (50, as unhooked)"
+    has "[apidll] HookHost(HostOf(f_80001100)): in" "HookHost: accepts the wrapped HostOf address (the thunk is turned back into the function)"
+    said "f_80001100 returned 112 " "HookHost: the host's own call of f_80001100 went through the detour behind HostOf's address (12 + 100)"
+    has "[apidll] HostSym(hos_sum8)(1..8) = 204" "HostSym: a host function with 8 arguments, called from the DLL, gets all eight right (1+4+9+...+64 = 204)"
+    has "[apidll] HostSym(hos_data) reads 5a5a; HostSym(no_such_symbol) = 0" "HostSym: a data symbol is the plain address, an unknown name is 0"
+    has "[apidll] HookHost(hos_scale): in" "HookHost: accepted"
+    said "hos_scale returned 1235 " "HookHost: the host's own call to hos_scale went through the DLL's detour (1234 + 1)"
+    said "hos_sum8 returned 204 " "HostSym: (the host's own call of hos_sum8 is untouched)"
+    has "warning [apidll] a warning through LogLevel" "LogLevel: the warning level"
+    has "error   [apidll] an error through LogLevel" "LogLevel: the error level"
+    has "[apidll] MenuRegister(garbage) = 1, MenuIsOpen = 0, MenuTakesPad = 0" "menu: MenuRegister(garbage pointer) returns 1 and nothing crashes; IsOpen and TakesPad are the menu's own answers (stub-ui: 0)"
+    # ... and with a menu that answers 1, the DLL sees 1; its own Register and OpenPage are never reached
+    cp bin/menuui.so hsml/libhsml-ui.so
+    rm -rf marker-* standin.out
+    hostout
+    has "[apidll] MenuRegister(garbage) = 1, MenuIsOpen = 1, MenuTakesPad = 1" "menu: IsOpen and TakesPad are bridged to the menu (menuui answers 1)"
+    hasnt "HsmlUiRegister called" "menu: MenuRegister is not forwarded (its pointer is never read)"
+    hasnt "HsmlUiOpenPage called" "menu: MenuOpenPage is not forwarded"
+    cp bin/stubui.so hsml/libhsml-ui.so
+    rm -f standin.out
+    # the call bridges on their own (Windows x64 code in assembly: arguments in rcx/rdx/r8/r9, registers kept, stack aligned)
+    ./bin/abitest > abitest.out; [ $? -eq 0 ] && ok "abitest: $(grep -c '^ok' abitest.out) checks (sysv thunk arguments, alignment, callee-saved registers, rsi/rdi/xmm6-15 over a hook round trip, thunk_room and a full pool, 3 negatives)" || no "abitest: $(grep FAIL abitest.out | head -3 | tr '\n' ' ')"
     # byte-patched: an HsmlInit export that is not in an executable section is refused before any code of the DLL runs, and
     # the next mod still loads (null.dll would crash the host if its HsmlInit were called; it writes marker-null in DllMain)
     if [ -z "$PY3" ]; then

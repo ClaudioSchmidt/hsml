@@ -1,16 +1,25 @@
 // HSML core, Linux: the PE back end (pe.hpp). image.cpp maps the file, shims.cpp binds its imports, winabi.cpp bridges
 // the two calling conventions. This file loads a DLL (Load), keeps the registry of what is loaded, and hands a DLL its
-// HsmlApi: version 4, with only Log working yet; every other function is a bridge that says "not available yet".
+// HsmlApi: the core's own v4 table, every function behind a bridge a Windows x64 caller can use. Hook and HookHost take
+// the DLL's detour, make it callable from System V code (the game's, through the core's patch) and hand the DLL its
+// trampoline made callable from Windows code; HostSym and HostOf do the same for the function they find; the rest forward.
+// Only integer and pointer arguments and results cross: a float argument would sit in xmm0-3 on one side and in xmm0-7
+// on the other, and no bridge here moves it (the API has none; a hooked function with float arguments is not served).
 #include "pe.hpp"
 
 #include <setjmp.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <link.h>
+
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <string>
+#include <type_traits>
 #include <utility>
 
 #include "../../../hsml.h"
@@ -33,50 +42,113 @@ Module g_mods[kMaxModules];
 std::atomic<size_t> g_count{0};
 std::mutex g_loadMu;
 
-void (*g_coreLog)(const char* mod, const char* text);   // the core's Log, for the bridges
+const HsmlApi* g_core;   // the core's table: what the bridges call (set by the first HsmlInit; it never moves)
 
-// ---- the API's functions that are not bridged yet: log the call, return 0 -----------------------------------------
-enum Field { fHostOf, fHook, fHostSym, fHookHost, fMenuRegister, fMenuOpenPage, fMenuIsOpen, fMenuTakesPad, fLogLevel, kFields };
-const char* const kFieldName[kFields] = {"HostOf", "Hook", "HostSym", "HookHost", "MenuRegister", "MenuOpenPage", "MenuIsOpen", "MenuTakesPad", "LogLevel"};
-// (one function per field, so each thunk knows its name; the arguments are ignored: a System V function may be called
-// with more than it reads, and the result is 0 for every signature in the API)
-template <int F> uint64_t NotAvailable() {
-    char t[96];
-    snprintf(t, sizeof t, "%s: not available yet", kFieldName[F]);
-    if (g_coreLog) g_coreLog(nullptr, t);
-    return 0;
+// ---- Windows-callable thunks for the core's functions ---------------------------------------------------------------
+// One thunk per function, made when first asked for and kept for the life of the process (the pool never gives one
+// back). The reverse map lets HookHost tell a thunk from HostSym back into the function it stands for.
+std::mutex g_thunkMu;
+std::map<uint64_t, void*> g_thunkOf;     // function -> its Windows-callable thunk
+std::map<uint64_t, uint64_t> g_funcOf;   // thunk -> function
+void* WinThunkFor(const void* fn) {
+    std::lock_guard<std::mutex> g(g_thunkMu);
+    auto it = g_thunkOf.find(reinterpret_cast<uint64_t>(fn));
+    if (it != g_thunkOf.end()) return it->second;
+    void* t = make_win_thunk(fn);
+    if (!t) return nullptr;   // (not cached: the next ask tries again)
+    g_thunkOf[reinterpret_cast<uint64_t>(fn)] = t;
+    g_funcOf[reinterpret_cast<uint64_t>(t)] = reinterpret_cast<uint64_t>(fn);
+    return t;
 }
-// Fills the thunks still missing (a null from a full pool is tried again at the next call); false: some are still null
-template <int... F> bool FillBridges(void** t, std::integer_sequence<int, F...>) {
-    bool all = true;
-    ((t[F] = t[F] ? t[F] : make_win_thunk(reinterpret_cast<const void*>(&NotAvailable<F>)), all = all && t[F]), ...);
-    return all;
+uint64_t FunctionOfThunk(uint64_t a) {
+    std::lock_guard<std::mutex> g(g_thunkMu);
+    auto it = g_funcOf.find(a);
+    return it == g_funcOf.end() ? a : it->second;
 }
+void Say(const char* what) { if (g_core) g_core->Log(nullptr, (std::string("pe: ") + what).c_str()); }
+
+// true: addr lies in an executable segment of a loaded object (a function; anything else HostSym finds is data)
+bool IsCode(uint64_t addr) {
+    struct Q { uint64_t a; bool code; } q = {addr, false};
+    dl_iterate_phdr([](dl_phdr_info* i, size_t, void* p) {
+        Q* q = static_cast<Q*>(p);
+        for (int k = 0; k < i->dlpi_phnum; k++) {
+            const ElfW(Phdr)& h = i->dlpi_phdr[k];
+            uint64_t lo = i->dlpi_addr + h.p_vaddr;
+            if (h.p_type == PT_LOAD && (h.p_flags & PF_X) && q->a >= lo && q->a - lo < h.p_memsz) { q->code = true; return 1; }
+        }
+        return 0;
+    }, &q);
+    return q.code;
+}
+
+// ---- the bridges: System V functions a DLL reaches through a Windows-callable thunk -----------------------------------
+// Hook and HookHost: the DLL's detour is Windows code, so the core gets a thunk that calls it; what the core hands back
+// (the game's own function, or the detour of the mod before this one) is System V code, so the DLL gets a thunk that
+// calls that. A refusal is 0, as for a .so. Limits of a detour: at most 4 integer or pointer arguments, no floats; a
+// detour for a function with more arguments, or with float arguments, is miscalled. A null detour is refused before
+// anything is hooked. The pool must have room for both thunks before the core hooks (the hook cannot be taken back out
+// through the API), so a full pool fails the call cleanly; only another thread making thunks between the check and
+// the two makes (HostSym from a mod's own thread, while HsmlInit runs) could still leave a hook with no trampoline
+// thunk, and then the answer is 0 and a HsmlInit that returns 0 on it has its hooks taken out.
+void* BridgeHook(const char* mod, uint64_t target, void* winDetour, bool host) {
+    if (!winDetour) { Say("Hook refused: the detour is null"); return nullptr; }
+    if (thunk_room() < 2) { Say(thunk_failure()); return nullptr; }
+    void* detour = make_sysv_thunk(winDetour);
+    if (!detour) { Say(thunk_failure()); return nullptr; }
+    void* tramp = host ? g_core->HookHost(mod, FunctionOfThunk(target), detour) : g_core->Hook(mod, target, detour);
+    if (!tramp) return nullptr;
+    void* t = WinThunkFor(tramp);
+    if (!t) Say(thunk_failure());
+    return t;
+}
+void* BrHook(const char* mod, uint64_t guest, void* detour) { return BridgeHook(mod, guest, detour, false); }
+void* BrHookHost(const char* mod, uint64_t host, void* detour) { return BridgeHook(mod, host, detour, true); }
+// HostSym: a function comes back callable from Windows code, data (the guest's base, say) as it is
+uint64_t BrHostSym(const char* name) {
+    uint64_t a = g_core->HostSym(name);
+    if (!a || !IsCode(a)) return a;
+    void* t = WinThunkFor(reinterpret_cast<const void*>(a));
+    if (!t) { Say(thunk_failure()); return 0; }
+    return reinterpret_cast<uint64_t>(t);
+}
+// HostOf: the host function for a guest address, as HostSym's functions are (callable from Windows code; 0 stays 0).
+// A pointer the core hands back that is not code is returned as it is.
+uint64_t BrHostOf(uint64_t guest) {
+    uint64_t a = g_core->HostOf(guest);
+    if (!a || !IsCode(a)) return a;
+    void* t = WinThunkFor(reinterpret_cast<const void*>(a));
+    if (!t) { Say(thunk_failure()); return 0; }
+    return reinterpret_cast<uint64_t>(t);
+}
+// The menu's pages hold pointers to code in the DLL (Draw, Overlay: Windows functions, and the core would call them as
+// System V ones) and no DLL page is shown: register and open succeed, and nothing of their arguments is read.
+int BrMenuRegister(const char*, const HsmlMenuPage*) { return 1; }
+void BrMenuOpenPage(const char*) {}
 
 // ---- HsmlInit: the System V entry handed to the core, one per registry slot ---------------------------------------
 int RunInit(size_t slot, const HsmlApi* core, const char* dir) {
     Module& m = g_mods[slot];
     if (!core) return 0;
-    g_coreLog = core->Log;
-    static std::mutex bridgeMu;
-    static void* br[kFields];
-    {
-        std::lock_guard<std::mutex> g(bridgeMu);
-        if (!FillBridges(br, std::make_integer_sequence<int, kFields>())) { core->Log(nullptr, (std::string("pe: ") + thunk_failure()).c_str()); return 0; }
-    }
+    g_core = core;
     m.winApi = *core;
-    m.winApi.Log = reinterpret_cast<decltype(m.winApi.Log)>(make_win_thunk(reinterpret_cast<const void*>(core->Log)));
-    m.winApi.HostOf = reinterpret_cast<decltype(m.winApi.HostOf)>(br[fHostOf]);
-    m.winApi.Hook = reinterpret_cast<decltype(m.winApi.Hook)>(br[fHook]);
-    m.winApi.HostSym = reinterpret_cast<decltype(m.winApi.HostSym)>(br[fHostSym]);
-    m.winApi.HookHost = reinterpret_cast<decltype(m.winApi.HookHost)>(br[fHookHost]);
-    m.winApi.MenuRegister = reinterpret_cast<decltype(m.winApi.MenuRegister)>(br[fMenuRegister]);
-    m.winApi.MenuOpenPage = reinterpret_cast<decltype(m.winApi.MenuOpenPage)>(br[fMenuOpenPage]);
-    m.winApi.MenuIsOpen = reinterpret_cast<decltype(m.winApi.MenuIsOpen)>(br[fMenuIsOpen]);
-    m.winApi.MenuTakesPad = reinterpret_cast<decltype(m.winApi.MenuTakesPad)>(br[fMenuTakesPad]);
-    m.winApi.LogLevel = reinterpret_cast<decltype(m.winApi.LogLevel)>(br[fLogLevel]);
-    if (!m.winApi.Log) { core->Log(nullptr, (std::string("pe: ") + thunk_failure()).c_str()); return 0; }
-    if (!teb_ensure()) { core->Log(nullptr, "pe: cannot set up the fake TEB for this thread (arch_prctl)"); return 0; }
+    auto bridge = [&](auto& field, const void* fn) {
+        void* t = WinThunkFor(fn);
+        field = reinterpret_cast<std::remove_reference_t<decltype(field)>>(t);
+        return t != nullptr;
+    };
+    bool ok = bridge(m.winApi.HostOf, reinterpret_cast<const void*>(&BrHostOf))
+        && bridge(m.winApi.Log, reinterpret_cast<const void*>(core->Log))
+        && bridge(m.winApi.Hook, reinterpret_cast<const void*>(&BrHook))
+        && bridge(m.winApi.HostSym, reinterpret_cast<const void*>(&BrHostSym))
+        && bridge(m.winApi.HookHost, reinterpret_cast<const void*>(&BrHookHost))
+        && bridge(m.winApi.MenuRegister, reinterpret_cast<const void*>(&BrMenuRegister))
+        && bridge(m.winApi.MenuOpenPage, reinterpret_cast<const void*>(&BrMenuOpenPage))
+        && bridge(m.winApi.MenuIsOpen, reinterpret_cast<const void*>(core->MenuIsOpen))
+        && bridge(m.winApi.MenuTakesPad, reinterpret_cast<const void*>(core->MenuTakesPad))
+        && bridge(m.winApi.LogLevel, reinterpret_cast<const void*>(core->LogLevel));
+    if (!ok) { Say(thunk_failure()); return 0; }
+    if (!teb_ensure()) { Say("cannot set up the fake TEB for this thread (arch_prctl)"); return 0; }
     return static_cast<int>(win_callv(reinterpret_cast<const void*>(m.base + m.initRva), &m.winApi, dir));
 }
 template <size_t K> int Entry(const HsmlApi* core, const char* dir) { return RunInit(K, core, dir); }

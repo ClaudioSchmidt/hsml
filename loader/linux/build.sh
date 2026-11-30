@@ -178,6 +178,10 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
     $CXX $FLAGS $SO -o $T/bin/depmod.so tests/deps/depmod.cpp
     $CXX $FLAGS $SO -o $T/bin/stubui.so tests/deps/stubui.cpp
     $CXX $FLAGS $SO -o $T/bin/dlclosespy.so tests/linux/pe/dlclosespy.cpp -ldl
+    $CXX $FLAGS $SO -Isdk -o $T/bin/startmod.so tests/linux/startmod.cpp   # (a .so mod hooking f_80001000, the chain partner of the DLL)
+    $CXX $FLAGS $SO -o $T/bin/menuui.so tests/linux/pe/menuui.cpp         # (a hsml-ui that answers 1 to IsOpen and TakesPad)
+    # (the call bridges alone, against Windows x64 code written in assembly there: tests/linux/pe/abitest.cpp)
+    $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/abitest tests/linux/pe/abitest.cpp loader/linux/pe/winabi.cpp
     # (the mapper alone, files read at the end of a guard page: no ASan, UBSan or valgrind here; tests/linux/pe/pemap.cpp)
     $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/pemap tests/linux/pe/pemap.cpp loader/linux/pe/image.cpp
     W=
@@ -205,6 +209,10 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         $W $WF -DMARK='"marker-dmcrash"' -DDMCRASH -o $D/dmcrash.dll tests/linux/pe/testdll.cpp $D/libk32.a
         $W $WF -DMARK='"marker-dmfalse"' -DDMFALSE -o $D/dmfalse.dll tests/linux/pe/testdll.cpp $D/libk32.a
         $W $WF -DMARK='"marker-hdr"' -DHDRWRITE -o $D/hdr.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-hook"' -DHOOKDLL -o $D/hookdll.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-hookfail"' -DHOOKDLL -DHOOKFAIL -o $D/hookfail.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-hooktwice"' -DHOOKDLL -DHOOKTWICE -o $D/hooktwice.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-api"' -DAPIDLL -o $D/apidll.dll tests/linux/pe/testdll.cpp $D/libk32.a
     fi
     exec sh tests/linux/pe/check.sh $T "$(pwd)"
     ;;

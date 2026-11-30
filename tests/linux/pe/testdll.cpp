@@ -8,6 +8,12 @@
 //   DMCRASH    DllMain writes through a null pointer (after the marker)
 //   DMFALSE    DllMain returns FALSE (after the marker): the load is refused
 //   HDRWRITE   HsmlInit writes to the first byte of the image (the PE headers, which must be read-only)
+//   HOOKDLL    HsmlInit hooks the stand-in's f_80001000 (adds 20000 to what the chain behind it returns) and f_80001200
+//              (checks its four arguments, adds 5); with HOOKFAIL it then returns 0, so the core must take the hooks out;
+//              with HOOKTWICE it hooks f_80001000 a second time too (adds 300)
+//   APIDLL     HsmlInit uses the rest of the API: version and size, HostOf (called, and hooked through HookHost), null detours
+//              (refused), HostSym (a function with 8 arguments, data,
+//              a name that is not there), HookHost (hos_scale: adds 1), Log and LogLevel, the four menu functions
 // Every variant's DllMain writes the file MARK in the current directory (raw Linux syscalls: this DLL runs on Linux),
 // so a test can tell that process-attach ran (the file is there) or did not (it is not).
 #include "hsml.h"
@@ -48,6 +54,26 @@ static long long sc(long long n, long long a, long long b, long long c, long lon
     return o;
 }
 
+#if defined(HOOKDLL) || defined(APIDLL)
+typedef unsigned long long u64;
+// (a Windows x64 function: what mingw makes of any function here. HSML must reach it through a SysV-callable bridge)
+typedef u64 (*Fn4)(void*, u64, u64, u64);
+static Fn4 g_next1000, g_next1000b, g_next1200;
+[[maybe_unused]] static u64 Det1000(void* c, u64 a, u64 b, u64 d) { return g_next1000(c, a, b, d) + 20000; }
+[[maybe_unused]] static u64 Det1200(void* c, u64 a, u64 b, u64 d) {
+    u64 r = g_next1200(c, a, b, d) + 5;   // (the trampoline carries all four arguments on)
+    return (a == 2 && b == 3 && d == 4 && static_cast<u64*>(c)[0] == 1) ? r : 0;
+}
+[[maybe_unused]] static u64 Det1000b(void* c, u64 a, u64 b, u64 d) { return g_next1000b(c, a, b, d) + 300; }
+typedef u64 (*Fn8)(u64, u64, u64, u64, u64, u64, u64, u64);
+typedef u64 (*Fn4h)(u64, u64, u64, u64);
+static Fn4h g_nextScale;
+typedef u64 (*Fn1)(void*);
+static Fn1 g_nextOf;
+[[maybe_unused]] static u64 DetOf(void* c) { return g_nextOf(c) + 100; }
+[[maybe_unused]] static u64 DetScale(u64 a, u64 b, u64 c, u64 d) { return g_nextScale(a, b, c, d) + 1; }
+#endif
+
 extern "C" int __stdcall DllMain(void*, unsigned long reason, void*) {
     if (reason == 1) {
         long long fd = sc(257, -100, static_cast<long long>(reinterpret_cast<unsigned long long>(MARK)), 0x241, 0644);   // openat(AT_FDCWD, MARK, O_WRONLY|O_CREAT|O_TRUNC)
@@ -72,6 +98,59 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
 #ifdef NULLINIT
     *static_cast<volatile int*>(nullptr) = 1;
     return 1;
+#elif defined(HOOKDLL)
+    g_next1000 = reinterpret_cast<Fn4>(api->Hook("hookdll", 0x80001000, reinterpret_cast<void*>(Det1000)));
+    g_next1200 = reinterpret_cast<Fn4>(api->Hook("hookdll", 0x80001200, reinterpret_cast<void*>(Det1200)));
+#ifdef HOOKTWICE
+    g_next1000b = reinterpret_cast<Fn4>(api->Hook("hookdll", 0x80001000, reinterpret_cast<void*>(Det1000b)));
+    if (!g_next1000b) return 0;
+#endif
+    api->Log("hookdll", g_next1000 && g_next1200 ? "both hooks went in" : "a hook was refused");
+#ifdef HOOKFAIL
+    return 0;
+#else
+    return g_next1000 && g_next1200;
+#endif
+#elif defined(APIDLL)
+    char b[256], *o;
+    o = put(b, "api version "); o = putn(o, api->version, 10); o = put(o, api->version == 4 ? ", ok" : ", WRONG");
+    o = put(o, "; size "); o = putn(o, api->size, 10); o = put(o, api->size == sizeof(HsmlApi) ? ", the core's own" : ", WRONG");
+    *o = 0; api->Log("apidll", b);
+    // HostOf of a guest function is callable from Windows code, as HostSym's functions are (f_80001100 adds 7 to ctx[0])
+    u64 f0 = api->HostOf(0x80001000), none = api->HostOf(0x1234), fo = api->HostOf(0x80001100);
+    u64* pf = reinterpret_cast<u64*>(api->HostSym("hos_addr_f1000"));
+    u64 ctx[4] = {5, 0, 0, 0};
+    u64 viaOf = fo ? reinterpret_cast<Fn1>(fo)(ctx) : 0;
+    o = put(b, "HostOf(f_80001100)(ctx) = "); o = putn(o, viaOf, 10);
+    o = put(o, "; HostOf(f_80001000) "); o = put(o, f0 && pf && *pf != f0 ? "is a thunk, not the raw address" : "WRONG");
+    o = put(o, "; HostOf(no such function) "); o = putn(o, none, 10);
+    *o = 0; api->Log("apidll", b);
+    // null detours are refused before anything is hooked (f_80001000 and hos_sum8 must still run as before)
+    void* nh = api->Hook("apidll", 0x80001000, nullptr);
+    void* nhh = api->HookHost("apidll", api->HostSym("hos_sum8"), nullptr);
+    o = put(b, "null detour: Hook "); o = putn(o, reinterpret_cast<u64>(nh), 10); o = put(o, ", HookHost "); o = putn(o, reinterpret_cast<u64>(nhh), 10);
+    *o = 0; api->Log("apidll", b);
+    // HookHost takes the wrapped HostOf address and hooks the function behind it
+    g_nextOf = reinterpret_cast<Fn1>(api->HookHost("apidll", fo, reinterpret_cast<void*>(DetOf)));
+    api->Log("apidll", g_nextOf ? "HookHost(HostOf(f_80001100)): in" : "HookHost(HostOf(f_80001100)): refused");
+    Fn8 sum8 = reinterpret_cast<Fn8>(api->HostSym("hos_sum8"));
+    o = put(b, "HostSym(hos_sum8)(1..8) = "); o = putn(o, sum8 ? sum8(1, 2, 3, 4, 5, 6, 7, 8) : 0, 10);
+    *o = 0; api->Log("apidll", b);
+    const int* data = reinterpret_cast<const int*>(api->HostSym("hos_data"));
+    o = put(b, "HostSym(hos_data) reads "); o = putn(o, data ? static_cast<unsigned>(*data) : 0, 16);
+    o = put(o, "; HostSym(no_such_symbol) = "); o = putn(o, api->HostSym("no_such_symbol"), 10);
+    *o = 0; api->Log("apidll", b);
+    g_nextScale = reinterpret_cast<Fn4h>(api->HookHost("apidll", api->HostSym("hos_scale"), reinterpret_cast<void*>(DetScale)));
+    api->Log("apidll", g_nextScale ? "HookHost(hos_scale): in" : "HookHost(hos_scale): refused");
+    api->LogLevel("apidll", HSML_LOG_WARNING, "a warning through LogLevel");
+    api->LogLevel("apidll", HSML_LOG_ERROR, "an error through LogLevel");
+    int reg = api->MenuRegister("apidll", reinterpret_cast<const HsmlMenuPage*>(0xdeadbeefull));   // (a garbage pointer: never read)
+    api->MenuOpenPage("apidll");
+    o = put(b, "MenuRegister(garbage) = "); o = putn(o, static_cast<unsigned>(reg), 10);
+    o = put(o, ", MenuIsOpen = "); o = putn(o, static_cast<unsigned>(api->MenuIsOpen()), 10);
+    o = put(o, ", MenuTakesPad = "); o = putn(o, static_cast<unsigned>(api->MenuTakesPad()), 10);
+    *o = 0; api->Log("apidll", b);
+    return g_nextScale != 0 && g_nextOf != 0;
 #else
     char b[256], *o;
 #ifdef FAKEIMP
