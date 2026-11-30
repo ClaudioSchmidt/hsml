@@ -77,7 +77,9 @@ inline bool List(const char* dir, bool dirs, const char* ext, std::vector<std::s
         if (dirs) { if (!IsDir(full.c_str())) continue; }
         else {
             size_t nl = strlen(n);
-            if (nl <= el || strcmp(n + nl - el, ext) || IsDir(full.c_str())) continue;
+            // ".dll" matches in any case, as LoadLib sends it to the PE loader (a mod folder may hold HUD.DLL); the rest is exact
+            bool same = !strcmp(ext, ".dll") ? !strcasecmp(n + nl - el, ext) : !strcmp(n + nl - el, ext);
+            if (nl <= el || !same || IsDir(full.c_str())) continue;
         }
         out.push_back(n);
     }
@@ -92,6 +94,7 @@ inline bool ExePath(char* out, size_t cap) {
     return strrchr(out, '/') != nullptr;
 }
 inline bool ModuleOf(const void* addr, char* path, size_t cap, uint64_t* base) {
+    if (pe::ModuleOf(addr, path, cap, base)) return true;   // (a PE mod's image is not in dladdr's list)
     Dl_info di{};
     if (!dladdr(addr, &di) || !di.dli_fbase) return false;
     if (di.dli_fname && di.dli_fname[0]) snprintf(path, cap, "%s", di.dli_fname);
@@ -104,7 +107,10 @@ inline bool ModuleOf(const void* addr, char* path, size_t cap, uint64_t* base) {
 // RTLD_LOCAL: two mods' copies of Dear ImGui (each mod links its own) never bind to each other
 inline void* LoadLib(const char* path, char* log, size_t logCap, char* reason, size_t reasonCap, char* how, size_t howCap) {
     size_t n = strlen(path);
-    if (n >= 4 && !strcasecmp(path + n - 4, ".dll")) return pe::Load(path, log, logCap, reason, reasonCap, how, howCap);
+    if (n >= 4 && !strcasecmp(path + n - 4, ".dll")) {
+        const pe::Guard guard = {CrashGuardOn, CrashGuardOff};   // (a DllMain that faults is named and refuses the DLL)
+        return pe::Load(path, log, logCap, reason, reasonCap, how, howCap, guard);
+    }
     if (how && howCap) how[0] = 0;
     void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
@@ -114,8 +120,8 @@ inline void* LoadLib(const char* path, char* log, size_t logCap, char* reason, s
     }
     return h;
 }
-inline void* LibSym(void* lib, const char* name) { return dlsym(lib, name); }
-inline void FreeLib(void* lib) { dlclose(lib); }
+inline void* LibSym(void* lib, const char* name) { return pe::IsHandle(lib) ? pe::Sym(lib, name) : dlsym(lib, name); }
+inline void FreeLib(void* lib) { if (!pe::IsHandle(lib)) dlclose(lib); }   // (a PE image stays mapped: nothing to free)
 // On unless HSML_LINUX_DLL is exactly "0" (unset, empty or any other value: on)
 inline bool LibFallbackOn() { const char* v = getenv("HSML_LINUX_DLL"); return !(v && !strcmp(v, "0")); }
 

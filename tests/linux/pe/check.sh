@@ -1,9 +1,13 @@
 #!/bin/sh
 # sh build.sh linux test-pe: the .dll mods of a Linux core. Runs the stand-in port (tests/linux/standin.c, in
-# <folder>/bin) with stage 0 and the real core, in mod folders made here from one test .so (tests/deps/depmod.cpp)
-# and placeholder .dll files (text: this slice's PE back end refuses every .dll before it reads a byte of it).
-# Cases: the per-folder choice (a .dll only where a folder holds no .so, hsml/ and hookshot/ together), the refusal
-# lines (hsml.log and the menu's text), and the HSML_LINUX_DLL switch (0 = off, empty or 1 = on, one line only).
+# <folder>/bin) with stage 0 and the real core, in mod folders made here from one test .so (tests/deps/depmod.cpp),
+# placeholder .dll files (text: not a PE file) and, when build.sh found a mingw ucrt g++, real test DLLs
+# (tests/linux/pe/testdll.cpp, in <folder>/dll).
+# Cases: the per-folder choice (a .dll only where a folder holds no .so, hsml/ and hookshot/ together, .dll and .DLL),
+# the refusal lines (hsml.log and the menu's text), the HSML_LINUX_DLL switch (0 = off, empty or 1 = on, one line only),
+# and with the test DLLs: a DLL that loads, relocates and logs through the bridge; imports refused by name or ordinal
+# before its DllMain runs (a marker file DllMain would write is absent); a TLS directory; malformed headers; and a null
+# dereference in HsmlInit that the crash line names as <dll>+0x<offset>.
 cd "$1" || exit 1
 fail=0
 ok() { echo "ok   $1"; }
@@ -22,12 +26,18 @@ mod() {   # mod <folder> <file> ...: files are bin/depmod.so (a .so) or a placeh
         case "$p" in *.so) cp bin/depmod.so "mods/$f/$p" ;; *) echo "placeholder, not a PE file" > "mods/$f/$p" ;; esac
     done
 }
+dll() { mkdir -p "mods/$1/hsml"; cp "dll/$2" "mods/$1/hsml/$3"; }   # dll <folder> <built dll> <name in the folder>
+poke() { printf "$3" | dd of="$1" bs=1 seek="$2" conv=notrunc 2> /dev/null; }   # poke <file> <offset> <printf bytes>
+lfanew() { od -An -tu4 -j60 -N4 "$1" | tr -d ' '; }
+gone() { if [ -e "$1" ]; then no "$2 ($1 exists)"; else ok "$2"; fi; }
+here() { if [ -e "$1" ]; then ok "$2"; else no "$2 ($1 is missing)"; fi; }
 cp bin/libhsml.so hsml/libhsml.so; cp bin/stubui.so hsml/libhsml-ui.so
 
 mod a hsml/a.so hsml/a.dll                 # both in one folder: the .so only
 mod b hsml/b.dll                           # a .dll only: tried, and refused
 mod c hookshot/c.so hsml/c.dll             # .so in the other subfolder: still the .so only (per mod folder)
 mod d hookshot/d.dll                       # a second .dll-only folder, in the 1.0 layout
+mod u hsml/u.DLL                           # an upper-case extension counts as a .dll (LoadLib compares it without case)
 mod _e hsml/e.dll                          # an off folder is off, whatever it holds
 
 # ---- run 1: HSML_LINUX_DLL unset ----
@@ -37,20 +47,22 @@ hasnt "a.dll" "a: nothing about its .dll"
 has "c/hookshot/c.so: loaded" "c: its .so loads (the .dll is in hsml/, the .so in hookshot/)"
 hasnt "c.dll" "c: nothing about its .dll"
 has "b/hsml/b.dll: loading" "b: its .dll is tried"
-has "b/hsml/b.dll: load failed (the PE loader is not built yet)" "b: the failure line names the file and why"
-has "[stub-ui] b: state 2 (HsmlUiModStatus): b.dll did not load (the PE loader is not built yet)" "b: the menu row says why"
-has "d/hookshot/d.dll: load failed (the PE loader is not built yet)" "d: a .dll in hookshot/ is tried too"
+has "b/hsml/b.dll: load failed (file too small for a DOS header)" "b: the failure line names the file and why"
+has "[stub-ui] b: state 2 (HsmlUiModStatus): b.dll did not load (file too small for a DOS header)" "b: the menu row says why"
+has "d/hookshot/d.dll: load failed (file too small for a DOS header)" "d: a .dll in hookshot/ is tried too"
+has "u/hsml/u.DLL: load failed (file too small for a DOS header)" "u: an upper-case .DLL is tried too"
 has "_e/hsml/e.dll: off (folder name starts with _)" "_e: an off folder is off"
 hasnt "loaded through the PE loader" "no .dll counted as loaded"
 hasnt "fallback off" "the switch is not mentioned while it is on"
-has "2 mod(s) loaded, some failed" "the count: a and c loaded, b and d failed"
+has "2 mod(s) loaded, some failed" "the count: a and c loaded, b, d and u failed"
 
 # ---- runs 2 and 3: the switch ----
 HSML_LINUX_DLL=0 host
 has "a/hsml/a.so: loaded" "HSML_LINUX_DLL=0: a's .so still loads"
 hasnt "b.dll" "HSML_LINUX_DLL=0: b (a .dll-only folder) is not a mod"
+hasnt "u.DLL" "HSML_LINUX_DLL=0: u (.DLL) is not a mod either"
 hasnt "d.dll" "HSML_LINUX_DLL=0: d is not a mod either"
-count ".dll fallback off (HSML_LINUX_DLL=0)" 1 "HSML_LINUX_DLL=0: the line is there once, for two .dll-only folders"
+count ".dll fallback off (HSML_LINUX_DLL=0)" 1 "HSML_LINUX_DLL=0: the line is there once, for three .dll-only folders"
 has "2 mod(s) loaded" "HSML_LINUX_DLL=0: a and c, no failures"
 HSML_LINUX_DLL= host
 has "b/hsml/b.dll: load failed" "HSML_LINUX_DLL= (empty): on"
@@ -62,9 +74,164 @@ HSML_LINUX_DLL=00 host
 has "b/hsml/b.dll: load failed" "HSML_LINUX_DLL=00: on (only exactly 0 turns it off)"
 
 # ---- a mod folder with no .dll at all, the switch off: no line ----
-rm -rf mods/b mods/d mods/_e
+rm -rf mods/b mods/d mods/u mods/_e
 HSML_LINUX_DLL=0 host
 hasnt "fallback off" "HSML_LINUX_DLL=0 and no .dll-only folder: no line"
+
+# ---- the test DLLs (built by build.sh with a mingw ucrt g++; without one this part is skipped) ----
+if [ ! -f dll/good.dll ]; then
+    echo "not run (no x86_64-w64-mingw32 ucrt g++): the test DLL cases"
+else
+    rm -rf mods; mod a hsml/a.so
+    rm -f marker-*
+    dll g good.dll g.dll                       # loads, relocates, logs through the bridge
+    dll up good.dll x.DLL                      # the same under an upper-case extension
+    dll f fake.dll f.dll                       # imports KERNEL32.dll!CreateWindowExW
+    dll o ord.dll o.dll                        # imports KERNEL32.dll by ordinal 77
+    cp dll/bad.dll t.dll; cp dll/bad.dll m1.dll; cp dll/bad.dll m2.dll; cp dll/bad.dll m3.dll; cp dll/bad.dll m4.dll; cp dll/bad.dll m5.dll
+    L=$(lfanew dll/bad.dll); O=$((L + 24))
+    poke t.dll $((O + 112 + 9 * 8)) '\000\020\000\000\050\000\000\000'   # data directory 9 (TLS): RVA 0x1000, size 0x28
+    head -c 40 dll/bad.dll > m1.dll                                           # cut inside the DOS header
+    poke m2.dll 0 'X'                                                         # no MZ
+    poke m3.dll 60 '\377\377\377\177'                                       # e_lfanew far outside the file
+    poke m4.dll $((L + 4)) '\114\001'                                         # machine 0x14c (i386)
+    poke m5.dll $((O + 56)) '\377\377\377\377'                              # SizeOfImage 4 GB
+    for n in t m1 m2 m3 m4 m5; do dll $n bad.dll $n.dll; cp $n.dll mods/$n/hsml/$n.dll; done
+    rm -f t.dll m1.dll m2.dll m3.dll m4.dll m5.dll
+    host
+    has "g/hsml/g.dll: loaded through the PE loader" "g: hsml.log says the PE loader loaded it"
+    has "[alpha] relocated pointer reads 42, points at its own variable, string reads \"relocated string\"" "g: a relocated pointer and string read back right"
+    has "moved from its preferred base 10000000" "g: the image sits elsewhere than its preferred base, and was relocated"
+    has "[alpha] last error through KERNEL32: 1234" "g: SetLastError and GetLastError through the shims"
+    has "[hsml] HostOf: not available yet" "g: an API function not bridged yet says so"
+    has "[alpha] api version 4, HostOf returns 0, modDir ends ds/g" "g: HsmlApi v4, the unbridged function returns 0"
+    has "g/hsml/g.dll: loaded" "g: HsmlInit returned 1"
+    here marker-good "g: DllMain ran (process attach)"
+    has "up/hsml/x.DLL: loaded through the PE loader" "up: an upper-case .DLL loads"
+    has "f/hsml/f.dll: load failed (import KERNEL32.dll!CreateWindowExW is not supported)" "f: refused by DLL and name"
+    has "[stub-ui] f: state 2 (HsmlUiModStatus): f.dll did not load (import KERNEL32.dll!CreateWindowExW is not supported)" "f: the menu row names the import"
+    has "o/hsml/o.dll: load failed (import KERNEL32.dll!#77 is not supported)" "o: refused by DLL and ordinal"
+    has "t/hsml/t.dll: load failed (TLS not supported yet)" "t: a TLS directory is refused"
+    has "m1/hsml/m1.dll: load failed (file too small for a DOS header)" "m1: truncated file"
+    has "m2/hsml/m2.dll: load failed (missing MZ signature)" "m2: no MZ"
+    has "m3/hsml/m3.dll: load failed (e_lfanew outside the file)" "m3: e_lfanew outside the file"
+    has "m4/hsml/m4.dll: load failed (not an x86-64 PE (machine type))" "m4: wrong machine"
+    has "m5/hsml/m5.dll: load failed (SizeOfImage zero or too large)" "m5: SizeOfImage too large"
+    has "3 mod(s) loaded, some failed" "the count: a, g and up loaded"
+    count "loaded through the PE loader" 2 "only g and up were loaded through the PE loader"
+    gone marker-fake "f: its DllMain never ran (marker absent)"
+    gone marker-ord "o: its DllMain never ran (marker absent)"
+    gone marker-bad "t, m1-m5: no DllMain ran"
+    # a .so and a .dll in one folder: the .so only (the .dll here is a real, loadable DLL)
+    rm -rf mods marker-*; mod s hsml/s.so; dll s good.dll s.dll
+    host
+    has "s/hsml/s.so: loaded" "s: its .so loads"
+    hasnt "s.dll" "s: nothing about its .dll"
+    gone marker-good "s: the .dll did not run"
+    HSML_LINUX_DLL=0 host
+    hasnt "loaded through the PE loader" "HSML_LINUX_DLL=0: no PE loader line"
+    # a crash in HsmlInit is named by DLL file and offset
+    rm -rf mods marker-*; dll n null.dll n.dll
+    ( host ) 2> /dev/null || true   # (the guard logs, then the process dies of the signal)
+    has "n/hsml/n.dll: CRASH in HsmlInit: signal 11 (segmentation fault, address 0) at " "n: the crash line names the signal"
+    if grep -qE "n/hsml/n.dll: CRASH in HsmlInit: .* = n.dll\+0x[0-9a-f]+, thread" hsml.log; then ok "n: ... and the DLL file with an offset inside it"; else no "n: no \"= n.dll+0x<offset>\" in the crash line"; fi
+    here marker-null "n: DllMain ran before HsmlInit"
+    # a crash in DllMain is named by DLL file and offset, refuses the DLL, and the process goes on (zz loads after it)
+    rm -rf mods marker-*; dll dc dmcrash.dll dc.dll; dll zz good.dll zz.dll
+    host
+    has "dc/hsml/dc.dll: load failed (DllMain crashed: signal 11 (segmentation fault, address 0) at dc.dll+0x" "dc: the log names the DllMain crash, the signal and the DLL"
+    if grep -qE "dc/hsml/dc.dll: load failed \(DllMain crashed: .* at dc.dll\+0x[0-9a-f]+\)" hsml.log; then ok "dc: ... with an offset inside the DLL"; else no "dc: no \"at dc.dll+0x<offset>\" in the DllMain crash line"; fi
+    if grep -qE "\[stub-ui\] dc: state 2 \(HsmlUiModStatus\): dc.dll did not load \(DllMain crashed at dc.dll\+0x[0-9a-f]+\)" hsml.log; then ok "dc: the menu row says so"; else no "dc: the menu row does not name the DllMain crash"; fi
+    here marker-dmcrash "dc: DllMain ran (the marker is written before the fault)"
+    has "zz/hsml/zz.dll: loaded through the PE loader" "dc: the process went on, zz loaded after it"
+    hasnt "CRASH in" "dc: refused, not a crash of the process"
+    # DllMain returning FALSE refuses the load, with its own message; a DLL with no HsmlInit is unloaded (not a mod)
+    rm -rf mods marker-*; dll df dmfalse.dll df.dll; dll ni noinit.dll ni.dll
+    host
+    has "df/hsml/df.dll: load failed (DllMain returned FALSE)" "df: DllMain returning FALSE refuses the load"
+    has "[stub-ui] df: state 2 (HsmlUiModStatus): df.dll did not load (DllMain returned FALSE)" "df: the menu row says so"
+    here marker-dmfalse "df: DllMain ran"
+    has "ni/hsml/ni.dll: no HsmlInit export: not a HSML mod (unloaded)" "ni: a DLL with no HsmlInit is not a mod"
+    hasnt "ni/hsml/ni.dll: init" "ni: no init"
+    here marker-noinit "ni: DllMain ran (it was loaded)"
+    # ... and its handle never goes to dlclose (the spy preload records every dlclose of the process; a mutation of
+    # FreeLib that closed a PE handle there would show up in it, glibc itself shrugs it off)
+    rm -rf marker-* dlclose-calls; LD_PRELOAD=./hsml/libhsml_preload.so:./bin/dlclosespy.so ./bin/standin > /dev/null
+    has "ni/hsml/ni.dll: no HsmlInit export: not a HSML mod (unloaded)" "ni: (again, under the spy) not a mod"
+    gone dlclose-calls "ni: FreeLib did not dlclose the PE handle"
+    # a DllMain crash in a DLL whose file name has " at " in it: module and offset are separate fields, never re-parsed
+    rm -rf mods marker-*; mkdir -p "mods/xa/hsml"; cp dll/dmcrash.dll "mods/xa/hsml/x at y.dll"
+    host
+    if grep -qE "xa/hsml/x at y.dll: load failed \(DllMain crashed: signal 11 \(segmentation fault, address 0\) at x at y.dll\+0x[0-9a-f]+\)" hsml.log; then ok "xa: the log names module x at y.dll and its offset"; else no "xa: the log line garbles the module name"; fi
+    if grep -qE "\[stub-ui\] xa: state 2 \(HsmlUiModStatus\): x at y.dll did not load \(DllMain crashed at x at y.dll\+0x[0-9a-f]+\)" hsml.log; then ok "xa: the menu row names it right"; else no "xa: the menu row garbles the module name"; fi
+    # the thunk pool cannot be made (memfd_create fails): its own message, not "full"
+    rm -rf mods marker-*; dll nm good.dll nm.dll
+    HSML_TEST_NO_MEMFD=1 LD_PRELOAD=./hsml/libhsml_preload.so:./bin/dlclosespy.so ./bin/standin > /dev/null
+    has "nm/hsml/nm.dll: load failed (call bridges unavailable (could not map the thunk pool: Too many open files))" "nm: a pool that cannot be made says so"
+    hasnt "the thunk pool is full" "nm: ... and not that it is full"
+    gone marker-good "nm: no code of it ran"
+    # byte-patched: an HsmlInit export that is not in an executable section is refused before any code of the DLL runs, and
+    # the next mod still loads (null.dll would crash the host if its HsmlInit were called; it writes marker-null in DllMain)
+    for k in data gap; do
+        rm -rf mods marker-*; cp dll/null.dll "x$k.dll"
+        python3 -I - "x$k.dll" $k <<'PY'
+import struct, sys
+f, mode = sys.argv[1], sys.argv[2]
+d = bytearray(open(f, 'rb').read())
+L = struct.unpack_from('<I', d, 60)[0]; ns, so = struct.unpack_from('<H', d, L + 6)[0], struct.unpack_from('<H', d, L + 20)[0]
+O = L + 24
+secs = [struct.unpack_from('<8sIIII', d, O + so + 40 * i) + (struct.unpack_from('<I', d, O + so + 40 * i + 36)[0],) for i in range(ns)]
+def off(rva):
+    for n, vs, va, rs, rp, ch in secs:
+        if va <= rva < va + max(vs, rs): return rp + rva - va
+    raise SystemExit('rva not in a section')
+e = struct.unpack_from('<I', d, O + 112)[0]
+nnam, fun, nam, ordt = struct.unpack_from('<IIII', d, off(e) + 24)
+for i in range(nnam):
+    s = off(struct.unpack_from('<I', d, off(nam) + 4 * i)[0])
+    if bytes(d[s:s + 9]) == b'HsmlInit\0':
+        o = struct.unpack_from('<H', d, off(ordt) + 2 * i)[0]
+        text = [x for x in secs if x[5] & 0x20000000][0]
+        if mode == 'data': target = [x for x in secs if not x[5] & 0x20000000 and x[5] & 0x80000000][0][2]   # a writable data section
+        else:
+            target = text[2] + text[1]                                   # just behind .text's size, inside its last page
+            assert all(not (x[2] <= target < x[2] + x[1]) for x in secs), 'no gap'
+        struct.pack_into('<I', d, off(fun) + 4 * o, target)
+        open(f, 'wb').write(d); sys.exit(0)
+raise SystemExit('no HsmlInit')
+PY
+        [ $? -eq 0 ] || no "x$k: could not patch the test DLL"
+        mkdir -p "mods/x$k/hsml"; cp "x$k.dll" "mods/x$k/hsml/x$k.dll"; rm -f "x$k.dll"; dll zz good.dll zz.dll
+        ( host ) 2> /dev/null || true
+        has "x$k/hsml/x$k.dll: load failed (HsmlInit export not in an executable section)" "x$k: HsmlInit pointing at a $k area is refused, by name"
+        has "[stub-ui] x$k: state 2 (HsmlUiModStatus): x$k.dll did not load (HsmlInit export not in an executable section)" "x$k: the menu row says so"
+        gone marker-null "x$k: no code of it ran"
+        has "zz/hsml/zz.dll: loaded through the PE loader" "x$k: the next mod still loads"
+        has "zz/hsml/zz.dll: init" "x$k: ... and is initialised"
+    done
+    # the PE headers are mapped read-only: a write to them faults (HsmlInit of hdr.dll writes there)
+    rm -rf mods marker-*; dll hw hdr.dll hw.dll
+    ( host ) 2> /dev/null || true
+    has "hw/hsml/hw.dll: CRASH in HsmlInit: signal 11 (segmentation fault, address " "hw: a write to the image's header page faults"
+    hasnt "header page is writable" "hw: the write did not go through"
+    # byte-patched: an entry point that is not inside an executable section is refused, with its own message
+    rm -rf mods marker-*; cp dll/bad.dll ep.dll; cp dll/good.dll wx.dll
+    L=$(lfanew dll/good.dll); O=$((L + 24)); S=$((O + $(od -An -tu2 -j$((L + 20)) -N2 dll/good.dll | tr -d ' ')))   # (bad.dll has the same layout)
+    poke ep.dll $((O + 16)) '\020\000\000\000'                              # AddressOfEntryPoint 0x10: inside the headers
+    poke wx.dll $((S + 36 + 3)) '\340'                                        # the first section (.text) is now writable too (0xe0000020)
+    dll ep bad.dll ep.dll; dll wx good.dll wx.dll; cp ep.dll mods/ep/hsml/ep.dll; cp wx.dll mods/wx/hsml/wx.dll; rm -f ep.dll wx.dll
+    mv mods/wx mods-wx
+    ( host ) 2> /dev/null || true   # (a refusal is not a crash, but on a build without the check the DLL would run the headers)
+    has "ep/hsml/ep.dll: load failed (entry point not in an executable section)" "ep: an entry point outside every executable section is refused"
+    has "[stub-ui] ep: state 2 (HsmlUiModStatus): ep.dll did not load (entry point not in an executable section)" "ep: the menu row says so"
+    gone marker-bad "ep: no code of it ran"
+    # a section both writable and executable is still mapped as asked, with one log line naming it
+    rm -rf mods; mkdir mods; mv mods-wx mods/wx; rm -f marker-*
+    host
+    has "wx/hsml/wx.dll: loaded through the PE loader (section .text is both writable and executable)" "wx: a W+X section is logged, by name"
+    has "wx/hsml/wx.dll: loaded" "wx: and the DLL still loads"
+    count "is both writable and executable" 1 "wx: that line, once"
+fi
 
 [ $fail -eq 0 ] && echo "test-pe: ok" || echo "test-pe: FAILED"
 exit $fail
