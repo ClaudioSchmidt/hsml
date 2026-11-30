@@ -184,6 +184,8 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
     $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/abitest tests/linux/pe/abitest.cpp loader/linux/pe/winabi.cpp loader/linux/pe/tls.cpp
     # (the mapper alone, files read at the end of a guard page: no ASan, UBSan or valgrind here; tests/linux/pe/pemap.cpp)
     $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/pemap tests/linux/pe/pemap.cpp loader/linux/pe/image.cpp
+    # (the sized function symbols of an ELF, crafted files: tests/linux/pe/funcsymtest.cpp)
+    $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/funcsymtest tests/linux/pe/funcsymtest.cpp loader/linux/pe/funcsyms.cpp
     W=
     for c in x86_64-w64-mingw32ucrt-g++ x86_64-w64-mingw32-g++; do
         command -v $c > /dev/null 2>&1 || continue
@@ -220,6 +222,18 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         $W $WF -DMARK='"marker-tlscrash"' -DTLSDLL -DTLSCRASH -o $D/tlscrash.dll tests/linux/pe/testdll.cpp $D/libk32.a
         $W $WF -DMARK='"marker-hookmany"' -DHOOKMANY -o $D/hookmany.dll tests/linux/pe/testdll.cpp $D/libk32.a
         $W $WF -DMARK='"marker-hookodd"' -DHOOKMANY -DPOOLODD -o $D/hookodd.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        # the shim groups (tests/linux/pe/testdll.cpp SHIMDLL): one import library per DLL name it takes imports from
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nVirtualAlloc\nVirtualProtect\nVirtualFree\nInitializeSRWLock\nAcquireSRWLockExclusive\nReleaseSRWLockExclusive\nTryAcquireSRWLockExclusive\nInitializeCriticalSection\nEnterCriticalSection\nTryEnterCriticalSection\nLeaveCriticalSection\nDeleteCriticalSection\nTlsAlloc\nTlsSetValue\nTlsGetValue\nTlsFree\nGetTickCount64\nSleep\nGetCurrentProcess\nWriteProcessMemory\nRtlLookupFunctionEntry\n' > $D/shk32.def
+        printf 'LIBRARY api-ms-win-crt-string-l1-1-0.dll\nEXPORTS\nstrncmp\nstrcspn\n' > $D/shstr.def
+        printf 'LIBRARY api-ms-win-crt-runtime-l1-1-0.dll\nEXPORTS\n_initialize_onexit_table\n_register_onexit_function\n_execute_onexit_table\n' > $D/shrt.def
+        printf 'LIBRARY bcrypt.dll\nEXPORTS\nBCryptHash\n' > $D/shbc.def
+        # (names the table does not have: file calls, which wait for their own slice, and a bcrypt function that is not SHA-256)
+        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nfopen\n' > $D/fakecrt.def
+        printf 'LIBRARY bcrypt.dll\nEXPORTS\nBCryptGenRandom\n' > $D/fakebc.def
+        for n in shk32 shstr shrt shbc fakecrt fakebc; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
+        $W $WF -DMARK='"marker-shim"' -DSHIMDLL -o $D/shim.dll tests/linux/pe/testdll.cpp $D/libshk32.a $D/libshstr.a $D/libshrt.a $D/libshbc.a
+        $W $WF -DMARK='"marker-fakecrt"' -DFAKEIMP=fopen -o $D/fakecrt.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakecrt.a
+        $W $WF -DMARK='"marker-fakebc"' -DFAKEIMP=BCryptGenRandom -o $D/fakebc.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakebc.a
     fi
     exec sh tests/linux/pe/check.sh $T "$(pwd)"
     ;;

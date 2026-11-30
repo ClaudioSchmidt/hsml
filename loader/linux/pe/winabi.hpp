@@ -18,6 +18,8 @@ constexpr size_t kTebStackBase = 0x08, kTebStackLimit = 0x10, kTebSelf = 0x30, k
                  kTebTlsPtr = 0x58, kTebPeb = 0x60, kTebLastError = 0x68;
 // Where the 128-entry static TLS array (what kTebTlsPtr points at) sits in the TEB, ending where the stand-in PEB starts (0x1c00).
 constexpr size_t kTebTlsArray = 0x1800;
+// Where TlsAlloc's 64 slots (the TEB's TlsSlots[64] on Windows) sit: 0x1480..0x1680, a range nothing else here uses.
+constexpr size_t kTebTlsSlots = 0x1480, kTebTlsSlotCount = 64;
 
 // A private, read-only page that stands in for the game exe's PE header (what GetModuleHandleW(NULL) and
 // PEB.ImageBaseAddress return). Mapped once. TimeDateStamp 0 matches no real build.
@@ -48,7 +50,8 @@ void* make_win_thunk(const void* fn);
 // up the calling thread's TEB. Float arguments are not carried. nullptr when the pool is full.
 void* make_sysv_thunk(const void* winFn);
 // How many more thunks the pool holds (maps the pool first if it is not there yet; 0 with thunk_failure() set when it
-// cannot be). Lets a caller that must make thunks after an act it cannot undo check the room before the act.
+// cannot be). Under 2 it also sets thunk_failure() to the "pool is full" text, for a caller that needs two thunks.
+// Lets a caller that must make thunks after an act it cannot undo check the room before the act.
 size_t thunk_room();
 // Why the last make_win_thunk / make_sysv_thunk of this thread returned nullptr: "out of call bridges (the thunk pool is
 // full)", or "call bridges unavailable (could not map the thunk pool: <errno text>)" when the pool could not be made.

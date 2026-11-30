@@ -290,6 +290,31 @@ DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the sec
     has "zz/hsml/zz.dll: loaded through the PE loader" "tls: the next mod loads after the crash"
     gone marker-tlscrash "tls: the callback runs before DllMain (the marker DllMain writes is absent)"
     said "f_80001000 returned 50 " "tls: the stand-in ran on"
+    # ---- the shims: shim.dll imports a representative of each group (memory, sync, time, WriteProcessMemory, strings, onexit, bcrypt)
+    # and logs what each returned; fakecrt.dll and fakebc.dll import names the table does not have ----
+    rm -rf mods marker-* standin.out; dll sh shim.dll sh.dll; dll fc fakecrt.dll fc.dll; dll fb fakebc.dll fb.dll
+    hostout
+    has "sh/hsml/sh.dll: loaded through the PE loader" "shims: the DLL with every group's imports loads"
+    has "[shimdll] sha256(abc) = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad, status 00000000" "shims: BCryptHash SHA-256 of abc is the FIPS vector"
+    has "[shimdll] sha256(empty) = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855, status 00000000" "shims: BCryptHash SHA-256 of nothing"
+    has "[shimdll] BCryptHash statuses: unknown handle c0000008, SHA-1 c00000bb, 16-byte output c000000d, HMAC secret c00000bb, null input with a length c000000d" "shims: BCryptHash refuses what it is not (Windows NTSTATUS values)"
+    has "[shimdll] strncmp(3) = 0, strncmp(4) < 0: yes, strcspn = 5" "shims: strncmp and strcspn"
+    has "[shimdll] onexit: init 0 (empty), register 0, ran 321, execute 0, again 0, after 3 calls" "shims: the onexit table runs last registered first, once"
+    has "[shimdll] memory: VirtualAlloc ok, writable yes, VirtualProtect 1 old 4, VirtualFree 1, absurd size null error 87" "shims: memory (an absurd size is NULL with ERROR_INVALID_PARAMETER)"
+    has "[shimdll] sync: SRW try while held 0, after release 1; CS re-enter 1; TLS distinct set 1 read 1234,5678 free 1" "shims: SRW lock, critical section, TLS slots"
+    has "[shimdll] time: Sleep(50) moved GetTickCount64 by 50..1999 ms: yes" "shims: Sleep and GetTickCount64"
+    has "[shimdll] WriteProcessMemory: own data 1 wrote 3 now ZZZAAAAA; read-only page 1 wrote 2 now QQ; other process 0 error 6 wrote 0; unmapped 0 error 998 wrote 0; zero bytes 1" "shims: WriteProcessMemory goes into our own memory only (another process handle: ERROR_INVALID_HANDLE; unmapped: ERROR_NOACCESS)"
+    FSZ=$(nm -S bin/standin | awk '$4 == "f_80001000" { print $2 }'); [ -n "$FSZ" ] && FSZ=$((0x$FSZ))
+    if [ -n "$FSZ" ] && [ "$FSZ" -gt 0 ]; then
+        has "[shimdll] RtlLookupFunctionEntry(f_80001000): found yes, ImageBase + Begin == the host address: yes, size $FSZ, UnwindData 0, middle finds it: yes, last byte finds it: yes, first byte after: another or none, data NULL: yes, DLL NULL: yes, 0 NULL: yes" "shims: RtlLookupFunctionEntry spans the function (begin = host address, end = begin + the .symtab size $FSZ), NULL for data, a DLL and 0"
+    else
+        no "shims: could not read f_80001000's size from nm -S bin/standin"
+    fi
+    has "fc/hsml/fc.dll: load failed (import api-ms-win-crt-stdio-l1-1-0.dll!fopen is not supported)" "shims: a file call is still refused by name (slice 07 ports them)"
+    has "fb/hsml/fb.dll: load failed (import bcrypt.dll!BCryptGenRandom is not supported)" "shims: an unknown bcrypt import is refused by name"
+    gone marker-fakecrt "shims: the fopen DLL's DllMain never ran"
+    gone marker-fakebc "shims: the BCryptGenRandom DLL's DllMain never ran"
+    ./bin/funcsymtest > funcsymtest.out; [ $? -eq 0 ] && ok "funcsymtest: $(tail -1 funcsymtest.out)" || no "funcsymtest: $(grep FAIL funcsymtest.out | head -3 | tr '\n' ' ')"
     # ---- the thunk pool full (BridgeHook): hookmany.dll hooks f_80001000 until Hook says no, then f_80001200 once more.
     # Two thunks a hook, so the DLL gets about 4090 hooks; the pool has to be refused cleanly: no hook line for the one
     # that did not fit, the function stays unhooked, no crash. hookodd.dll takes one thunk first (HostSym), which leaves
@@ -298,7 +323,7 @@ DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the sec
         rm -rf mods marker-* standin.out; dll hm $v.dll hm.dll
         hostout
         if grep -qE "\[hookmany\] hooks until refusal: 4[01][0-9][0-9], then Hook\(f_80001200\) = 0$" hsml.log; then ok "$v: Hook refuses once the pool is full (about 4100 hooks went in, then 0)"; else no "$v: no 'hooks until refusal: 40xx, then Hook(f_80001200) = 0' in hsml.log: $(grep 'hooks until' hsml.log)"; fi
-        has "pe: call bridges unavailable" "$v: the refusal says the pool is full"
+        has "pe: out of call bridges (the thunk pool is full)" "$v: the refusal says the pool is full"
         hasnt "[hookmany] hook f_80001200 at " "$v: no hook line for the function that did not fit"
         said "f_80001200 returned 1432 " "$v: that function stays unhooked (1432, as unhooked)"
         said "f_80001000 returned 777 " "$v: the hooks that went in work (the last detour's 777)"

@@ -1,5 +1,6 @@
-// HSML core, Linux: the Windows functions a DLL mod may import, as SysV functions behind Win64 thunks. The table is
-// small on purpose: an import that is not in it refuses the DLL by name (pe.cpp), before any of its code runs.
+// HSML core, Linux: the Windows functions a DLL mod may import, as SysV functions behind Win64 thunks. The table
+// holds what the surveyed DLL mods import (no file calls yet) and nothing else: an import that is not in it refuses the
+// DLL by name (pe.cpp), before any of its code runs.
 #pragma once
 #include "image.hpp"
 

@@ -330,7 +330,9 @@ void* make_thunk(const void* target, const void* entryFn) {
 size_t thunk_room() {
     std::lock_guard<std::mutex> g(g_poolMu);
     if (!g_pool.rw && !map_pool(g_pool)) return 0;
-    return (Pool::kSize - g_pool.used) / Pool::kThunk;
+    size_t room = (Pool::kSize - g_pool.used) / Pool::kThunk;
+    if (room < 2) thunk_fail(nullptr, 0);   // (a caller that needs two thunks and is told so reports the pool as full, not "unavailable")
+    return room;
 }
 const char* thunk_failure() { return t_failure[0] ? t_failure : "call bridges unavailable"; }
 void* make_win_thunk(const void* fn) { return make_thunk(fn, reinterpret_cast<const void*>(&hsml_win_entry)); }
