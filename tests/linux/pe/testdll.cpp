@@ -618,6 +618,11 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(o, ", attributes A "); o = attrs(o, false, M("\\sw\\swap-e.txt")); o = put(o, ", attributes W "); o = attrs(o, true, M("\\sw\\swapdir-c"));
         *o = 0; api->Log("filedll", b);
     }
+    { // a plain file where a folder is wanted keeps its own error (3, path not found): only a symlink there is refused (5)
+        o = put(b, "file as folder: list A "); o = list(o, false, M("\\config.ini\\*"));
+        o = put(o, ", list W "); o = list(o, true, M("\\trunc.txt\\*"));
+        *o = 0; api->Log("filedll", b);
+    }
     { // the Find handles together may hold only so many entries (the test core lowers the limit to 5; each *.txt listing holds 2)
         void* h1 = FindFirstFileA(M("\\*.txt"), g_fd);
         void* h2 = FindFirstFileA(M("\\*.txt"), g_fd);
