@@ -169,6 +169,21 @@ win_tls_cb:                                 # rcx = image base, rdx = reason, r8
 )");
 
 namespace {
+// A TLS callback (through make_win_thunk) that changes the registry during a sync and then re-enters the sync by hand
+uint64_t g_re_before = 0, g_re_after = 0, g_re_calls = 0;
+int g_re_slot = -1;
+uint64_t reenter_cb(uint64_t, uint64_t reason, uint64_t) {
+    if (reason != 2 || g_re_calls++) return 1;
+    std::string e;
+    const uint8_t t1[1] = {1};
+    std::vector<uint64_t> c{reinterpret_cast<uint64_t>(&win_tls_cb)};
+    g_re_slot = pe::tls_register(t1, 1, 0, 16, c, 0, e);
+    pe::tls_activate(g_re_slot);
+    g_re_before = tls_cb_reasons;
+    pe::tls_sync_thread(pe::teb_current() + pe::kTebTlsArray);   // re-entry: must do nothing, the outer sync picks the change up
+    g_re_after = tls_cb_reasons;
+    return 1;
+}
 int g_fail = 0;
 void ok(bool good, const char* what) { printf("%s %s\n", good ? "ok  " : "FAIL", what); if (!good) g_fail = 1; }
 
@@ -264,6 +279,48 @@ int main() {
         ok(fresh == 1, "tls sync: a slot registered after the thread's first sync gets its block at the thread's next entry");
         ok(aligned == 1, "tls sync: the thread's block is aligned to 4096 and starts with the template");
         pe::tls_release(slot);
+        // a released slot that another registration reuses before the thread syncs again: the thread's old block (modified)
+        // must not survive, the new registration's template must be there
+        {
+            const uint8_t ta[4] = {0xaa, 0xaa, 0xaa, 0xaa}, tb[4] = {0xbb, 0xbb, 0xbb, 0xbb};
+            uint64_t first = 0, second = 0, same = 0;
+            std::thread t2([&] {
+                std::string e3;
+                int a = pe::tls_register(ta, 4, 0, 16, none, 0, e3);
+                pe::teb_ensure();
+                uint64_t arr, p;
+                memcpy(&arr, pe::teb_current() + pe::kTebTlsPtr, 8);
+                memcpy(&p, reinterpret_cast<uint8_t*>(arr) + 8 * a, 8);
+                memcpy(&first, reinterpret_cast<void*>(p), 4);
+                memset(reinterpret_cast<void*>(p), 0x5c, 4);   // A's thread-local state, modified
+                pe::tls_release(a);
+                int b = pe::tls_register(tb, 4, 0, 16, none, 0, e3);   // (no sync in between)
+                same = (b == a);
+                pe::teb_ensure();
+                memcpy(&p, reinterpret_cast<uint8_t*>(arr) + 8 * b, 8);
+                memcpy(&second, reinterpret_cast<void*>(p), 4);
+                pe::tls_release(b);
+            });
+            t2.join();
+            ok(same == 1 && first == 0xaaaaaaaaull, "tls reuse: the second registration gets the slot the first one released");
+            ok(second == 0xbbbbbbbbull, "tls reuse: the thread's block for a reused slot is rebuilt from the new template, not A's old state");
+        }
+        // a callback that registers a slot during the sync and re-enters it: the re-entry does nothing, the outer sync
+        // then runs the new slot's callback once
+        {
+            std::vector<uint64_t> rc{reinterpret_cast<uint64_t>(pe::make_win_thunk(reinterpret_cast<const void*>(&reenter_cb)))};
+            std::string e4;
+            int rs = pe::tls_register(tm, 4, 0, 16, rc, 0, e4);
+            pe::tls_activate(rs);
+            tls_cb_reasons = 0;
+            std::thread t3([] { pe::teb_ensure(); });
+            t3.join();
+            ok(rc[0] != 0 && g_re_calls == 1 && g_re_slot >= 0, "tls re-entry: the callback ran once, in the new thread's first sync");
+            ok(g_re_after == g_re_before, "tls re-entry: a sync started from inside a sync runs no callbacks of its own");
+            ok(tls_cb_reasons == 0x100, "tls re-entry: the slot the callback registered gets its one thread-attach from the outer sync");
+            pe::tls_release(g_re_slot);
+            pe::tls_release(rs);
+        }
     }
     // 4: thunk_room tells how many thunks are left, so a caller can check before an act it cannot undo; at the end the
     // pool is full, thunk_room is 0 and the next make fails with the "full" text

@@ -38,7 +38,13 @@ struct ThreadTls {
     void* block[kTlsMaxSlots] = {};
     ~ThreadTls() {
         t_dead = true;
-        for (auto*& b : block) { free(b); b = nullptr; }
+        // (t_teb is still mapped here: its own destructor runs after this one. The array must not keep dangling pointers.)
+        uint8_t* teb = teb_current();
+        for (unsigned i = 0; i < kTlsMaxSlots; i++) {
+            free(block[i]);
+            block[i] = nullptr;
+            if (teb) memset(teb + kTebTlsArray + 8 * i, 0, 8);
+        }
     }
 };
 thread_local ThreadTls t_tls;
@@ -117,7 +123,7 @@ void tls_release(int slot) {
 bool tls_thread_current() { return t_dead || t_tls.syncing || t_tls.gen == g_gen.load(std::memory_order_acquire); }
 
 void tls_sync_thread(uint8_t* arr) {
-    if (t_dead || t_tls.syncing) return;
+    if (t_dead || t_tls.syncing) return;   // (defense in depth: tls_thread_current() already says "current" while syncing, so teb_ensure never gets here)
     t_tls.syncing = true;   // (the callbacks below enter win_call, which comes back here through teb_ensure)
     for (;;) {
         uint64_t gen = g_gen.load(std::memory_order_acquire);

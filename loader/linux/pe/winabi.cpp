@@ -162,7 +162,6 @@ namespace {
 
 thread_local uint8_t* t_teb = nullptr;
 constexpr size_t kTebSize = 0x2000;
-constexpr size_t kTebTlsArray = 0x1800;   // 128 entries, ending where the stand-in PEB starts (0x1c00)
 
 }  // namespace
 

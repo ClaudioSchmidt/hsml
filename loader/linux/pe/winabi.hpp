@@ -16,6 +16,8 @@ bool teb_ensure();
 uint8_t* teb_current();
 constexpr size_t kTebStackBase = 0x08, kTebStackLimit = 0x10, kTebSelf = 0x30, kTebPid = 0x40, kTebTid = 0x48,
                  kTebTlsPtr = 0x58, kTebPeb = 0x60, kTebLastError = 0x68;
+// Where the 128-entry static TLS array (what kTebTlsPtr points at) sits in the TEB, ending where the stand-in PEB starts (0x1c00).
+constexpr size_t kTebTlsArray = 0x1800;
 
 // A private, read-only page that stands in for the game exe's PE header (what GetModuleHandleW(NULL) and
 // PEB.ImageBaseAddress return). Mapped once. TimeDateStamp 0 matches no real build.
