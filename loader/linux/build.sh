@@ -168,14 +168,42 @@ test-deps)
     $CXX $FLAGS $SO -DOLD_MENU -o $T/bin/stubui-old.so tests/deps/stubui.cpp
     exec sh tests/deps/check.sh $T linux
     ;;
-test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh). Test DLLs built from source need
-           # x86_64-w64-mingw32 ucrt g++ (later slices); this part uses placeholder .dll files, no cross-compiler
-    T=$L/tests/pe; rm -rf $T; mkdir -p $T/hsml $T/bin
+test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholder .dll files for the refusal cases, and test
+           # DLLs built from tests/linux/pe/testdll.cpp with mingw's ucrt g++ (x86_64-w64-mingw32ucrt-g++, or the plain
+           # x86_64-w64-mingw32-g++ when its headers define _UCRT); without one, those cases print "not run" and are skipped
+    T=$L/tests/pe; rm -rf $T; mkdir -p $T/hsml $T/bin $T/dll
     stage0 $T/hsml/libhsml_preload.so
     core $T/bin/libhsml.so
     standin $T/bin/standin
     $CXX $FLAGS $SO -o $T/bin/depmod.so tests/deps/depmod.cpp
     $CXX $FLAGS $SO -o $T/bin/stubui.so tests/deps/stubui.cpp
+    $CXX $FLAGS $SO -o $T/bin/dlclosespy.so tests/linux/pe/dlclosespy.cpp -ldl
+    W=
+    for c in x86_64-w64-mingw32ucrt-g++ x86_64-w64-mingw32-g++; do
+        command -v $c > /dev/null 2>&1 || continue
+        echo '#include <_mingw.h>' | $c -dM -E -x c++ - 2> /dev/null | grep -qw '_UCRT' && { W=$c; break; }
+    done
+    if [ -z "$W" ]; then
+        echo "not run (no x86_64-w64-mingw32 ucrt g++): the test DLL cases"
+    else
+        D=$T/dll; P=${W%-g++}
+        # (freestanding: no CRT start-up, which would add a TLS directory and imports of its own)
+        WF="-O1 -std=c++17 -Wall -I. -fno-builtin -fno-tree-loop-distribute-patterns -fno-exceptions -fno-asynchronous-unwind-tables -shared -nostartfiles -nostdlib -Wl,-e,DllMain -Wl,--dynamicbase -Wl,--image-base=0x10000000"
+        # one import library per DLL name: dlltool makes it from a .def (NONAME @77: an import by ordinal)
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\n' > $D/k32.def
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nCreateWindowExW\nGetLastError\nSetLastError\n' > $D/fake.def
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nHsmlTestOrdinal @77 NONAME\n' > $D/ord.def
+        for n in k32 fake ord; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
+        $W $WF -DMARK='"marker-good"' -o $D/good.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-bad"' -o $D/bad.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-null"' -DNULLINIT -o $D/null.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-fake"' -DFAKEIMP=CreateWindowExW -o $D/fake.dll tests/linux/pe/testdll.cpp $D/libfake.a
+        $W $WF -DMARK='"marker-ord"' -DORDIMP -o $D/ord.dll tests/linux/pe/testdll.cpp $D/libord.a
+        $W $WF -DMARK='"marker-noinit"' -DNOINIT -o $D/noinit.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-dmcrash"' -DDMCRASH -o $D/dmcrash.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-dmfalse"' -DDMFALSE -o $D/dmfalse.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-hdr"' -DHDRWRITE -o $D/hdr.dll tests/linux/pe/testdll.cpp $D/libk32.a
+    fi
     exec sh tests/linux/pe/check.sh $T
     ;;
 try-mod)   # a mod in the stand-in port: how far its HsmlInit gets without the game (the stand-in has none of its f_
