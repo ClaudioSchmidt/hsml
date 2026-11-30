@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include "pe/pe.hpp"
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000   // (Linux 4.17; an older kernel takes it as a hint: AllocAt checks the address)
@@ -99,8 +100,12 @@ inline bool ModuleOf(const void* addr, char* path, size_t cap, uint64_t* base) {
     return true;
 }
 
+// A path ending in .dll goes to the PE back end (linux/pe/), anything else to dlopen.
 // RTLD_LOCAL: two mods' copies of Dear ImGui (each mod links its own) never bind to each other
-inline void* LoadLib(const char* path, char* log, size_t logCap, char* reason, size_t reasonCap) {
+inline void* LoadLib(const char* path, char* log, size_t logCap, char* reason, size_t reasonCap, char* how, size_t howCap) {
+    size_t n = strlen(path);
+    if (n >= 4 && !strcasecmp(path + n - 4, ".dll")) return pe::Load(path, log, logCap, reason, reasonCap, how, howCap);
+    if (how && howCap) how[0] = 0;
     void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
         const char* e = dlerror();
@@ -111,6 +116,8 @@ inline void* LoadLib(const char* path, char* log, size_t logCap, char* reason, s
 }
 inline void* LibSym(void* lib, const char* name) { return dlsym(lib, name); }
 inline void FreeLib(void* lib) { dlclose(lib); }
+// On unless HSML_LINUX_DLL is exactly "0" (unset, empty or any other value: on)
+inline bool LibFallbackOn() { const char* v = getenv("HSML_LINUX_DLL"); return !(v && !strcmp(v, "0")); }
 
 inline uint64_t PageSize() { return static_cast<uint64_t>(sysconf(_SC_PAGESIZE)); }
 inline uint64_t AllocGranularity() { return 0x10000; }   // (as Windows: 64 KB, so a region never overlaps a page of another)
