@@ -35,6 +35,8 @@ __attribute__((noipa, used)) uint64_t hos_sum8(uint64_t a, uint64_t b, uint64_t 
     return a * 1 + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8;   // (weighted: a swapped argument changes it)
 }
 __attribute__((noipa, used)) uint64_t hos_scale(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return a * 1000 + b * 100 + c * 10 + d; }
+// What a port's a64_lookup does: the host function for a guest address, 0 for one it has none for (a System V pointer).
+__attribute__((noipa, used)) void* a64_lookup(uint64_t guest) { return guest == 0x80001100 ? (void*)f_80001100 : NULL; }
 int hos_data = 0x5a5a;
 void* hos_addr_f1000 = (void*)f_80001000;
 
