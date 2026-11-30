@@ -113,9 +113,9 @@ extern "C" { __attribute__((section(".rdata$T"))) extern const TlsDir _tls_used;
 __attribute__((used, section(".rdata$T"))) extern const TlsDir _tls_used = {
     reinterpret_cast<u64>(&__tls_start__), reinterpret_cast<u64>(&__tls_end__), reinterpret_cast<u64>(&_tls_index),
     reinterpret_cast<u64>(g_tlsCbs), 64, 0};
-static const HsmlApi* g_tlsApi;
-static Fn4 g_nextT;
-static u64 DetT(void* c, u64 a, u64 b, u64 d) {
+[[maybe_unused]] static const HsmlApi* g_tlsApi;
+[[maybe_unused]] static Fn4 g_nextT;
+[[maybe_unused]] static u64 DetT(void* c, u64 a, u64 b, u64 d) {
     int v = ++*tls_counter();
     char m[96], *o = put(m, "f_80001000: counter now "); o = putn(o, static_cast<unsigned>(v), 10);
     o = put(o, ", fill "); o = putn(o, static_cast<unsigned>(*tls_fill()), 10); *o = 0;
@@ -154,10 +154,14 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
 #ifdef NULLINIT
     *static_cast<volatile int*>(nullptr) = 1;
     return 1;
+#elif defined(TLSDLL) && defined(INIT0)
+    (void)api;
+    return 0;   // (turned down by itself: the core must give the TLS slot back)
 #elif defined(TLSDLL)
     g_tlsApi = api;
     g_nextT = reinterpret_cast<Fn4>(api->Hook("tlsdll", 0x80001000, reinterpret_cast<void*>(DetT)));
     api->Log("tlsdll", g_nextT ? "hooked" : "hook refused");
+    { char m[48], *o = put(m, "tls index "); o = putn(o, _tls_index, 10); *o = 0; api->Log("tlsdll", m); }
     return g_nextT != nullptr;
 #elif defined(HOOKMANY)
 #ifdef POOLODD

@@ -215,6 +215,8 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         $W $WF -DMARK='"marker-api"' -DAPIDLL -o $D/apidll.dll tests/linux/pe/testdll.cpp $D/libk32.a
         $W $WF -DMARK='"marker-tls"' -DTLSDLL -o $D/tlsdll.dll tests/linux/pe/testdll.cpp $D/libk32.a
         $W $WF -DMARK='"marker-tlsfalse"' -DTLSDLL -DDMFALSE -o $D/tlsfalse.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-tlsnoinit"' -DTLSDLL -DNOINIT -o $D/tlsnoinit.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-tlsinit0"' -DTLSDLL -DINIT0 -o $D/tlsinit0.dll tests/linux/pe/testdll.cpp $D/libk32.a
         $W $WF -DMARK='"marker-tlscrash"' -DTLSDLL -DTLSCRASH -o $D/tlscrash.dll tests/linux/pe/testdll.cpp $D/libk32.a
         $W $WF -DMARK='"marker-hookmany"' -DHOOKMANY -o $D/hookmany.dll tests/linux/pe/testdll.cpp $D/libk32.a
         $W $WF -DMARK='"marker-hookodd"' -DHOOKMANY -DPOOLODD -o $D/hookodd.dll tests/linux/pe/testdll.cpp $D/libk32.a

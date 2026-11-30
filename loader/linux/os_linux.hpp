@@ -121,7 +121,7 @@ inline void* LoadLib(const char* path, char* log, size_t logCap, char* reason, s
     return h;
 }
 inline void* LibSym(void* lib, const char* name) { return pe::IsHandle(lib) ? pe::Sym(lib, name) : dlsym(lib, name); }
-inline void FreeLib(void* lib) { if (!pe::IsHandle(lib)) dlclose(lib); }   // (a PE image stays mapped: nothing to free)
+inline void FreeLib(void* lib) { if (pe::IsHandle(lib)) pe::Unload(lib); else dlclose(lib); }   // (a PE image stays mapped; its TLS slot goes back)
 // On unless HSML_LINUX_DLL is exactly "0" (unset, empty or any other value: on)
 inline bool LibFallbackOn() { const char* v = getenv("HSML_LINUX_DLL"); return !(v && !strcmp(v, "0")); }
 
