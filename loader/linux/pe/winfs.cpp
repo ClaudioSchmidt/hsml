@@ -24,8 +24,14 @@ constexpr size_t kMaxPath = 4095;
 
 std::mutex g_mu;
 std::string g_game;                    // the game folder (realpath), "" until known
+int g_gameFd = -1;                     // held O_PATH descriptor of it
 bool g_gameSet = false;
-std::map<std::string, int> g_mods;     // mod folder (realpath) -> how many DLLs hold it
+struct Root { int fd; int count; };    // the held descriptor of the folder, and how many DLLs hold it
+std::map<std::string, Root> g_mods;    // mod folder (canonical) -> its root
+
+int pin(const std::string& canon) {    // one descriptor per root, opened once: later opens never look the string up again
+  return open(canon.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
 
 std::string real(const std::string& p) {
   char buf[PATH_MAX];
@@ -49,11 +55,12 @@ std::vector<std::string> roots_now() {
       size_t k = exe.rfind('/');
       std::string dir = k == std::string::npos ? std::string(".") : (k == 0 ? std::string("/") : exe.substr(0, k));
       g_game = real(dir);
+      if (!g_game.empty() && g_game != "/") g_gameFd = pin(g_game);
     }
     g_gameSet = true;
   }
   std::vector<std::string> r;
-  if (!g_game.empty() && g_game != "/") r.push_back(g_game);
+  if (!g_game.empty() && g_game != "/" && g_gameFd >= 0) r.push_back(g_game);
   for (auto& m : g_mods) r.push_back(m.first);
   return r;
 }
@@ -75,26 +82,31 @@ bool match_entry(const std::string& dir, const std::string& name, std::string& f
 
 }  // namespace
 
-void fs_add_root(const std::string& dir) {
-  std::string r = real(dir);
-  if (r.empty() || r == "/") return;
+void fs_add_root(const std::string& canon) {
+  if (canon.empty() || canon == "/" || canon[0] != '/') return;
+  int fd = pin(canon);
+  if (fd < 0) return;
   std::lock_guard<std::mutex> g(g_mu);
-  g_mods[r]++;
+  auto it = g_mods.find(canon);
+  if (it != g_mods.end()) { it->second.count++; close(fd); }
+  else g_mods[canon] = Root{fd, 1};
 }
 
-void fs_remove_root(const std::string& dir) {
-  std::string r = real(dir);
-  if (r.empty()) return;
+void fs_remove_root(const std::string& canon) {
   std::lock_guard<std::mutex> g(g_mu);
-  auto it = g_mods.find(r);
-  if (it != g_mods.end() && --it->second <= 0) g_mods.erase(it);
+  auto it = g_mods.find(canon);
+  if (it != g_mods.end() && --it->second.count <= 0) { close(it->second.fd); g_mods.erase(it); }
 }
 
 void fs_set_game_root(const std::string& dir) {
   std::lock_guard<std::mutex> g(g_mu);
+  if (g_gameFd >= 0) close(g_gameFd);
   g_game = real(dir);
+  g_gameFd = g_game.empty() || g_game == "/" ? -1 : pin(g_game);
   g_gameSet = true;
 }
+
+bool fs_within(const std::string& host, const std::string& root) { return !root.empty() && inside(host, root); }
 
 bool fs_map(const std::string& win, std::string& out, uint32_t& err, const char** why) {
   auto refuse = [&](uint32_t e, const char* w) { err = e; if (why) *why = w; return false; };
@@ -187,7 +199,7 @@ int open_walk(int rootfd, const std::string& rel, int flags, unsigned mode) {
     int nx = openat(cur, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     int e = errno;
     close(cur);
-    if (nx < 0) { errno = e == ELOOP ? EACCES : e; return -1; }
+    if (nx < 0) { errno = (e == ELOOP || e == ENOTDIR) ? EACCES : e; return -1; }
     cur = nx;
   }
   int fd = openat(cur, comps.back().c_str(), flags | O_NOFOLLOW, mode);
@@ -200,11 +212,20 @@ int open_walk(int rootfd, const std::string& rel, int flags, unsigned mode) {
 
 int fs_open(const std::string& host, int flags, unsigned mode) {
   std::string rel, root;
-  for (auto& r : roots_now())
-    if (inside(host, r) && r.size() >= root.size()) { root = r; rel = host.size() > r.size() ? host.substr(r.size() + 1) : "."; }
-  if (root.empty()) { errno = EACCES; return -1; }
-  int rootfd = open(root.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
-  if (rootfd < 0) return -1;
+  int rootfd = -1;
+  {
+    roots_now();   // (reads the game folder the first time)
+    std::lock_guard<std::mutex> g(g_mu);
+    auto take = [&](const std::string& r, int fd) {
+      if (fd >= 0 && inside(host, r) && r.size() >= root.size()) {
+        root = r; rootfd = fd; rel = host.size() > r.size() ? host.substr(r.size() + 1) : ".";
+      }
+    };
+    if (!g_game.empty() && g_game != "/") take(g_game, g_gameFd);
+    for (auto& m : g_mods) take(m.first, m.second.fd);
+    if (rootfd >= 0) rootfd = dup(rootfd);   // (a copy: a root given back meanwhile does not close it under us)
+  }
+  if (root.empty() || rootfd < 0) { errno = root.empty() ? EACCES : errno; return -1; }
   int fd = -1;
   if (!no_openat2()) {
     OpenHow how = {(uint64_t)(unsigned)flags, (flags & O_CREAT) ? mode : 0, kResolveBeneath | kResolveNoMagicLinks};

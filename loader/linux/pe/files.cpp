@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "pe.hpp"
 #include "shims.hpp"
 #include "winabi.hpp"
 #include "winfs.hpp"
@@ -50,7 +51,7 @@ void test_before_open(const std::string& host) {
   if (!t || k == std::string::npos || host.compare(k + 1, 4, "swap") != 0) return;
   // swapnew*: the link dangles (a file that is not there yet), so an open that creates would create it out there
   std::string to = host.compare(k + 1, 7, "swapnew") == 0 ? std::string(t) + ".created" : std::string(t);
-  unlink(host.c_str());
+  if (unlink(host.c_str()) != 0) rmdir(host.c_str());   // (a file, or an empty folder)
   if (symlink(to.c_str(), host.c_str()) != 0) {}
 }
 size_t find_budget() { const char* e = getenv("HSML_PE_TEST_FIND_BUDGET"); return e ? (size_t)strtoul(e, nullptr, 10) : kMaxFoundTotal; }
@@ -134,14 +135,21 @@ struct Obj {
 typedef std::shared_ptr<Obj> ObjP;
 std::mutex g_mu;
 std::map<u64, ObjP> g_objs;
+size_t g_extraSlots = 0;       // slots held by file mappings (shims.cpp): the same cap
 std::set<FILE*> g_streams;     // the CRT streams fopen gave out: they count against the same cap as the handles (a mod that leaks
                                // them would otherwise use up the game's descriptors)
 u64 g_nextHandle = 0x1000;     // (a heap pointer is never this small: no clash with the file mapping handles)
 
+// Writes only in the mod folder of the DLL that made the call. `caller` is the return address take_caller() gave (0: unknown).
+bool write_allowed(const std::string& host, u64 caller) {
+  std::string root;
+  return caller && ModuleRootOf(caller, root) && fs_within(host, root);
+}
+
 // Takes the object in (it is dropped, and its descriptor closed, when no handle is made); 0 with the error set.
 u64 new_handle(const ObjP& o) {
   std::lock_guard<std::mutex> g(g_mu);
-  if (g_objs.size() + g_streams.size() >= kMaxHandles) { set_last_error(ERR_TOO_MANY_OPEN); return 0; }
+  if (g_objs.size() + g_streams.size() + g_extraSlots >= kMaxHandles) { set_last_error(ERR_TOO_MANY_OPEN); return 0; }
   if (o->find) {
     if (g_findEntries.load() + o->list.size() > find_budget()) { set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
     o->counted = o->list.size();
@@ -161,10 +169,12 @@ ObjP file_of(void* h) {
 u32 win_error_of(int e, const std::string& host) {
   switch (e) {
     case ENOENT: case ENOTDIR: {
-      std::string dir = host;
-      size_t k = dir.rfind('/');
-      struct stat st;
-      if (k != std::string::npos && k > 0) { dir.resize(k); if (stat(dir.c_str(), &st) != 0) return ERR_PATH_NOT_FOUND; }
+      size_t k = host.rfind('/');
+      if (k != std::string::npos && k > 0) {   // (the folder is looked at through the confined open too, never by path)
+        int d = fs_open(host.substr(0, k), O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+        if (d < 0) return ERR_PATH_NOT_FOUND;
+        close(d);
+      }
       return e == ENOTDIR ? ERR_PATH_NOT_FOUND : ERR_FILE_NOT_FOUND;
     }
     case EEXIST: return ERR_FILE_EXISTS;
@@ -225,7 +235,7 @@ constexpr u32 kGenericRead = 0x80000000u, kGenericWrite = 0x40000000u, kGenericA
               kReadBits = 0x1 | 0x80000000u | 0x10000000u;
 constexpr u32 kFlagOverlapped = 0x40000000u, kFlagDeleteOnClose = 0x04000000u;
 
-u64 create_file(const char* api, const std::string& win, u32 access, u32 disp, u32 flags) {
+u64 create_file(const char* api, const std::string& win, u32 access, u32 disp, u32 flags, u64 caller) {
   teb_ensure();
   if (flags & (kFlagOverlapped | kFlagDeleteOnClose)) { set_last_error(ERR_INVALID_PARAMETER); return kInvalidHandle; }
   bool wr = access & kWriteBits, rd = (access & kReadBits) || !wr;
@@ -233,16 +243,28 @@ u64 create_file(const char* api, const std::string& win, u32 access, u32 disp, u
   (void)kGenericRead; (void)kGenericWrite; (void)kGenericAll;
   std::string host;
   if (!map_path(api, win, host)) return kInvalidHandle;
+  if ((wr || disp != 3) && !write_allowed(host, caller)) {   // a write access, or a disposition that may create or cut a file
+    say_refusal(api, win, "a write outside the calling mod's own folder");
+    set_last_error(ERR_ACCESS_DENIED);
+    return kInvalidHandle;
+  }
   // (O_NONBLOCK: opening a FIFO must not wait for its other end; the type is checked on the descriptor, then it is cleared)
   int of = O_CLOEXEC | O_NONBLOCK | O_NOCTTY | (wr ? (rd ? O_RDWR : O_WRONLY) : O_RDONLY);
   if (access & 0x4 && !(access & (0x2 | 0x40000000u | 0x10000000u))) of |= O_APPEND;   // FILE_APPEND_DATA without write data
-  struct stat st;
-  bool existed = lstat(host.c_str(), &st) == 0;   // (only for ERROR_ALREADY_EXISTS: the type is checked on the opened descriptor)
-  if (disp == 1) of |= O_CREAT | O_EXCL;
-  else if (disp == 2 || disp == 4) of |= O_CREAT;
   // (never O_TRUNC in open(): the descriptor is checked first, and only then is a file cut)
   test_before_open(host);
-  int fd = fs_open(host, of, 0644);   // (confined: a symlink swapped in after the mapping cannot lead out, not even to create a file)
+  // (confined: a symlink swapped in after the mapping cannot lead out, not even to create a file). OPEN_ALWAYS and
+  // CREATE_ALWAYS first try without O_CREAT: that tells ERROR_ALREADY_EXISTS from the open itself, with no path lookup of
+  // its own; only a missing file is then made.
+  bool existed = false;
+  int fd;
+  if (disp == 2 || disp == 4) {
+    fd = fs_open(host, of, 0644);
+    if (fd >= 0) existed = true;
+    else if (errno == ENOENT) fd = fs_open(host, of | O_CREAT, 0644);
+  } else {
+    fd = fs_open(host, disp == 1 ? (of | O_CREAT | O_EXCL) : of, 0644);
+  }
   if (fd < 0) { set_last_error(win_error_of(errno, host)); return kInvalidHandle; }
   if (!fs_fd_inside(fd)) {   // a symlink swapped in between the mapping and the open
     close(fd);
@@ -298,8 +320,17 @@ u64 find_first(const char* api, const std::string& pattern, void* data, bool wid
   if (namePart.find_first_of("<>\"|:") != std::string::npos) { set_last_error(ERR_INVALID_NAME); return kInvalidHandle; }
   std::string host;
   if (!map_path(api, dirPart, host)) return kInvalidHandle;
-  DIR* d = opendir(host.c_str());
-  if (!d) { set_last_error(win_error_of(errno == ENOTDIR ? ENOENT : errno, host + "/x")); return kInvalidHandle; }
+  test_before_open(host);
+  int dfd = fs_open(host, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);   // (confined; the stream is made from the descriptor, no second lookup)
+  if (dfd < 0) { set_last_error(win_error_of(errno == ENOTDIR ? ENOENT : errno, host + "/x")); return kInvalidHandle; }
+  if (!fs_fd_inside(dfd)) {
+    close(dfd);
+    say_refusal(api, pattern, "the opened folder is outside the game and mod folders");
+    set_last_error(ERR_ACCESS_DENIED);
+    return kInvalidHandle;
+  }
+  DIR* d = fdopendir(dfd);
+  if (!d) { close(dfd); set_last_error(ERR_ACCESS_DENIED); return kInvalidHandle; }
   ObjP o = std::make_shared<Obj>(); o->find = true;
   while (dirent* e = readdir(d)) {
     if (o->list.size() >= kMaxFound) break;
@@ -337,8 +368,17 @@ u32 get_attributes(const char* api, const std::string& win) {
   teb_ensure();
   std::string host;
   if (!map_path(api, win, host)) return kInvalidAttributes;
+  test_before_open(host);
+  int fd = fs_open(host, O_PATH | O_CLOEXEC, 0);   // (confined; the attributes are read from the descriptor, not from the path)
+  if (fd < 0) { set_last_error(win_error_of(errno, host)); return kInvalidAttributes; }
   struct stat st;
-  if (stat(host.c_str(), &st) != 0) { set_last_error(win_error_of(errno, host)); return kInvalidAttributes; }
+  bool inside = fs_fd_inside(fd), got = inside && fstat(fd, &st) == 0;
+  close(fd);
+  if (!got) {
+    if (!inside) say_refusal(api, win, "the opened file is outside the game and mod folders");
+    set_last_error(ERR_ACCESS_DENIED);
+    return kInvalidAttributes;
+  }
   set_last_error(0);
   return attributes_of(st);
 }
@@ -365,6 +405,7 @@ bool ansi_name(const char* name, std::string& out) {
 // ---- the CRT ----
 
 FILE* sh_fopen(const char* path, const char* mode) {
+  u64 caller = take_caller();   // (first: before anything can run other code or change %gs)
   if (!path || !mode) { errno = EINVAL; return nullptr; }
   // the mode: r, w or a first; then '+', and 'b' / 't' (no difference on Linux) in any order; nothing else is taken
   char first = mode[0];
@@ -374,13 +415,18 @@ FILE* sh_fopen(const char* path, const char* mode) {
     if (*m == '+') plus = true;
     else if (*m != 'b' && *m != 't') { errno = EINVAL; return nullptr; }
   }
-  { std::lock_guard<std::mutex> g(g_mu); if (g_objs.size() + g_streams.size() >= kMaxHandles) { errno = EMFILE; return nullptr; } }
+  { std::lock_guard<std::mutex> g(g_mu); if (g_objs.size() + g_streams.size() + g_extraSlots >= kMaxHandles) { errno = EMFILE; return nullptr; } }
   std::string host, win(path, strnlen(path, kMaxWide + 1));
   uint32_t err = 0; const char* why = "";
   if (win.size() > kMaxWide) { errno = ENAMETOOLONG; return nullptr; }
   if (!fs_map(win, host, err, &why)) {
     say_refusal("fopen", win, why);
     errno = err == 123 || err == 3 ? ENOENT : (err == 206 ? ENAMETOOLONG : EACCES);
+    return nullptr;
+  }
+  if ((first != 'r' || plus) && !write_allowed(host, caller)) {
+    say_refusal("fopen", win, "a write outside the calling mod's own folder");
+    errno = EACCES;
     return nullptr;
   }
   int of = O_CLOEXEC | O_NONBLOCK | O_NOCTTY | (plus ? O_RDWR : (first == 'r' ? O_RDONLY : O_WRONLY));
@@ -398,7 +444,7 @@ FILE* sh_fopen(const char* path, const char* mode) {
   if (!f) { int e = errno; close(fd); errno = e; return nullptr; }
   { // (the check above and this insert are not one step: a thread that raced past it is turned back here)
     std::lock_guard<std::mutex> g(g_mu);
-    if (g_objs.size() + g_streams.size() >= kMaxHandles) { fclose(f); errno = EMFILE; return nullptr; }
+    if (g_objs.size() + g_streams.size() + g_extraSlots >= kMaxHandles) { fclose(f); errno = EMFILE; return nullptr; }
     g_streams.insert(f);
   }
   return f;
@@ -424,16 +470,18 @@ int64_t sh_ftelli64(FILE* f) { return f ? (int64_t)ftello(f) : -1; }
 // ---- KERNEL32 ----
 
 u64 sh_create_file_w(const uint16_t* name, u32 access, u32, void*, u32 disp, u32 flags, void*) {
+  u64 caller = take_caller();   // (first, see sh_fopen)
   teb_ensure();
   std::string n;
   if (!wide_name(name, n)) return kInvalidHandle;
-  return create_file("CreateFileW", n, access, disp, flags);
+  return create_file("CreateFileW", n, access, disp, flags, caller);
 }
 u64 sh_create_file_a(const char* name, u32 access, u32, void*, u32 disp, u32 flags, void*) {
+  u64 caller = take_caller();
   teb_ensure();
   std::string n;
   if (!ansi_name(name, n)) return kInvalidHandle;
-  return create_file("CreateFileA", n, access, disp, flags);
+  return create_file("CreateFileA", n, access, disp, flags, caller);
 }
 
 u32 sh_read_file(void* h, void* buf, u32 n, u32* got, void* overlapped) {
@@ -512,6 +560,17 @@ u32 sh_get_file_attributes_a(const char* name) {
   std::string n;
   if (!ansi_name(name, n)) return kInvalidAttributes;
   return get_attributes("GetFileAttributesA", n);
+}
+
+bool slot_reserve() {
+  std::lock_guard<std::mutex> g(g_mu);
+  if (g_objs.size() + g_streams.size() + g_extraSlots >= kMaxHandles) return false;
+  g_extraSlots++;
+  return true;
+}
+void slot_release() {
+  std::lock_guard<std::mutex> g(g_mu);
+  if (g_extraSlots) g_extraSlots--;
 }
 
 bool file_close_handle(void* h, u32& ok) {

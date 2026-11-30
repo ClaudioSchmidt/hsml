@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,8 +32,9 @@ static bool refused(const std::string& w, uint32_t want) {
 }
 
 int main() {
-  char tmpl[] = "/tmp/winfstest.XXXXXX";
-  if (!mkdtemp(tmpl)) { puts("FAIL: mkdtemp"); return 1; }
+  std::string base = getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";   // (check.sh points it at its own folder)
+  std::string tmpl = base + "/winfstest.XXXXXX";
+  if (!mkdtemp(&tmpl[0])) { puts("FAIL: mkdtemp"); return 1; }
   std::string T = tmpl;
   std::string game = T + "/game", mod = T + "/mods/a", mod2 = T + "/mods/b", out = T + "/outside";
   for (const std::string& d : {T + "/mods", game, mod, mod2, out, mod + "/Sub", mod + "/hsml"}) mkdir(d.c_str(), 0755);
@@ -41,14 +43,15 @@ int main() {
   symlink((out + "/secret").c_str(), (mod + "/linkfile").c_str());
   symlink((out + "/new-file").c_str(), (mod + "/dangling").c_str());
   symlink((mod + "/config.ini").c_str(), (mod + "/linkin").c_str());
-  std::string rgame = realpath(game.c_str(), nullptr), rmod = realpath(mod.c_str(), nullptr), rout = realpath(out.c_str(), nullptr);
+  std::string rgame = realpath(game.c_str(), nullptr), rmod = realpath(mod.c_str(), nullptr), rout = realpath(out.c_str(), nullptr),
+              rmod2 = realpath(mod2.c_str(), nullptr);
 
   pe::fs_set_game_root(game);
   std::string o; uint32_t e = 0;
 
   // before a mod folder is a root the mod folder is outside
   check(refused("..\\mods\\a\\config.ini", 5), "a mod folder that is not a root yet is refused");
-  pe::fs_add_root(mod);
+  pe::fs_add_root(rmod);   // (roots are canonical strings: the loader realpaths a folder once)
   check(M("..\\mods\\a\\Config.INI", o, e) && o == rmod + "/config.ini", "backslashes and case: ..\\mods\\a\\Config.INI is config.ini on disk");
   check(M("game.txt", o, e) && o == rgame + "/Game.TXT", "a relative name is the game folder's, matched without regard to case");
   check(M("..\\mods\\A\\SUB\\deep.DAT", o, e) && o == rmod + "/Sub/Deep.dat", "case-insensitive at every component (the mod folder name too is matched)");
@@ -85,18 +88,64 @@ int main() {
   { std::string deep; for (int i = 0; i < 1500; i++) deep += "a\\..\\"; deep += "..\\..\\x"; check(refused(deep, 5) || refused(deep, 206), "thousands of ..: refused, no crash"); }
 
   // the roots are counted
-  pe::fs_add_root(mod2);
-  pe::fs_add_root(mod2 + "/");   // (the same folder, spelled another way)
+  pe::fs_add_root(rmod2);
+  pe::fs_add_root(rmod2);   // (a second DLL of the same folder)
   check(M("..\\mods\\b\\x", o, e), "a second mod folder is a root");
-  pe::fs_remove_root(mod2);
+  pe::fs_remove_root(rmod2);
   check(M("..\\mods\\b\\x", o, e), "two DLLs of one folder: after one is given back the folder is still a root");
-  pe::fs_remove_root(mod2);
+  pe::fs_remove_root(rmod2);
   check(refused("..\\mods\\b\\x", 5), "after both are given back the folder is outside again (the guard bites)");
-  pe::fs_remove_root(mod2);   // (more removals than adds: harmless)
+  pe::fs_remove_root(rmod2);   // (more removals than adds: harmless)
   pe::fs_add_root("/");
   check(refused("/etc/passwd", 5), "\"/\" is never made a root");
   pe::fs_add_root(T + "/does-not-exist");
   check(refused("..\\does-not-exist\\x", 5), "a folder that does not resolve is not made a root");
+
+  // a root is pinned: the folder renamed away and a symlink put at its name does not redirect an open
+  {
+    std::string R = rgame + "/pinned";
+    mkdir(R.c_str(), 0755);
+    pe::fs_add_root(R);
+    std::string moved = R + ".moved";
+    bool swapped = rename(R.c_str(), moved.c_str()) == 0 && symlink(rout.c_str(), R.c_str()) == 0;
+    check(swapped, "pinned root: the folder is renamed away and a symlink to a folder outside put at its name");
+    int fd = pe::fs_open(R + "/created.txt", O_WRONLY | O_CREAT | O_EXCL, 0644);
+    check(fd >= 0, "pinned root: an open below the swapped name still works (in the folder the root was made from)");
+    if (fd >= 0) close(fd);
+    check(!exists(rout + "/created.txt"), "pinned root: nothing was created outside through the swapped symlink");
+    check(exists(moved + "/created.txt"), "pinned root: the file went into the folder the root was pinned to");
+    pe::fs_remove_root(R);
+  }
+  // removal is by the exact string, not by looking the folder up again: a folder renamed away is still given back
+  {
+    std::string R = T + "/removable";
+    mkdir(R.c_str(), 0755);
+    std::string rR = realpath(R.c_str(), nullptr);
+    pe::fs_add_root(rR);
+    check(M("..\\removable\\x", o, e), "add: a folder outside the game folder becomes a root");
+    rename(R.c_str(), (R + ".away").c_str());
+    pe::fs_remove_root(rR);
+    mkdir(R.c_str(), 0755);
+    check(refused("..\\removable\\x", 5), "add, rename the folder away, remove, mkdir at the old name: not mappable (the guard bites)");
+  }
+
+  // the walk fallback (no openat2) refuses what openat2 refuses, with the same error: an intermediate symlink gives EACCES
+  for (int pass = 0; pass < 2; pass++) {
+    if (pass) setenv("HSML_PE_TEST_NO_OPENAT2", "1", 1);
+    std::string who = pass ? "walk fallback" : "openat2";
+    errno = 0;
+    int fd = pe::fs_open(rmod + "/linkdir/secret", O_RDONLY, 0);
+    check(fd < 0 && errno == EACCES, (who + ": a symlink to a folder outside in the middle of the path: EACCES").c_str());
+    if (fd >= 0) close(fd);
+    errno = 0;
+    fd = pe::fs_open(rmod + "/linkfile", O_RDONLY, 0);
+    check(fd < 0 && errno == EACCES, (who + ": a symlink as the last component: EACCES").c_str());
+    if (fd >= 0) close(fd);
+    fd = pe::fs_open(rmod + "/Sub/Deep.dat", O_RDONLY, 0);
+    check(fd >= 0, (who + ": a plain file below a plain folder opens").c_str());
+    if (fd >= 0) close(fd);
+  }
+  unsetenv("HSML_PE_TEST_NO_OPENAT2");
 
   // the check after open()
   int fd = open((mod + "/config.ini").c_str(), O_RDONLY);
@@ -106,6 +155,13 @@ int main() {
   check(fd >= 0 && !pe::fs_fd_inside(fd), "fs_fd_inside: a file outside the roots is not (the guard bites)");
   if (fd >= 0) close(fd);
   check(!pe::fs_fd_inside(-1) && !pe::fs_fd_inside(99999), "fs_fd_inside: a bad descriptor is not inside");
+
+  // which root a host path is in (the write rule's test): the root itself, below it, a nested root's own tree, never a prefix-sibling
+  check(pe::fs_within("/a/mods/m", "/a/mods/m") && pe::fs_within("/a/mods/m/x/y.txt", "/a/mods/m"), "fs_within: the root and what is below it");
+  check(!pe::fs_within("/a/mods/m2/x", "/a/mods/m") && !pe::fs_within("/a/mods", "/a/mods/m") && !pe::fs_within("/a/mods/m/x", ""),
+        "fs_within: a prefix-sibling, the parent and an empty root are not inside (the guard bites)");
+  check(pe::fs_within("/a/mods/m/n/x", "/a/mods/m/n") && !pe::fs_within("/a/mods/m/x", "/a/mods/m/n"),
+        "fs_within: a nested root: its own tree is inside it, the outer folder's other files are not");
 
   printf("%d checks, %d failed\n", g_n, g_bad);
   std::string rm = "rm -rf '" + T + "'";

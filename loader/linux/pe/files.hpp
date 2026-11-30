@@ -2,6 +2,10 @@
 // CRT's stdio (fopen, _fseeki64 ...) and KERNEL32's files (CreateFile, ReadFile, WriteFile, the Find calls, file
 // attributes). Every path goes through the mapper (winfs.hpp): the game folder and the mod folders, nothing else; a
 // refusal is the Windows error (SetLastError) or, for the CRT, errno EACCES. No call here can raise an exception.
+// Reads are allowed in the game folder and every loaded mod folder; a write (CreateFile with a write access or a creating or
+// truncating disposition, fopen with w, a or +) only in the mod folder of the DLL that made the call, found from the return
+// address its call came in with (take_caller, winabi.hpp) and the module registry (pe.hpp). Any other write, and a write
+// from a caller that cannot be attributed, is refused: error 5 / errno EACCES.
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +32,11 @@ uint32_t sh_find_next_file_a(void* h, void* data);
 uint32_t sh_find_close(void* h);
 uint32_t sh_get_file_attributes_w(const uint16_t* name);
 uint32_t sh_get_file_attributes_a(const char* name);
+
+// One slot of the cap (1024) that file handles, Find handles, CRT streams and file mappings (shims.cpp) share. False: the cap
+// is reached. slot_release gives one back.
+bool slot_reserve();
+void slot_release();
 
 // CloseHandle for a handle of this file: true when h is one (then `ok` is CloseHandle's result and the error is set).
 bool file_close_handle(void* h, uint32_t& ok);

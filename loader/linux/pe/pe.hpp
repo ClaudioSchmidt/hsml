@@ -4,6 +4,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace pe {
 
@@ -32,5 +33,8 @@ void* Sym(void* h, const char* name);
 // The loaded DLL that holds addr: its path and base (the crash guard names <dll>+0x<offset>). Lock-free and without
 // allocation: it runs in a signal handler.
 bool ModuleOf(const void* addr, char* path, size_t cap, uint64_t* base);
+// The mod folder (canonical) of the loaded DLL that holds the code address `addr`: the one place its files may be written.
+// False when the address is in no DLL, or the DLL has been given back or turned down (no root): the caller denies.
+bool ModuleRootOf(uint64_t addr, std::string& root);
 
 }  // namespace pe

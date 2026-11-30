@@ -264,6 +264,20 @@ static void refused(const HsmlApi* api, const char* label, const char* p) {
     o = put(o, ", attributes "); o = attrs(o, false, p); *o++ = '/'; o = attrs(o, true, p);
     *o = 0; api->Log("filedll", b);
 }
+static const char* ftry(const char* p, const char* mode) { CFile* f = fopen(p, mode); if (!f) return "NULL"; fclose(f); return "ok"; }
+// What a write at a path does (round 3: only the calling DLL's own mod folder takes one): CreateFile with a write access (CREATE_ALWAYS,
+// CREATE_NEW, a plain write open), a creating or truncating disposition with a read access (OPEN_ALWAYS, TRUNCATE_EXISTING), fopen w, a, r+
+static void writes(const HsmlApi* api, const char* label, const char* fresh, const char* existing) {
+    char b[700], *o = put(b, label);
+    o = put(o, ": CREATE_NEW "); o = verdict(o, false, fresh, 0x40000000u, 1);
+    o = put(o, ", create "); o = verdict(o, false, fresh, 0x40000000u, 2); *o++ = '/'; o = verdict(o, true, fresh, 0x40000000u, 2);
+    o = put(o, ", OPEN_ALWAYS read "); o = verdict(o, true, fresh, 0x80000000u, 4);
+    o = put(o, ", truncate "); o = verdict(o, false, existing, 0x40000000u, 5);
+    o = put(o, ", write open "); o = verdict(o, true, existing, 0x40000000u, 3);
+    o = put(o, ", fopen w "); o = put(o, ftry(fresh, "w")); o = put(o, ", a "); o = put(o, ftry(fresh, "a")); o = put(o, ", r+ "); o = put(o, ftry(existing, "r+"));
+    o = put(o, ", w over the old one "); o = put(o, ftry(existing, "wb"));
+    *o = 0; api->Log("filedll", b);
+}
 #endif
 
 #ifdef TLSDLL
@@ -598,6 +612,12 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(o, ", fopen w new "); o = put(o, fopen(M("\\sw\\swapnew-b.txt"), "w") ? "OPENED" : "NULL");
         *o = 0; api->Log("filedll", b);
     }
+    { // the same swap between the check and the open, for a listing (the folder swapped) and for the attributes (the file swapped)
+        o = put(b, "swapped folder and file: list A "); o = list(o, false, M("\\sw\\swapdir-a\\*"));
+        o = put(o, ", list W "); o = list(o, true, M("\\sw\\swapdir-b\\*"));
+        o = put(o, ", attributes A "); o = attrs(o, false, M("\\sw\\swap-e.txt")); o = put(o, ", attributes W "); o = attrs(o, true, M("\\sw\\swapdir-c"));
+        *o = 0; api->Log("filedll", b);
+    }
     { // the Find handles together may hold only so many entries (the test core lowers the limit to 5; each *.txt listing holds 2)
         void* h1 = FindFirstFileA(M("\\*.txt"), g_fd);
         void* h2 = FindFirstFileA(M("\\*.txt"), g_fd);
@@ -626,6 +646,18 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(o, " got "); o = putn(o, got, 10); o = put(o, " ["); o = put(o, rb); o = put(o, "]; read after: "); o = putn(o, static_cast<unsigned>(ok2), 10);
         o = put(o, " error "); o = putn(o, e2, 10); o = put(o, " got "); o = putn(o, got2, 10);
         o = put(o, "; CloseHandle after: "); o = putn(o, static_cast<unsigned>(c), 10); o = put(o, " error "); o = putn(o, e3, 10);
+        *o = 0; api->Log("filedll", b);
+    }
+    { // round 3: writes only in the calling mod's own folder; reads stay allowed in the game folder and in other mods' folders
+        writes(api, "write own folder", M("\\ownw.txt"), M("\\Fresh.Cfg"));
+        writes(api, "write game folder", "gamew.txt", "Game.CFG");
+        writes(api, "write other mod", M("\\..\\00ld\\w.txt"), M("\\..\\00ld\\secret.cfg"));
+        int g = slurp(false, "Game.CFG", buf, 64);
+        o = put(b, "after the writes: Game.CFG "); o = putn(o, static_cast<unsigned>(g), 10); o = put(o, " bytes ["); o = put(o, g > 0 ? buf : ""); o = put(o, "]");
+        int s2 = slurp(true, M("\\..\\00ld\\secret.cfg"), buf, 64);
+        o = put(o, ", other mod's secret.cfg "); o = putn(o, static_cast<unsigned>(s2), 10); o = put(o, " bytes ["); o = put(o, s2 > 0 ? buf : ""); o = put(o, "]");
+        o = put(o, ", attributes of both: "); o = attrs(o, false, "Game.CFG"); o = put(o, "/"); o = attrs(o, true, M("\\..\\00ld\\secret.cfg"));
+        o = put(o, ", listing *.CFG here: "); o = list(o, false, "*.CFG");
         *o = 0; api->Log("filedll", b);
     }
     return 1;
@@ -775,6 +807,27 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         *o = 0; api->Log("shimdll", b);
         if (nv2) UnmapViewOfFile(nv2);
         if (n2) CloseHandle(n2);
+    }
+    { // file mappings share the cap of 1024 with file handles and streams: a handle and the memfd behind it take a slot each, every view
+      // one more; the loop stops with ERROR_NOT_ENOUGH_MEMORY (8), and closing / unmapping gives the slots back
+        static void* hs[1100];
+        static void* vs2[1100];
+        unsigned n = 0, last = 0;
+        for (; n < 1100; n++) { SetLastError(0); hs[n] = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, nullptr); if (!hs[n]) { last = GetLastError(); break; } }
+        unsigned closed = 0; for (unsigned i = 0; i < n; i++) closed += CloseHandle(hs[i]) ? 1 : 0;
+        void* again = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, nullptr);
+        bool againOk = again != nullptr;
+        unsigned nv = 0, lastv = 0;
+        for (; againOk && nv < 1100; nv++) { SetLastError(0); vs2[nv] = MapViewOfFile(again, 2, 0, 0, 0); if (!vs2[nv]) { lastv = GetLastError(); break; } }
+        unsigned unm = 0; for (unsigned i = 0; i < nv; i++) unm += UnmapViewOfFile(vs2[i]) ? 1 : 0;
+        void* v1 = againOk ? MapViewOfFile(again, 2, 0, 0, 0) : nullptr;
+        if (v1) UnmapViewOfFile(v1);
+        if (again) CloseHandle(again);
+        o = put(b, "mapping cap: created "); o = putn(o, n, 10); o = put(o, " then error "); o = putn(o, last, 10); o = put(o, ", closed "); o = putn(o, closed, 10);
+        o = put(o, ", then one more "); o = put(o, againOk ? "ok" : "FAILED");
+        o = put(o, "; views of it: mapped "); o = putn(o, nv, 10); o = put(o, " then error "); o = putn(o, lastv, 10); o = put(o, ", unmapped "); o = putn(o, unm, 10);
+        o = put(o, ", then one more "); o = put(o, v1 ? "ok" : "FAILED");
+        *o = 0; api->Log("shimdll", b);
     }
     { // printf: exact fit, caps on width and precision, no exception out of a thunk
         char z[8] = "ZZZZZZ";

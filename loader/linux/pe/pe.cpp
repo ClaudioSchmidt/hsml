@@ -47,6 +47,12 @@ struct Module {
 Module g_mods[kMaxModules];
 std::atomic<size_t> g_count{0};
 std::mutex g_loadMu;
+std::mutex g_rootMu;   // guards every read and write of Module::root (ModuleRootOf reads it from any thread)
+// Gives the module's file root back (to the mapper) and forgets it.
+void DropRoot(Module& m) {
+    std::lock_guard<std::mutex> g(g_rootMu);
+    if (!m.root.empty()) { fs_remove_root(m.root); m.root.clear(); }
+}
 
 const HsmlApi* g_core;   // the core's table: what the bridges call (set by the first HsmlInit; it never moves)
 
@@ -169,7 +175,7 @@ int RunInitGuarded(size_t slot, const HsmlApi* core, const char* dir) {
     }
     // A module the core turned down is not a file root any more either (the core keeps its image mapped but never calls
     // Unload for it).
-    if (!static_cast<uint32_t>(r) && !m.root.empty()) { fs_remove_root(m.root); m.root.clear(); }
+    if (!static_cast<uint32_t>(r)) DropRoot(m);
     return r;
 }
 template <size_t K> int Entry(const HsmlApi* core, const char* dir) { return RunInitGuarded(K, core, dir); }
@@ -281,8 +287,11 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
             fail(log, logCap, reason, reasonCap, "the DLL's real file lies outside its mod folder (a symlink): not loaded");
             return nullptr;
         }
-        m.root = folder;
-        if (!m.root.empty()) fs_add_root(m.root);
+        {
+            std::lock_guard<std::mutex> g(g_rootMu);
+            m.root = folder;
+            if (!m.root.empty()) fs_add_root(m.root);   // (folder is canonical: realpath'd once, above)
+        }
     }
     snprintf(m.path, sizeof m.path, "%s", path);
     // registered before DllMain runs (it may be the code that faults: the crash handler names <dll>+0x<offset> from
@@ -291,7 +300,7 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
     auto refuse = [&](const std::string& why, const std::string& player) {
         g_count.store(slot, std::memory_order_release);
         m.base = m.size = 0;
-        if (!m.root.empty()) { fs_remove_root(m.root); m.root.clear(); }
+        DropRoot(m);
         fail(log, logCap, reason, reasonCap, why);
         if (!player.empty()) snprintf(reason, reasonCap, "%s", player.c_str());
         return nullptr;   // (the image unmaps with img: no code of it runs again)
@@ -326,7 +335,7 @@ void Unload(void* h) {
     if (!IsHandle(h)) return;
     Module* m = static_cast<Module*>(h);
     if (m->tlsSlot >= 0) { tls_release(m->tlsSlot); m->tlsSlot = -1; }
-    if (!m->root.empty()) { fs_remove_root(m->root); m->root.clear(); }   // (a DLL that is given back has no files)
+    DropRoot(*m);   // (a DLL that is given back has no files)
     // the image stays mapped (the registry names crashes in it; a thread may still be inside it): nothing else to undo
 }
 
@@ -351,6 +360,20 @@ bool ModuleOf(const void* addr, char* path, size_t cap, uint64_t* base) {
         if (a >= m.base && a - m.base < m.size) {
             if (path && cap) snprintf(path, cap, "%s", m.path);
             if (base) *base = m.base;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ModuleRootOf(uint64_t a, std::string& root) {
+    size_t n = g_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; i++) {
+        Module& m = g_mods[i];
+        if (a >= m.base && a - m.base < m.size) {
+            std::lock_guard<std::mutex> g(g_rootMu);
+            if (m.root.empty()) return false;
+            root = m.root;
             return true;
         }
     }

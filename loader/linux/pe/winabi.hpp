@@ -20,6 +20,13 @@ constexpr size_t kTebStackBase = 0x08, kTebStackLimit = 0x10, kTebSelf = 0x30, k
 constexpr size_t kTebTlsArray = 0x1800;
 // Where TlsAlloc's 64 slots (the TEB's TlsSlots[64] on Windows) sit: 0x1480..0x1680, a range nothing else here uses.
 constexpr size_t kTebTlsSlots = 0x1480, kTebTlsSlotCount = 64;
+// Where the entry of every Win64->SysV thunk stores the return address of its caller (the DLL code that called the shim);
+// 0x1700 is unused (TlsSlots end at 0x1680, the TLS array starts at 0x1800).
+constexpr size_t kTebCaller = 0x1700;
+// The return address the current shim was called from, taken (read and cleared) from the TEB. Call it first in a shim that
+// needs to know which DLL called, before anything else can run DLL code or change %gs. 0: none (the thread has no TEB of
+// its own, or the shim was not reached through a thunk): the caller is unknown and must be treated as untrusted.
+uint64_t take_caller();
 
 // A private, read-only page that stands in for the game exe's PE header (what GetModuleHandleW(NULL) and
 // PEB.ImageBaseAddress return). Mapped once. TimeDateStamp 0 matches no real build.

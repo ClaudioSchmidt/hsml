@@ -189,7 +189,7 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
     $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/pemap tests/linux/pe/pemap.cpp loader/linux/pe/image.cpp
     # (the sized function symbols of an ELF, crafted files: tests/linux/pe/funcsymtest.cpp)
     # (the path mapper alone, symlinks and hostile paths on the real disk: tests/linux/pe/winfstest.cpp)
-    $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/winfstest tests/linux/pe/winfstest.cpp loader/linux/pe/winfs.cpp
+    $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -DHSML_PE_TEST -o $T/bin/winfstest tests/linux/pe/winfstest.cpp loader/linux/pe/winfs.cpp
     $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/funcsymtest tests/linux/pe/funcsymtest.cpp loader/linux/pe/funcsyms.cpp
     W=
     for c in x86_64-w64-mingw32ucrt-g++ x86_64-w64-mingw32-g++; do

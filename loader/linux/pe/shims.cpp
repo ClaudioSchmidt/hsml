@@ -522,6 +522,10 @@ void sh_get_system_info(uint8_t* si) {
 // refs counts the handles and the views of it. The last one to go frees the mapping (its memfd with it) and, for a
 // named one, the name (a later create with it makes a new zeroed mapping, no ERROR_ALREADY_EXISTS). While any handle or
 // view is open, the name shares the same memory.
+// Each handle, each mapping (its memfd) and each view holds one slot of the cap that files.cpp keeps for file handles and CRT
+// streams (slot_reserve / slot_release: 1024 together), so a loop of CreateFileMapping cannot use up descriptors or memory
+// without end. A full cap is ERROR_NOT_ENOUGH_MEMORY (8), as a memfd that cannot be made already is; a new unnamed mapping
+// with its handle takes two slots, and each view one more. The slots go back at CloseHandle, UnmapViewOfFile and the last release.
 struct Mapping { int fd; u64 size; u64 refs; std::string name; };
 struct View { u64 len; Mapping* m; };
 std::mutex g_fmu;
@@ -532,6 +536,7 @@ void release(Mapping* m) {   // (g_fmu held)
   if (--m->refs != 0) return;
   if (!m->name.empty()) g_named.erase(m->name);   // as on Windows: the name goes with the last handle and view
   close(m->fd); delete m;
+  slot_release();   // (the mapping's own slot)
 }
 
 u64 sh_create_file_mapping(u64 hFile, void*, u32 protect, u32 hi, u32 lo, const char* name) {
@@ -548,10 +553,16 @@ u64 sh_create_file_mapping(u64 hFile, void*, u32 protect, u32 hi, u32 lo, const 
     if (it != g_named.end()) { m = it->second; existed = true; }
   }
   if (m && m->size < size) { set_last_error(ERR_ACCESS_DENIED); return 0; }
+  if (!slot_reserve()) { set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }   // (the handle's slot)
   if (!m) {
-    int fd = memfd_create("hsml-map", MFD_CLOEXEC);
-    if (fd < 0 || ftruncate(fd, (off_t)size) != 0) {
-      if (fd >= 0) close(fd);
+    int fd = -1;
+    if (slot_reserve()) {   // (the mapping's slot)
+      fd = memfd_create("hsml-map", MFD_CLOEXEC);
+      if (fd >= 0 && ftruncate(fd, (off_t)size) != 0) { close(fd); fd = -1; }
+      if (fd < 0) slot_release();
+    }
+    if (fd < 0) {
+      slot_release();   // (the handle's)
       set_last_error(ERR_NOT_ENOUGH_MEMORY);
       return 0;
     }
@@ -576,8 +587,9 @@ u64 sh_map_view(void* h, u32 access, u32 offHi, u32 offLo, u64 bytes) {
   if (!bytes) bytes = m->size - off;
   if (off + bytes > m->size) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
   int prot = PROT_READ | ((access & 2) ? PROT_WRITE : 0);
+  if (!slot_reserve()) { set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }   // (the view's slot)
   void* v = mmap(nullptr, bytes, prot, MAP_SHARED, m->fd, (off_t)off);
-  if (v == MAP_FAILED) { set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
+  if (v == MAP_FAILED) { slot_release(); set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
   m->refs++;
   g_views[(u64)v] = View{bytes, m};
   return (u64)v;
@@ -592,6 +604,7 @@ u32 sh_unmap_view(u64 addr) {
   Mapping* m = it->second.m;
   g_views.erase(it);
   release(m);
+  slot_release();   // (the view's)
   return 1;
 }
 
@@ -605,6 +618,7 @@ u32 sh_close_handle(void* h) {
   Mapping* m = *(Mapping**)h;
   delete (Mapping**)h;
   release(m);
+  slot_release();   // (the handle's)
   return 1;
 }
 
