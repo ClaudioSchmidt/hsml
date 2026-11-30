@@ -218,6 +218,7 @@ else
     has "[apidll] api version 4, ok; size " "api: version 4"
     has ", the core's own" "api: size is the core's own sizeof(HsmlApi)"
     has "[apidll] HostOf(f_80001100)(ctx) = 12; HostOf(f_80001000) is a thunk, not the raw address; HostOf(no such function) 0" "HostOf: a guest function's host address is callable from the DLL (ctx[0] 5 + 7 = 12), not the raw address; 0 for an unknown one"
+    has "[apidll] HostSym(a64_lookup)(f_80001100)(ctx) = 12; (no such guest) 0" "HostSym(a64_lookup): the function it returns is callable from the DLL (ctx[0] 5 + 7 = 12), 0 stays 0"
     has "[apidll] null detour: Hook 0, HookHost 0" "Hook, HookHost: a null detour is refused"
     said "f_80001000 returned 50 " "Hook: the refused null detour hooked nothing (50, as unhooked)"
     has "[apidll] HookHost(HostOf(f_80001100)): in" "HookHost: accepts the wrapped HostOf address (the thunk is turned back into the function)"

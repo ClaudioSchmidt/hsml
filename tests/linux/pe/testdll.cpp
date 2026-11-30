@@ -406,6 +406,17 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
     o = put(o, "; HostOf(f_80001000) "); o = put(o, f0 && pf && *pf != f0 ? "is a thunk, not the raw address" : "WRONG");
     o = put(o, "; HostOf(no such function) "); o = putn(o, none, 10);
     *o = 0; api->Log("apidll", b);
+    // HostSym("a64_lookup"): its result is a host function the DLL calls with the Windows ABI (f_80001100: ctx[0] + 7)
+    {
+        typedef u64 (*Lookup)(u64);
+        Lookup lk = reinterpret_cast<Lookup>(api->HostSym("a64_lookup"));
+        u64 hit = lk ? lk(0x80001100) : 0, miss = lk ? lk(0x1234) : 1;
+        u64 ctx2[4] = {5, 0, 0, 0};
+        u64 viaLk = hit ? reinterpret_cast<Fn1>(hit)(ctx2) : 0;
+        o = put(b, "HostSym(a64_lookup)(f_80001100)(ctx) = "); o = putn(o, viaLk, 10);
+        o = put(o, "; (no such guest) "); o = putn(o, miss, 10);
+        *o = 0; api->Log("apidll", b);
+    }
     // null detours are refused before anything is hooked (f_80001000 and hos_sum8 must still run as before)
     void* nh = api->Hook("apidll", 0x80001000, nullptr);
     void* nhh = api->HookHost("apidll", api->HostSym("hos_sum8"), nullptr);

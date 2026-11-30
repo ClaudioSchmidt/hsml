@@ -116,13 +116,33 @@ void* BridgeHook(const char* mod, uint64_t target, void* winDetour, bool host) {
 }
 void* BrHook(const char* mod, uint64_t guest, void* detour) { return BridgeHook(mod, guest, detour, false); }
 void* BrHookHost(const char* mod, uint64_t host, void* detour) { return BridgeHook(mod, host, detour, true); }
-// HostSym: a function comes back callable from Windows code, data (the guest's base, say) as it is
-uint64_t BrHostSym(const char* name) {
-    uint64_t a = g_core->HostSym(name);
+// The host's own a64_lookup (what the core's HostSym found), where A64Lookup below can reach it: set by every
+// HostSym("a64_lookup") to the same value (the core's answer never changes), read by the wrapper from any thread.
+std::atomic<uint64_t> g_a64Lookup{0};
+// The host function for a guest address as BrHostOf hands it out: callable from Windows code, 0 stays 0, a pointer that
+// is not code comes back as it is, and a full thunk pool is logged and answers 0.
+uint64_t WinCallable(uint64_t a) {
     if (!a || !IsCode(a)) return a;
     void* t = WinThunkFor(reinterpret_cast<const void*>(a));
     if (!t) { Say(thunk_failure()); return 0; }
     return reinterpret_cast<uint64_t>(t);
+}
+// a64_lookup is the one host function mods use whose result is itself a function they call (with the Windows ABI), so
+// the DLL gets a System V wrapper behind a thunk that makes the result Windows-callable too, as HostOf does.
+uint64_t A64Lookup(uint64_t guest) {
+    uint64_t real = g_a64Lookup.load(std::memory_order_acquire);
+    if (!real) return 0;
+    return WinCallable(reinterpret_cast<uint64_t (*)(uint64_t)>(real)(guest));
+}
+// HostSym: a function comes back callable from Windows code, data (the guest's base, say) as it is
+uint64_t BrHostSym(const char* name) {
+    uint64_t a = g_core->HostSym(name);
+    if (!a || !IsCode(a)) return a;
+    if (std::strcmp(name, "a64_lookup") == 0) {
+        g_a64Lookup.store(a, std::memory_order_release);
+        a = reinterpret_cast<uint64_t>(&A64Lookup);
+    }
+    return WinCallable(a);
 }
 // HostOf: the host function for a guest address, as HostSym's functions are (callable from Windows code; 0 stays 0).
 // A pointer the core hands back that is not code is returned as it is.
