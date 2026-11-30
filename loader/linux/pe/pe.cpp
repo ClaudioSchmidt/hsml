@@ -167,6 +167,9 @@ int RunInitGuarded(size_t slot, const HsmlApi* core, const char* dir) {
         if (static_cast<uint32_t>(r)) tls_activate(m.tlsSlot);
         else { tls_release(m.tlsSlot); m.tlsSlot = -1; }
     }
+    // A module the core turned down is not a file root any more either (the core keeps its image mapped but never calls
+    // Unload for it).
+    if (!static_cast<uint32_t>(r) && !m.root.empty()) { fs_remove_root(m.root); m.root.clear(); }
     return r;
 }
 template <size_t K> int Entry(const HsmlApi* core, const char* dir) { return RunInitGuarded(K, core, dir); }
