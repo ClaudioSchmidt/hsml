@@ -26,7 +26,7 @@ __attribute__((visibility("hidden"))) void hsml_teb_prep(uint32_t id);
 
 // hsml_win_entry: reached by `jmp` from a thunk with the SysV target in r11, as
 // if the Windows caller had called the thunk. Windows stack at entry: [rsp] return
-// address, [rsp+8..0x27] shadow space, [rsp+0x28] fifth argument (rbp+0x30 below).
+// address (which is also stored in the TEB at kTebCaller: the code address of the DLL that called, see take_caller()), [rsp+8..0x27] shadow space, [rsp+0x28] fifth argument (rbp+0x30 below).
 // hsml_win_call_raw(fn, args, n): SysV callable, calls a Windows function.
 __asm__(R"(
 .text
@@ -37,6 +37,8 @@ __asm__(R"(
 hsml_win_entry:
   push rbp
   mov rbp, rsp
+  mov rax, [rbp+8]
+  mov gs:[0x1700], rax
   push rsi
   push rdi
   sub rsp, 0xa0
@@ -236,6 +238,14 @@ bool teb_ensure() {
     (void)freeAtExit;
     tls_sync_thread(t + kTebTlsArray);   // this thread's blocks, and DLL_THREAD_ATTACH for the active DLLs
     return true;
+}
+
+uint64_t take_caller() {
+    // (t_teb is this thread's own TEB, the one gs points at once teb_ensure ran; a thread without one has no caller to name)
+    if (!t_teb) return 0;
+    uint64_t c;
+    __asm__ volatile("movq %%gs:0x1700, %0\n\tmovq $0, %%gs:0x1700" : "=r"(c) : : "memory");
+    return c;
 }
 
 void set_last_error(uint32_t e) {
