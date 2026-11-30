@@ -266,13 +266,22 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
         memcpy(img.base + img.tls.indexRva, &index, sizeof index);
     }
     m.base = reinterpret_cast<uint64_t>(img.base); m.size = img.size;
-    // the DLL's files: its own mod folder (the folder above hsml/) is a root of the file calls before any of its code runs
+    // the DLL's files: its own mod folder (the folder above hsml/, taken from the path HSML was given, not from where a symlinked
+    // DLL really lies) is a root of the file calls before any of its code runs. A DLL whose real file lies outside that folder
+    // (a symlink to somewhere else) is refused: its folder would say nothing about what it may touch.
     {
-        char* rp = realpath(path, nullptr);
-        std::string dir = rp ? rp : "";
-        free(rp);
+        std::string dir = path;
         for (int up = 0; up < 2 && !dir.empty(); up++) { size_t k = dir.rfind('/'); dir.resize(k == std::string::npos ? 0 : k); }
-        m.root = dir;
+        char* rd = dir.empty() ? nullptr : realpath(dir.c_str(), nullptr);
+        char* rp = realpath(path, nullptr);
+        std::string folder = rd ? rd : "", file = rp ? rp : "";
+        free(rd); free(rp);
+        if (!folder.empty() && folder != "/" && !(file.size() > folder.size() && file.compare(0, folder.size(), folder) == 0 && file[folder.size()] == '/')) {
+            m.base = m.size = 0;
+            fail(log, logCap, reason, reasonCap, "the DLL's real file lies outside its mod folder (a symlink): not loaded");
+            return nullptr;
+        }
+        m.root = folder;
         if (!m.root.empty()) fs_add_root(m.root);
     }
     snprintf(m.path, sizeof m.path, "%s", path);

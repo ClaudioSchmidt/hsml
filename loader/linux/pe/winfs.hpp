@@ -29,4 +29,11 @@ bool fs_map(const std::string& win, std::string& out, uint32_t& err, const char*
 // that closes the window between fs_map and the open (a symlink swapped in between).
 bool fs_fd_inside(int fd);
 
+// Opens a path fs_map gave, confined: relative to a descriptor of the root that holds it, with nothing allowed to lead out
+// (openat2 RESOLVE_BENEATH|RESOLVE_NO_MAGICLINKS; where the kernel has no openat2, the components are walked with
+// openat(O_NOFOLLOW|O_DIRECTORY) and the last one is opened with O_NOFOLLOW; never a plain open). So a symlink swapped in after
+// fs_map can neither read nor create anything outside. -1 with errno: EACCES for a path that leads out (or is no longer in a
+// root), else open's own.
+int fs_open(const std::string& host, int flags, unsigned mode);
+
 }  // namespace pe
