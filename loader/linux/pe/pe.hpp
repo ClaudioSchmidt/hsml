@@ -24,6 +24,9 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
 
 // A handle Load returned (so LibSym and FreeLib send it here, not to dlsym and dlclose).
 bool IsHandle(const void* h);
+// The core turned the module down (no HsmlInit): its TLS slot is given back, so no thread-attach callback of it runs
+// again and the slot can be used again. The image stays mapped.
+void Unload(void* h);
 // "HsmlInit" gives a System V entry that runs the DLL's HsmlInit (nullptr: it has none); nothing else is looked up.
 void* Sym(void* h, const char* name);
 // The loaded DLL that holds addr: its path and base (the crash guard names <dll>+0x<offset>). Lock-free and without

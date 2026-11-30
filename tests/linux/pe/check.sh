@@ -267,6 +267,21 @@ DllMain reason 1 cnt 7" ]; then ok "tls: one thread, no thread-attach callback";
     count "load failed (DllMain returned FALSE)" 66 "tls: 66 DLLs refused by DllMain, each after its TLS slot was taken"
     hasnt "no free TLS slot" "tls: every refused load gave its slot back"
     has "zz/hsml/zz.dll: loaded through the PE loader" "tls: a DLL after them still gets a slot"
+    # a DLL the core turns down after DllMain (no HsmlInit export; HsmlInit returning 0) gives its TLS slot back: no thread-attach
+    # callback of it on the second thread, and the next TLS DLL gets the same slot
+    for v in tlsnoinit tlsinit0; do
+        rm -rf mods marker-* standin.out tls-events; dll v $v.dll v.dll; dll w hookdll.dll w.dll   # (hookdll's hooks make the second thread enter DLL code: where a live slot would run its callback)
+        STANDIN_THREAD=1; export STANDIN_THREAD; hostout; unset STANDIN_THREAD
+        if [ "$v" = tlsnoinit ]; then has "v/hsml/v.dll: no HsmlInit export: not a HSML mod (unloaded)" "$v: the core unloads it"; else has "v/hsml/v.dll: not installed (its HsmlInit returned 0" "$v: the core turns it down"; fi
+        said "[exe] thread: f_80001000 returned 20050, then 20050" "$v: the second thread ran through the other DLL's detour"
+        if [ "$(cat tls-events 2> /dev/null)" = "tls-callback reason 1 cnt 7
+DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the second thread after the core turned it down"; else no "$v: tls-events is not [callback 1, DllMain 1]: $(tr '\n' '|' < tls-events 2> /dev/null)"; fi
+        rm -rf mods marker-* standin.out tls-events
+        dll f10 $v.dll f.dll; dll zz tlsdll.dll zz.dll
+        hostout
+        has "zz/hsml/zz.dll: loaded" "$v: a good TLS DLL after it loads"
+        has "[tlsdll] tls index 0" "$v: ... and gets slot 0, the one the turned-down DLL had (the slot was given back)"
+    done
     # a crash inside a process-attach TLS callback is the DLL's refusal, like one in DllMain; the next mod loads and runs
     rm -rf mods marker-* standin.out tls-events; dll tc tlscrash.dll tc.dll; dll zz tlsdll.dll zz.dll
     hostout

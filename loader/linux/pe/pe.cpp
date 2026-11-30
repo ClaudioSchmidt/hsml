@@ -37,6 +37,7 @@ struct Module {
     uint64_t base = 0, size = 0;   // the mapping (read by the crash handler: written before g_count counts the slot)
     char path[512] = {};
     uint32_t initRva = 0;          // HsmlInit, 0: none
+    int tlsSlot = -1;              // its static TLS slot, -1: none (or given back). Inactive until the core accepts the module.
     HsmlApi winApi;                // what the DLL gets: kept, a DLL may keep the pointer
 };
 Module g_mods[kMaxModules];
@@ -152,7 +153,19 @@ int RunInit(size_t slot, const HsmlApi* core, const char* dir) {
     if (!teb_ensure()) { Say("cannot set up the fake TEB for this thread (arch_prctl)"); return 0; }
     return static_cast<int>(win_callv(reinterpret_cast<const void*>(m.base + m.initRva), &m.winApi, dir));
 }
-template <size_t K> int Entry(const HsmlApi* core, const char* dir) { return RunInit(K, core, dir); }
+// The core's verdict on the module (what its HsmlInit returned): accepted, its threads get DLL_THREAD_ATTACH from now on;
+// turned down, its TLS slot goes back and no callback of it runs again. (The image stays mapped either way, so a thread
+// that is still inside it never runs on unmapped pages.)
+int RunInitGuarded(size_t slot, const HsmlApi* core, const char* dir) {
+    int r = RunInit(slot, core, dir);
+    Module& m = g_mods[slot];
+    if (m.tlsSlot >= 0) {
+        if (static_cast<uint32_t>(r)) tls_activate(m.tlsSlot);
+        else { tls_release(m.tlsSlot); m.tlsSlot = -1; }
+    }
+    return r;
+}
+template <size_t K> int Entry(const HsmlApi* core, const char* dir) { return RunInitGuarded(K, core, dir); }
 template <size_t... K> const void* const* Entries(std::index_sequence<K...>) {
     static const void* const t[kMaxModules] = {reinterpret_cast<const void*>(&Entry<K>)...};
     return t;
@@ -270,7 +283,10 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
         if (!(static_cast<uint32_t>(r))) return refuse("DllMain returned FALSE", "");
     }
     m.initRva = initRva;
-    if (tls.slot >= 0) { tls_activate(tls.slot); tls.kept = true; }   // (threads get DLL_THREAD_ATTACH from now on)
+    // the slot stays inactive (no DLL_THREAD_ATTACH on game threads) until the core accepts the module: its HsmlInit
+    // returning non-zero activates it (RunInitGuarded); no HsmlInit or a 0 gives it back (RunInitGuarded, Unload)
+    m.tlsSlot = tls.slot;
+    tls.kept = true;
     img.Release();   // stays mapped: a DLL is never unloaded
     if (how && howCap) {
         snprintf(how, howCap, "loaded through the PE loader");
@@ -278,6 +294,13 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
         if (!wx.empty()) snprintf(how + strlen(how), howCap - strlen(how), " (section%s %s %s both writable and executable)", wx.find(',') == std::string::npos ? "" : "s", wx.c_str(), wx.find(',') == std::string::npos ? "is" : "are");
     }
     return &m;
+}
+
+void Unload(void* h) {
+    if (!IsHandle(h)) return;
+    Module* m = static_cast<Module*>(h);
+    if (m->tlsSlot >= 0) { tls_release(m->tlsSlot); m->tlsSlot = -1; }
+    // the image stays mapped (the registry names crashes in it; a thread may still be inside it): nothing else to undo
 }
 
 bool IsHandle(const void* h) {
