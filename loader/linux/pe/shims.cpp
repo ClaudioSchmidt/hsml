@@ -178,20 +178,24 @@ u64 sh_vsprintf(u64 options, char* buf, u64 count, const char* fmt, u64, const c
     memcpy(buf, s.c_str(), s.size() + 1);
     return s.size();
   }
-  bool standard = options & 2;  // _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR
-  if (count == 0) return standard ? s.size() : (u64)-1;
-  if (!buf) return (u64)-1;
+  // The options a CRT header passes: bit 0 = _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION (what _vsnprintf
+  // passes), bit 1 = _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR (vsnprintf). Behaviour as documented for
+  // _vsnprintf / vsnprintf (Microsoft Learn, "vsnprintf, _vsnprintf ...": "Behavior summary") and as Wine's
+  // ucrtbase tests pin it for all three modes (legacy bit first, as Wine's implementation tests it).
+  bool legacy = options & 1, standard = options & 2;
+  if (!buf) return count == 0 ? s.size() : (u64)-1;  // no buffer and count 0: the length needed, in every mode
+  if (count == 0) return standard && !legacy ? s.size() : (legacy && s.empty() ? 0 : (u64)-1);
   if (s.size() < count) {
     memcpy(buf, s.c_str(), s.size() + 1);
     return s.size();
   }
-  if (!standard && s.size() == count) {  // legacy, an exact fit: count characters, no NUL, and count is the result (as UCRT's _vsnprintf)
+  if (legacy) {  // _vsnprintf: count characters and no NUL (also when it fits exactly: the result is count); -1 when cut
     memcpy(buf, s.data(), count);
-    return count;
+    return s.size() == count ? count : (u64)-1;
   }
   memcpy(buf, s.data(), count - 1);
   buf[count - 1] = 0;
-  return standard ? s.size() : (u64)-1;  // legacy: -1 on truncation, always terminated
+  return standard ? s.size() : (u64)-2;  // neither bit: always terminated, and -2 when cut (the _vsprintf_s family's truncation)
 }
 
 FILE* sh_iob_func(u32 n) { return n == 0 ? stdin : n == 1 ? stdout : n == 2 ? stderr : nullptr; }
@@ -514,16 +518,19 @@ void sh_get_system_info(uint8_t* si) {
 }
 
 // ---- file mappings (named, in-process) ----
-// refs counts the handles and the views of it. The last one to go frees an unnamed mapping (its memfd with it); a named
-// one stays for sharing, as before (one per name).
-struct Mapping { int fd; u64 size; u64 refs; bool named; };
+// refs counts the handles and the views of it. The last one to go frees the mapping (its memfd with it) and, for a
+// named one, the name (a later create with it makes a new zeroed mapping, no ERROR_ALREADY_EXISTS). While any handle or
+// view is open, the name shares the same memory.
+struct Mapping { int fd; u64 size; u64 refs; std::string name; };
 struct View { u64 len; Mapping* m; };
 std::mutex g_fmu;
 std::map<std::string, Mapping*> g_named;
 std::set<void*> g_handles;       // valid file-mapping handles
 std::map<u64, View> g_views;     // view address -> length and its mapping
 void release(Mapping* m) {   // (g_fmu held)
-  if (--m->refs == 0 && !m->named) { close(m->fd); delete m; }
+  if (--m->refs != 0) return;
+  if (!m->name.empty()) g_named.erase(m->name);   // as on Windows: the name goes with the last handle and view
+  close(m->fd); delete m;
 }
 
 u64 sh_create_file_mapping(u64 hFile, void*, u32 protect, u32 hi, u32 lo, const char* name) {
@@ -547,7 +554,7 @@ u64 sh_create_file_mapping(u64 hFile, void*, u32 protect, u32 hi, u32 lo, const 
       set_last_error(ERR_NOT_ENOUGH_MEMORY);
       return 0;
     }
-    m = new Mapping{fd, size, 0, !nm.empty()};
+    m = new Mapping{fd, size, 0, nm};
     if (!nm.empty()) g_named[nm] = m;
   }
   m->refs++;
