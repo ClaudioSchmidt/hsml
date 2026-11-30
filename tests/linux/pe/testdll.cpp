@@ -25,6 +25,10 @@
 //   SHIMDLL    HsmlInit calls a representative of each shim group (KERNEL32 memory, sync, time, WriteProcessMemory and
 //              RtlLookupFunctionEntry; the UCRT string and onexit sets; bcrypt's BCryptHash) and logs each result as a
 //              "[shimdll] ..." line that check.sh compares with the contract.
+//   FILEDLL    HsmlInit works on files: reads, writes and lists "Config.INI" in its mod folder (which is config.ini on disk),
+//              CreateFile/ReadFile/WriteFile/Find*/GetFileAttributes in the A and W forms and the CRT's fopen family, tries
+//              paths that lead out of the game and mod folders (all must fail, with the Windows error), and reads what
+//              GetModuleHandleW(NULL) and the PEB hand out as the main image. Each result is a "[filedll] ..." line.
 // Every variant's DllMain writes the file MARK in the current directory (raw Linux syscalls: this DLL runs on Linux),
 // so a test can tell that process-attach ran (the file is there) or did not (it is not).
 #include "hsml.h"
@@ -118,6 +122,8 @@ __declspec(dllimport) void* MapViewOfFile(void*, unsigned, unsigned, unsigned, u
 __declspec(dllimport) int UnmapViewOfFile(void*);
 __declspec(dllimport) int CloseHandle(void*);
 __declspec(dllimport) int __stdio_common_vsprintf(u64, char*, u64, const char*, void*, char*);
+__declspec(dllimport) int __stdio_common_vfprintf(u64, void*, const char*, void*, char*);
+__declspec(dllimport) void* __acrt_iob_func(unsigned);
 __declspec(dllimport) int strncmp(const char*, const char*, u64);
 __declspec(dllimport) u64 strcspn(const char*, const char*);
 struct OnexitTable { void* first; void* last; void* end; };
@@ -131,6 +137,12 @@ static long long probe_fd() { long long fd = sc(2, reinterpret_cast<long long>("
 static int vs(u64 opts, char* buf, u64 n, const char* fmt, ...) {
     __builtin_va_list ap; __builtin_va_start(ap, fmt);
     int r = __stdio_common_vsprintf(opts, buf, n, fmt, nullptr, reinterpret_cast<char*>(ap));
+    __builtin_va_end(ap);
+    return r;
+}
+static int vf(u64 opts, void* stream, const char* fmt, ...) {
+    __builtin_va_list ap; __builtin_va_start(ap, fmt);
+    int r = __stdio_common_vfprintf(opts, stream, fmt, nullptr, reinterpret_cast<char*>(ap));
     __builtin_va_end(ap);
     return r;
 }
@@ -152,6 +164,105 @@ static char g_wbuf[16] = "AAAAAAAA";
 static u64 g_srw, g_cs[5];
 static char* hex2(char* o, unsigned v) { *o++ = "0123456789abcdef"[(v >> 4) & 15]; *o++ = "0123456789abcdef"[v & 15]; return o; }
 static char* hex8(char* o, unsigned v) { for (int i = 28; i >= 0; i -= 4) *o++ = "0123456789abcdef"[(v >> i) & 15]; return o; }
+#endif
+
+#ifdef FILEDLL
+typedef unsigned long long u64;
+typedef unsigned short u16;
+extern "C" {
+__declspec(dllimport) void* CreateFileW(const u16*, unsigned, unsigned, void*, unsigned, unsigned, void*);
+__declspec(dllimport) void* CreateFileA(const char*, unsigned, unsigned, void*, unsigned, unsigned, void*);
+__declspec(dllimport) int ReadFile(void*, void*, unsigned, unsigned*, void*);
+__declspec(dllimport) int WriteFile(void*, const void*, unsigned, unsigned*, void*);
+__declspec(dllimport) void* FindFirstFileW(const u16*, void*);
+__declspec(dllimport) void* FindFirstFileA(const char*, void*);
+__declspec(dllimport) int FindNextFileW(void*, void*);
+__declspec(dllimport) int FindNextFileA(void*, void*);
+__declspec(dllimport) int FindClose(void*);
+__declspec(dllimport) unsigned GetFileAttributesW(const u16*);
+__declspec(dllimport) unsigned GetFileAttributesA(const char*);
+__declspec(dllimport) int CloseHandle(void*);
+__declspec(dllimport) void* GetModuleHandleW(const u16*);
+struct CFile;
+__declspec(dllimport) CFile* fopen(const char*, const char*);
+__declspec(dllimport) int fclose(CFile*);
+__declspec(dllimport) u64 fread(void*, u64, u64, CFile*);
+__declspec(dllimport) char* fgets(char*, int, CFile*);
+__declspec(dllimport) int _fseeki64(CFile*, long long, int);
+__declspec(dllimport) long long _ftelli64(CFile*);
+}
+static void* const BAD = reinterpret_cast<void*>(~0ull);
+static char g_mod[512];                  // the mod folder: HsmlInit's dir
+static char g_pb[4][640];
+static u16 g_wb[4][640];
+static int g_pi;
+static const char* M(const char* rel) { char* o = g_pb[g_pi++ & 3]; char* e = put(o, g_mod); e = put(e, rel); *e = 0; return o; }
+static const u16* W(const char* s) { u16* o = g_wb[g_pi++ & 3]; u16* e = o; while (*s) *e++ = static_cast<unsigned char>(*s++); *e = 0; return o; }
+static void* opn(bool wide, const char* p, unsigned acc, unsigned disp) {
+    return wide ? CreateFileW(W(p), acc, 7, nullptr, disp, 0x80, nullptr) : CreateFileA(p, acc, 7, nullptr, disp, 0x80, nullptr);
+}
+// opens and closes: "ok", or "error <the Windows error>"
+static char* verdict(char* o, bool wide, const char* p, unsigned acc, unsigned disp) {
+    SetLastError(0);
+    void* h = opn(wide, p, acc, disp);
+    unsigned e = GetLastError();
+    if (h != BAD) { CloseHandle(h); return put(o, "ok"); }
+    o = put(o, "error "); return putn(o, e, 10);
+}
+static char* attrs(char* o, bool wide, const char* p) {
+    SetLastError(0);
+    unsigned a = wide ? GetFileAttributesW(W(p)) : GetFileAttributesA(p);
+    unsigned e = GetLastError();
+    if (a == 0xffffffffu) { o = put(o, "error "); return putn(o, e, 10); }
+    o = put(o, "0x"); return putn(o, a, 16);
+}
+// reads a whole small file; the number of bytes, or -1
+static int slurp(bool wide, const char* p, char* buf, unsigned cap) {
+    void* h = opn(wide, p, 0x80000000u, 3);
+    if (h == BAD) return -1;
+    unsigned got = 0;
+    int ok = ReadFile(h, buf, cap - 1, &got, nullptr);
+    CloseHandle(h);
+    if (!ok) return -1;
+    buf[got] = 0;
+    return static_cast<int>(got);
+}
+static bool spit(bool wide, const char* p, unsigned disp, const char* text) {
+    void* h = opn(wide, p, 0x40000000u, disp);
+    if (h == BAD) return false;
+    unsigned n = 0, len = 0; while (text[len]) len++;
+    int ok = WriteFile(h, text, len, &n, nullptr);
+    CloseHandle(h);
+    return ok && n == len;
+}
+alignas(8) static char g_fd[600];        // WIN32_FIND_DATAW (592 bytes) or WIN32_FIND_DATAA (320)
+static char* list(char* o, bool wide, const char* pat) {   // the matches of a pattern: [name size attributes], then how the listing ended
+    SetLastError(0);
+    void* h = wide ? FindFirstFileW(W(pat), g_fd) : FindFirstFileA(pat, g_fd);
+    if (h == BAD) { unsigned e = GetLastError(); o = put(o, "error "); return putn(o, e, 10); }
+    for (int n = 0; n < 50; n++) {
+        if (n) *o++ = ',';
+        *o++ = '[';
+        if (wide) { const u16* w = reinterpret_cast<const u16*>(g_fd + 44); while (*w) *o++ = static_cast<char>(*w++); }
+        else o = put(o, g_fd + 44);
+        o = put(o, " size "); o = putn(o, *reinterpret_cast<unsigned*>(g_fd + 32), 10);
+        o = put(o, " attr 0x"); o = putn(o, *reinterpret_cast<unsigned*>(g_fd), 16); *o++ = ']';
+        SetLastError(0);
+        int more = wide ? FindNextFileW(h, g_fd) : FindNextFileA(h, g_fd);
+        if (!more) { unsigned e = GetLastError(); o = put(o, " then error "); o = putn(o, e, 10); break; }
+    }
+    FindClose(h);
+    return o;
+}
+// What a path that must lead nowhere does: open to read, CREATE_ALWAYS, TRUNCATE_EXISTING, its attributes, A form then W form.
+static void refused(const HsmlApi* api, const char* label, const char* p) {
+    char b[512], *o = put(b, label); o = put(o, ": read ");
+    o = verdict(o, false, p, 0x80000000u, 3); *o++ = '/'; o = verdict(o, true, p, 0x80000000u, 3);
+    o = put(o, ", create "); o = verdict(o, false, p, 0x40000000u, 2); *o++ = '/'; o = verdict(o, true, p, 0x40000000u, 2);
+    o = put(o, ", truncate "); o = verdict(o, false, p, 0x40000000u, 5); *o++ = '/'; o = verdict(o, true, p, 0x40000000u, 5);
+    o = put(o, ", attributes "); o = attrs(o, false, p); *o++ = '/'; o = attrs(o, true, p);
+    *o = 0; api->Log("filedll", b);
+}
 #endif
 
 #ifdef TLSDLL
@@ -299,6 +410,100 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
     o = put(o, ", MenuTakesPad = "); o = putn(o, static_cast<unsigned>(api->MenuTakesPad()), 10);
     *o = 0; api->Log("apidll", b);
     return g_nextScale != 0 && g_nextOf != 0;
+#elif defined(FILEDLL)
+    char b[1024], *o, buf[64];
+    { u64 n = 0; while (dir[n] && n < 500) { g_mod[n] = dir[n]; n++; } g_mod[n] = 0; }   // (dir is the mod folder)
+    { // content: the file is config.ini on disk; the mod says Config.INI, CONFIG.ini, /config.INI
+        int r1 = slurp(false, M("\\Config.INI"), buf, 64);
+        o = put(b, "read Config.INI (config.ini on disk): "); o = putn(o, static_cast<unsigned>(r1), 10); o = put(o, " bytes ["); o = put(o, r1 > 0 ? buf : ""); o = put(o, "]");
+        bool wr = spit(true, M("\\CONFIG.ini"), 2, "new=1");
+        int r2 = slurp(true, M("/config.INI"), buf, 64);
+        o = put(o, "; CREATE_ALWAYS through CONFIG.ini "); o = put(o, wr ? "ok" : "FAILED"); o = put(o, ", read back "); o = putn(o, static_cast<unsigned>(r2), 10);
+        o = put(o, " bytes ["); o = put(o, r2 > 0 ? buf : ""); o = put(o, "]");
+        int r3 = slurp(false, "Game.CFG", buf, 64);   // (relative: the game folder)
+        o = put(o, "; relative Game.CFG: "); o = putn(o, static_cast<unsigned>(r3), 10); o = put(o, " bytes ["); o = put(o, r3 > 0 ? buf : ""); o = put(o, "]");
+        *o = 0; api->Log("filedll", b);
+    }
+    { // CREATE_NEW keeps the case it is given and refuses a second time; OPEN_ALWAYS and TRUNCATE_EXISTING on what is there
+        bool c1 = spit(false, M("\\Fresh.Cfg"), 1, "x");
+        SetLastError(0);
+        void* h = opn(false, M("\\fresh.cfg"), 0x40000000u, 1);
+        unsigned e = GetLastError();
+        if (h != BAD) CloseHandle(h);
+        SetLastError(0);
+        void* t = opn(true, M("\\FRESH.CFG"), 0x40000000u, 5);
+        unsigned et = GetLastError();
+        int rt = slurp(false, M("\\fresh.CFG"), buf, 64);
+        if (t != BAD) CloseHandle(t);
+        SetLastError(0);
+        void* t2 = opn(false, M("\\absent.cfg"), 0x40000000u, 5);
+        unsigned et2 = GetLastError();
+        if (t2 != BAD) CloseHandle(t2);
+        o = put(b, "CREATE_NEW Fresh.Cfg "); o = put(o, c1 ? "ok" : "FAILED"); o = put(o, ", again as fresh.cfg: "); o = put(o, h == BAD ? "refused" : "OPENED");
+        o = put(o, " error "); o = putn(o, e, 10); o = put(o, "; TRUNCATE_EXISTING of it: "); o = put(o, t != BAD ? "ok" : "FAILED"); o = put(o, " error "); o = putn(o, et, 10);
+        o = put(o, ", then it holds "); o = putn(o, static_cast<unsigned>(rt), 10); o = put(o, " bytes; TRUNCATE_EXISTING of a missing file: "); o = put(o, t2 == BAD ? "refused" : "OPENED");
+        o = put(o, " error "); o = putn(o, et2, 10);
+        *o = 0; api->Log("filedll", b);
+    }
+    { // attributes
+        o = put(b, "attributes: file A "); o = attrs(o, false, M("\\CONFIG.INI")); o = put(o, ", file W "); o = attrs(o, true, M("\\Config.ini"));
+        o = put(o, ", mod folder "); o = attrs(o, false, g_mod); o = put(o, ", hsml folder W "); o = attrs(o, true, M("\\HSML"));
+        o = put(o, ", missing "); o = attrs(o, false, M("\\nothing.ini")); o = put(o, ", missing folder "); o = attrs(o, true, M("\\nothing\\x.ini"));
+        *o = 0; api->Log("filedll", b);
+    }
+    { // listing
+        o = put(b, "list *.INI A: "); o = list(o, false, M("\\*.INI"));
+        o = put(o, "; list fresh.* W: "); o = list(o, true, M("\\fresh.*"));
+        o = put(o, "; list nothing* A: "); o = list(o, false, M("\\nothing*"));
+        o = put(o, "; list in a missing folder W: "); o = list(o, true, M("\\nothing\\*"));
+        *o = 0; api->Log("filedll", b);
+    }
+    { // the CRT
+        CFile* f = fopen(M("/Config.INI"), "rb");
+        char line[32]; line[0] = 0;
+        long long end = -1, pos = -1;
+        if (f) { if (fgets(line, 32, f)) {} pos = _ftelli64(f); _fseeki64(f, 0, 2); end = _ftelli64(f); fclose(f); }
+        o = put(b, "fopen Config.INI: "); o = put(o, f ? "ok" : "NULL"); o = put(o, " fgets [");  o = put(o, line); o = put(o, "] after "); o = putn(o, static_cast<unsigned long long>(pos), 10);
+        o = put(o, " bytes, seek end tells "); o = putn(o, static_cast<unsigned long long>(end), 10);
+        o = put(o, "; fopen /etc/passwd "); o = put(o, fopen("/etc/passwd", "r") ? "OPENED" : "NULL");
+        o = put(o, ", ..\\..\\x for writing "); o = put(o, fopen(M("\\..\\..\\x"), "w") ? "OPENED" : "NULL");
+        o = put(o, ", the symlink out for reading "); o = put(o, fopen(M("\\evil.txt"), "r") ? "OPENED" : "NULL");
+        o = put(o, ", a mode of \"zz\" "); o = put(o, fopen(M("\\Config.INI"), "zz") ? "OPENED" : "NULL");
+        *o = 0; api->Log("filedll", b);
+    }
+    refused(api, "dotdot", M("\\..\\..\\x"));
+    refused(api, "game folder's parent", "..\\x");
+    refused(api, "absolute", "/etc/passwd");
+    refused(api, "drive", "C:\\Windows\\x");
+    refused(api, "device", "\\\\?\\C:\\x");
+    refused(api, "unc", "\\\\server\\share\\x");
+    refused(api, "symlink file", M("\\evil.txt"));
+    refused(api, "symlink folder", M("\\outdir\\secret.txt"));
+    refused(api, "through symlink", M("\\outdir\\new.txt"));
+    refused(api, "tmp", "/tmp/hsml-pe-test-never");
+    refused(api, "dotdot beyond root", M("\\..\\..\\..\\..\\..\\..\\..\\..\\etc\\passwd"));
+    refused(api, "name", M("\\a:b"));
+    { // listing outside
+        o = put(b, "list outside: symlink folder "); o = list(o, false, M("\\outdir\\*")); o = put(o, ", /etc W "); o = list(o, true, "/etc/*");
+        o = put(o, ", drive A "); o = list(o, false, "C:\\*"); o = put(o, ", dotdot W "); o = list(o, true, M("\\..\\..\\*"));
+        *o = 0; api->Log("filedll", b);
+    }
+    { // the stand-in main image
+        const unsigned char* h = static_cast<const unsigned char*>(GetModuleHandleW(nullptr));
+        unsigned lf = h ? *reinterpret_cast<const unsigned*>(h + 0x3c) : 0;
+        bool mz = h && h[0] == 'M' && h[1] == 'Z';
+        bool pe = h && lf && lf < 0x400 && h[lf] == 'P' && h[lf + 1] == 'E' && h[lf + 2] == 0 && h[lf + 3] == 0;
+        unsigned stamp = pe ? *reinterpret_cast<const unsigned*>(h + lf + 8) : 99;
+        unsigned nsec = pe ? *reinterpret_cast<const unsigned short*>(h + lf + 6) : 99;
+        u64 peb; asm volatile("movq %%gs:0x60,%0" : "=r"(peb));
+        u64 img = *reinterpret_cast<const u64*>(peb + 0x10);
+        o = put(b, "GetModuleHandleW(NULL): MZ "); o = put(o, mz ? "yes" : "NO"); o = put(o, ", e_lfanew 0x"); o = putn(o, lf, 16);
+        o = put(o, ", PE signature "); o = put(o, pe ? "yes" : "NO"); o = put(o, ", TimeDateStamp "); o = putn(o, stamp, 10);
+        o = put(o, ", sections "); o = putn(o, nsec, 10); o = put(o, ", not this DLL: "); o = put(o, h && h != static_cast<const void*>(&__ImageBase) ? "yes" : "NO");
+        o = put(o, ", PEB ImageBaseAddress is it: "); o = put(o, img == reinterpret_cast<u64>(h) ? "yes" : "NO");
+        *o = 0; api->Log("filedll", b);
+    }
+    return 1;
 #elif defined(SHIMDLL)
     char b[512], *o;
     { // BCryptHash: SHA-256 of "abc" (pseudo handle 0x41), the FIPS 180-4 test vector, and of nothing
@@ -466,6 +671,7 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         lim = rl; lim.cur = vm_bytes() + (40ull << 20);
         if (lim.cur < rl.cur) sc(160, 9, reinterpret_cast<long long>(&lim), 0, 0);
         int big = vs(2, small, 16, g_bigfmt, 1);
+        int bigf = vf(2, __acrt_iob_func(1), g_bigfmt, 1);   // (the same squeeze through a stream: the exception must be caught in the shim)
         sc(160, 9, reinterpret_cast<long long>(&rl), 0, 0);
         o = put(b, "printf: legacy exact fit returns "); o = putn(o, static_cast<unsigned>(r1), 10); o = put(o, exact ? ", no NUL written" : ", WRONG bytes");
         o = put(o, "; legacy truncation "); o = put(o, r2 == -1 ? "-1" : "NOT -1"); o = put(o, cut ? ", count characters and no NUL" : ", WRONG bytes");
@@ -476,7 +682,8 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = putn(o, static_cast<unsigned>(z3), 10); o = put(o, " "); o = put(o, z4 == -1 ? "-1" : "NOT -1"); o = put(o, untouched ? ", untouched" : ", WRITTEN");
         o = put(o, "; caps "); o = putn(o, static_cast<unsigned>(w1), 10); *o++ = ' '; o = putn(o, static_cast<unsigned>(w2), 10); *o++ = ' ';
         o = putn(o, static_cast<unsigned>(w3), 10); *o++ = ' '; o = putn(o, static_cast<unsigned>(w4), 10); *o++ = ' '; o = putn(o, static_cast<unsigned>(w5), 10);
-        o = put(o, "; out of memory returns "); o = put(o, big == -1 ? "-1" : "NOT -1"); *o = 0; api->Log("shimdll", b);
+        o = put(o, "; out of memory returns "); o = put(o, big == -1 ? "-1" : "NOT -1");
+        o = put(o, "; vfprintf out of memory returns "); o = put(o, bigf == -1 ? "-1" : "NOT -1"); *o = 0; api->Log("shimdll", b);
     }
     { // time
         u64 t0 = GetTickCount64();

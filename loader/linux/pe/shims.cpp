@@ -1,8 +1,8 @@
 // HSML core, Linux: the import table (shims.hpp). The Windows functions the surveyed DLL mods import, as SysV functions
 // behind Win64 thunks: the UCRT sets (memory, strings, printf, the onexit table), KERNEL32 (sync, TLS, memory, file
 // mappings, time, WriteProcessMemory into this process, last error) and bcrypt's BCryptHash (SHA-256 only). The names of
-// the DLLs are matched case-insensitively and the UCRT's "api-ms-win-crt-*" sets as one family. There are no file calls
-// yet. Each function keeps the Windows contract the mods rely on (return values, SetLastError); an import that is not in
+// the DLLs are matched case-insensitively and the UCRT's "api-ms-win-crt-*" sets as one family. The file calls (CRT stdio,
+// CreateFile, ReadFile, the Find calls, attributes) are in files.cpp, confined to the game and mod folders. Each function keeps the Windows contract the mods rely on (return values, SetLastError); an import that is not in
 // the table refuses the DLL by name (pe.cpp).
 #include "shims.hpp"
 
@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include "files.hpp"
 #include "funcsyms.hpp"
 #include "sha256.hpp"
 #include "winabi.hpp"
@@ -596,6 +597,7 @@ u32 sh_unmap_view(u64 addr) {
 
 u32 sh_close_handle(void* h) {
   teb_ensure();
+  { u32 ok; if (file_close_handle(h, ok)) return ok; }   // a file of files.cpp
   std::lock_guard<std::mutex> g(g_fmu);
   auto it = g_handles.find(h);
   if (it == g_handles.end()) { set_last_error(ERR_INVALID_HANDLE); return 0; }
@@ -808,6 +810,12 @@ Entry g_table[] = {
     E(CRT, "_register_onexit_function", &sh_register_onexit_function),
     E(CRT, "_execute_onexit_table", &sh_execute_onexit_table),
     E(CRT, "_exit", &sh_exit),
+    E(CRT, "fopen", &sh_fopen),
+    E(CRT, "_fseeki64", &sh_fseeki64),
+    E(CRT, "_ftelli64", &sh_ftelli64),
+    E(CRT, "fclose", &sh_fclose),
+    E(CRT, "fread", static_cast<size_t (*)(void*, size_t, size_t, FILE*)>(&fread)),
+    E(CRT, "fgets", static_cast<char* (*)(char*, int, FILE*)>(&fgets)),
     E(CRT, "strlen", static_cast<size_t (*)(const char*)>(&strlen)),
     E(CRT, "_stricmp", &sh_stricmp),
     E(CRT, "abort", &sh_abort),
@@ -842,6 +850,17 @@ Entry g_table[] = {
     E(K32, "MapViewOfFile", &sh_map_view),
     E(K32, "UnmapViewOfFile", &sh_unmap_view),
     E(K32, "CloseHandle", &sh_close_handle),
+    E(K32, "CreateFileW", &sh_create_file_w),
+    E(K32, "CreateFileA", &sh_create_file_a),
+    E(K32, "ReadFile", &sh_read_file),
+    E(K32, "WriteFile", &sh_write_file),
+    E(K32, "FindFirstFileW", &sh_find_first_file_w),
+    E(K32, "FindFirstFileA", &sh_find_first_file_a),
+    E(K32, "FindNextFileW", &sh_find_next_file_w),
+    E(K32, "FindNextFileA", &sh_find_next_file_a),
+    E(K32, "FindClose", &sh_find_close),
+    E(K32, "GetFileAttributesW", &sh_get_file_attributes_w),
+    E(K32, "GetFileAttributesA", &sh_get_file_attributes_a),
     E(K32, "Sleep", &sh_sleep),
     E(K32, "GetCurrentProcess", &sh_get_current_process),
     E(K32, "GetCurrentProcessId", &sh_get_current_process_id),

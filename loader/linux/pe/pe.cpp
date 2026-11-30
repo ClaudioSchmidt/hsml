@@ -14,7 +14,9 @@
 #include <link.h>
 
 #include <atomic>
+#include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -26,6 +28,7 @@
 #include "image.hpp"
 #include "shims.hpp"
 #include "tls.hpp"
+#include "winfs.hpp"
 #include "winabi.hpp"
 
 namespace pe {
@@ -39,6 +42,7 @@ struct Module {
     uint32_t initRva = 0;          // HsmlInit, 0: none
     int tlsSlot = -1;              // its static TLS slot, -1: none (or given back). Inactive until the core accepts the module.
     HsmlApi winApi;                // what the DLL gets: kept, a DLL may keep the pointer
+    std::string root;              // its mod folder (<folder>/hsml/<x>.dll): a root of the file calls while the DLL is loaded, empty: none
 };
 Module g_mods[kMaxModules];
 std::atomic<size_t> g_count{0};
@@ -259,6 +263,15 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
         memcpy(img.base + img.tls.indexRva, &index, sizeof index);
     }
     m.base = reinterpret_cast<uint64_t>(img.base); m.size = img.size;
+    // the DLL's files: its own mod folder (the folder above hsml/) is a root of the file calls before any of its code runs
+    {
+        char* rp = realpath(path, nullptr);
+        std::string dir = rp ? rp : "";
+        free(rp);
+        for (int up = 0; up < 2 && !dir.empty(); up++) { size_t k = dir.rfind('/'); dir.resize(k == std::string::npos ? 0 : k); }
+        m.root = dir;
+        if (!m.root.empty()) fs_add_root(m.root);
+    }
     snprintf(m.path, sizeof m.path, "%s", path);
     // registered before DllMain runs (it may be the code that faults: the crash handler names <dll>+0x<offset> from
     // the registry); a refusal takes it back out
@@ -266,6 +279,7 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
     auto refuse = [&](const std::string& why, const std::string& player) {
         g_count.store(slot, std::memory_order_release);
         m.base = m.size = 0;
+        if (!m.root.empty()) { fs_remove_root(m.root); m.root.clear(); }
         fail(log, logCap, reason, reasonCap, why);
         if (!player.empty()) snprintf(reason, reasonCap, "%s", player.c_str());
         return nullptr;   // (the image unmaps with img: no code of it runs again)
@@ -300,6 +314,7 @@ void Unload(void* h) {
     if (!IsHandle(h)) return;
     Module* m = static_cast<Module*>(h);
     if (m->tlsSlot >= 0) { tls_release(m->tlsSlot); m->tlsSlot = -1; }
+    if (!m->root.empty()) { fs_remove_root(m->root); m->root.clear(); }   // (a DLL that is given back has no files)
     // the image stays mapped (the registry names crashes in it; a thread may still be inside it): nothing else to undo
 }
 
