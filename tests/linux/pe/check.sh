@@ -329,14 +329,23 @@ DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the sec
     # (fix round 1: a FIFO, a longer file for fopen "w", files the test core swaps for symlinks, and three other mods whose folders load
     # before fl: one stays loaded, one is refused by its DllMain, one is turned down by its HsmlInit, one has no HsmlInit and is unloaded)
     mkfifo mods/fl/pipe; printf '0123456789' > mods/fl/trunc.txt
-    mkdir mods/fl/sw; for k in a b c d; do printf 'SWAPME' > mods/fl/sw/swap-$k.txt; done
+    mkdir mods/fl/sw; for k in a b c d; do printf 'SWAPME' > mods/fl/sw/swap-$k.txt; done   # (swapnew-a/b are not there: the swapped open would create them)
     dll 00ld good.dll good.dll; dll 01dm dmfalse.dll dm.dll; dll 02ti tlsinit0.dll ti.dll; dll 03ni noinit.dll ni.dll
+    # (fix round 2: a mod whose DLL is a symlink to a file outside its folder is not loaded; its root would have been the folder
+    # above the real file, which could be anywhere; the DLL is another copy of the file calls one: it must not run at all)
+    mkdir -p outdll mods/04sl/hsml; cp dll/filedll.dll outdll/sl.dll; ln -s "$PWD/outdll/sl.dll" mods/04sl/hsml/sl.dll
     for k in 00ld 01dm 02ti 03ni; do printf "secret of $k" > mods/$k/secret.cfg; done
     # (the host runs with a raised descriptor limit, so that the 1025th handle fails for our cap and not for EMFILE; stdin holds data
     # the DLL must not be able to read; timeout: a FIFO that is waited for must fail the run, not hang it; the hooks are the test core's)
-    [ "$(ulimit -n)" = unlimited ] || [ "$(ulimit -n)" -ge 4096 ] || ulimit -n 4096 2> /dev/null || no "files: could not raise the descriptor limit"
-    printf 'stdin-data\n' | HSML_PE_TEST_SWAP_TARGET="$PWD/outside-secret" HSML_PE_TEST_FIND_BUDGET=5 HSML_PE_TEST_CLOSE_IN_READ=1 \
-        LD_PRELOAD=./hsml/libhsml_preload.so timeout 60 ./bin/standin > standin.out; [ $? -ne 124 ] && ok "files: the run ended by itself (no FIFO was waited for)" || no "files: the run hit the 60 s timeout"
+    # (the limit is raised in a subshell, for this one run only)
+    ( [ "$(ulimit -n)" = unlimited ] || [ "$(ulimit -n)" -ge 4096 ] || ulimit -n 4096 2> /dev/null || exit 97
+      printf 'stdin-data\n' | HSML_PE_TEST_SWAP_TARGET="$PWD/outside-secret" HSML_PE_TEST_FIND_BUDGET=5 HSML_PE_TEST_CLOSE_IN_READ=1 \
+          LD_PRELOAD=./hsml/libhsml_preload.so timeout 60 ./bin/standin > standin.out )
+    rc=$?
+    [ $rc -ne 97 ] || no "files: could not raise the descriptor limit"
+    [ $rc -ne 124 ] && ok "files: the run ended by itself (no FIFO was waited for)" || no "files: the run hit the 60 s timeout"
+    has "04sl/hsml/sl.dll: load failed (the DLL's real file lies outside its mod folder (a symlink): not loaded)" "files: a symlinked DLL whose file lies outside its mod folder is refused at load"
+    [ "$(grep -c '\[filedll\] handles:' hsml.log)" = 1 ] && ok "files: the symlinked DLL did not run (one DLL logged the file calls, so no folder above the real file was a root)" || no "files: the file-call log lines are not from one DLL only"
     has "fl/hsml/fl.dll: loaded through the PE loader" "files: the DLL with the file calls loads"
     here marker-file "files: its DllMain ran"
     has "[filedll] read Config.INI (config.ini on disk): 3 bytes [old]; CREATE_ALWAYS through CONFIG.ini ok, read back 5 bytes [new=1]; relative Game.CFG: 4 bytes [game]" "files: Config.INI, CONFIG.ini and /config.INI are the one config.ini on disk (read, rewrite, read back), a relative path is the game folder's, game.cfg as Game.CFG"
@@ -364,8 +373,10 @@ DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the sec
     has "[filedll] lone surrogate: read refused error 123, attributes refused error 123" "files: a name with a lone surrogate is ERROR_INVALID_NAME 123"
     has "[filedll] fopen w over 10 bytes: ok, fclose 0, then it holds 0 bytes" "files: fopen \"w\" over a longer file leaves it empty"
     [ -f mods/fl/trunc.txt ] && [ ! -s mods/fl/trunc.txt ] && ok "files: trunc.txt is empty on disk" || no "files: trunc.txt holds $(wc -c < mods/fl/trunc.txt) bytes"
-    has "[filedll] swapped after the check: read A error 5, create W error 5, fopen r NULL, fopen w NULL" "files: a file swapped for a symlink out after the path check and before open() is refused when the opened descriptor is checked"
-    for k in a b c d; do [ -L mods/fl/sw/swap-$k.txt ] && ok "files: swap-$k.txt was swapped for a symlink (the hook ran)" || no "files: swap-$k.txt was not swapped (the test hook did not run)"; done
+    has "[filedll] swapped after the check: read A error 5, create W error 5, fopen r NULL, fopen w NULL, create OPEN_ALWAYS error 5, fopen w new NULL" "files: a file swapped for a symlink out after the path check and before open() is refused, for reading, truncating and creating"
+    [ ! -e outside-secret.created ] && ok "files: the swapped opens that create (OPEN_ALWAYS, fopen w) made nothing outside the folders" || no "files: outside-secret.created exists: a file was created outside"
+    for k in a b c d new-a new-b; do [ -L mods/fl/sw/swap$( [ ${#k} = 1 ] && echo -$k || echo $k).txt ] && ok "files: swap-$k.txt was swapped for a symlink (the hook ran)" || no "files: swap-$k.txt was not swapped (the test hook did not run)"; done
+    has "[filedll] streams: opened 1024 then NULL, closed 1024, then one more ok" "files: the CRT's streams count against the same cap of 1024: the next fopen is NULL, fclose gives the slots back"
     has "[filedll] find budget: 1st ok, 2nd ok, 3rd refused error 8, after FindClose of the 1st (1): ok error 0" "files: the open Find handles together may hold only so many entries (ERROR_NOT_ENOUGH_MEMORY 8); closing one frees its share"
     has "[filedll] close during ReadFile: read 1 error 0 got 5 [new=1]; read after: 0 error 6 got 0; CloseHandle after: 0 error 6" "files: CloseHandle during a ReadFile does not pull the file from under it (the read finishes), and the handle is gone after"
     [ "$(cat mods/fl/config.ini)" = "new=1" ] && ok "files: config.ini on disk holds what the DLL wrote" || no "files: config.ini on disk is \"$(cat mods/fl/config.ini)\""

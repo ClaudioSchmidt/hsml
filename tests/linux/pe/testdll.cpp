@@ -533,6 +533,16 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(o, ", then one more "); o = put(o, again != BAD ? "ok" : "FAILED"); if (again != BAD) CloseHandle(again);
         *o = 0; api->Log("filedll", b);
     }
+    { // the same cap holds for the CRT's streams: 1024 fopen, the next is NULL, fclose gives a slot back
+        static CFile* fsx[1100];
+        unsigned n = 0;
+        for (; n < 1100; n++) { fsx[n] = fopen(M("\\Config.INI"), "rb"); if (!fsx[n]) break; }
+        unsigned closed = 0; for (unsigned i = 0; i < n; i++) closed += fclose(fsx[i]) == 0 ? 1 : 0;
+        CFile* again = fopen(M("\\Config.INI"), "rb");
+        o = put(b, "streams: opened "); o = putn(o, n, 10); o = put(o, " then NULL, closed "); o = putn(o, closed, 10);
+        o = put(o, ", then one more "); o = put(o, again ? "ok" : "FAILED"); if (again) fclose(again);
+        *o = 0; api->Log("filedll", b);
+    }
     { // a symlink in a listing is the link itself: reparse-point attribute, size 0, not what it points at
         o = put(b, "list symlinks: "); o = list(o, false, M("\\evil.*")); o = put(o, "; "); o = list(o, true, M("\\outdir*"));
         *o = 0; api->Log("filedll", b);
@@ -584,6 +594,8 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(o, ", create W "); o = verdict(o, true, M("\\sw\\swap-b.txt"), 0x40000000u, 2);
         o = put(o, ", fopen r "); o = put(o, fopen(M("\\sw\\swap-c.txt"), "r") ? "OPENED" : "NULL");
         o = put(o, ", fopen w "); o = put(o, fopen(M("\\sw\\swap-d.txt"), "w") ? "OPENED" : "NULL");
+        o = put(o, ", create OPEN_ALWAYS "); o = verdict(o, true, M("\\sw\\swapnew-a.txt"), 0x40000000u, 4);
+        o = put(o, ", fopen w new "); o = put(o, fopen(M("\\sw\\swapnew-b.txt"), "w") ? "OPENED" : "NULL");
         *o = 0; api->Log("filedll", b);
     }
     { // the Find handles together may hold only so many entries (the test core lowers the limit to 5; each *.txt listing holds 2)

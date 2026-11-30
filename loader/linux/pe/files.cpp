@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -47,8 +48,10 @@ void test_before_open(const std::string& host) {
   const char* t = getenv("HSML_PE_TEST_SWAP_TARGET");
   size_t k = host.rfind('/');
   if (!t || k == std::string::npos || host.compare(k + 1, 4, "swap") != 0) return;
+  // swapnew*: the link dangles (a file that is not there yet), so an open that creates would create it out there
+  std::string to = host.compare(k + 1, 7, "swapnew") == 0 ? std::string(t) + ".created" : std::string(t);
   unlink(host.c_str());
-  if (symlink(t, host.c_str()) != 0) {}
+  if (symlink(to.c_str(), host.c_str()) != 0) {}
 }
 size_t find_budget() { const char* e = getenv("HSML_PE_TEST_FIND_BUDGET"); return e ? (size_t)strtoul(e, nullptr, 10) : kMaxFoundTotal; }
 bool test_close_in_read(u32 n) { return n == 99 && getenv("HSML_PE_TEST_CLOSE_IN_READ"); }
@@ -131,12 +134,14 @@ struct Obj {
 typedef std::shared_ptr<Obj> ObjP;
 std::mutex g_mu;
 std::map<u64, ObjP> g_objs;
+std::set<FILE*> g_streams;     // the CRT streams fopen gave out: they count against the same cap as the handles (a mod that leaks
+                               // them would otherwise use up the game's descriptors)
 u64 g_nextHandle = 0x1000;     // (a heap pointer is never this small: no clash with the file mapping handles)
 
 // Takes the object in (it is dropped, and its descriptor closed, when no handle is made); 0 with the error set.
 u64 new_handle(const ObjP& o) {
   std::lock_guard<std::mutex> g(g_mu);
-  if (g_objs.size() >= kMaxHandles) { set_last_error(ERR_TOO_MANY_OPEN); return 0; }
+  if (g_objs.size() + g_streams.size() >= kMaxHandles) { set_last_error(ERR_TOO_MANY_OPEN); return 0; }
   if (o->find) {
     if (g_findEntries.load() + o->list.size() > find_budget()) { set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
     o->counted = o->list.size();
@@ -237,7 +242,7 @@ u64 create_file(const char* api, const std::string& win, u32 access, u32 disp, u
   else if (disp == 2 || disp == 4) of |= O_CREAT;
   // (never O_TRUNC in open(): the descriptor is checked first, and only then is a file cut)
   test_before_open(host);
-  int fd = open(host.c_str(), of, 0644);
+  int fd = fs_open(host, of, 0644);   // (confined: a symlink swapped in after the mapping cannot lead out, not even to create a file)
   if (fd < 0) { set_last_error(win_error_of(errno, host)); return kInvalidHandle; }
   if (!fs_fd_inside(fd)) {   // a symlink swapped in between the mapping and the open
     close(fd);
@@ -369,6 +374,7 @@ FILE* sh_fopen(const char* path, const char* mode) {
     if (*m == '+') plus = true;
     else if (*m != 'b' && *m != 't') { errno = EINVAL; return nullptr; }
   }
+  { std::lock_guard<std::mutex> g(g_mu); if (g_objs.size() + g_streams.size() >= kMaxHandles) { errno = EMFILE; return nullptr; } }
   std::string host, win(path, strnlen(path, kMaxWide + 1));
   uint32_t err = 0; const char* why = "";
   if (win.size() > kMaxWide) { errno = ENAMETOOLONG; return nullptr; }
@@ -381,7 +387,7 @@ FILE* sh_fopen(const char* path, const char* mode) {
   if (first == 'w') of |= O_CREAT;
   if (first == 'a') of |= O_CREAT | O_APPEND;
   test_before_open(host);
-  int fd = open(host.c_str(), of, 0644);   // (O_NONBLOCK: a FIFO is not waited for; it is refused below as not a regular file)
+  int fd = fs_open(host, of, 0644);   // (confined, see fs_open; O_NONBLOCK: a FIFO is not waited for; it is refused below as not a regular file)
   if (fd < 0) return nullptr;   // (errno from open)
   if (!fs_fd_inside(fd)) { close(fd); say_refusal("fopen", win, "the opened file is outside the game and mod folders"); errno = EACCES; return nullptr; }
   struct stat st;
@@ -389,12 +395,18 @@ FILE* sh_fopen(const char* path, const char* mode) {
   { int fl = fcntl(fd, F_GETFL); if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
   if (first == 'w' && ftruncate(fd, 0) != 0) { int e = errno; close(fd); errno = e; return nullptr; }
   FILE* f = fdopen(fd, first == 'r' ? (plus ? "r+" : "r") : first == 'w' ? (plus ? "w+" : "w") : (plus ? "a+" : "a"));
-  if (!f) { int e = errno; close(fd); errno = e; }
+  if (!f) { int e = errno; close(fd); errno = e; return nullptr; }
+  { // (the check above and this insert are not one step: a thread that raced past it is turned back here)
+    std::lock_guard<std::mutex> g(g_mu);
+    if (g_objs.size() + g_streams.size() >= kMaxHandles) { fclose(f); errno = EMFILE; return nullptr; }
+    g_streams.insert(f);
+  }
   return f;
 }
 // (a mod must not close the host's own stdin, stdout or stderr, which __acrt_iob_func hands out)
 int sh_fclose(FILE* f) {
   if (!f || f == stdin || f == stdout || f == stderr) { errno = EBADF; return -1; }
+  { std::lock_guard<std::mutex> g(g_mu); g_streams.erase(f); }   // (before fclose: the address may be handed out again at once)
   return fclose(f);
 }
 // (nor may it read the host's own streams)

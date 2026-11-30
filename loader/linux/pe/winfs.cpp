@@ -3,10 +3,13 @@
 
 #include <dirent.h>
 #include <limits.h>
+#include <fcntl.h>
 #include <strings.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -153,6 +156,66 @@ bool fs_fd_inside(int fd) {
     p.resize(p.size() - (sizeof kDeleted - 1));
   for (auto& r : roots_now()) if (inside(p, r)) return true;
   return false;
+}
+
+namespace {
+struct OpenHow { uint64_t flags, mode, resolve; };
+constexpr uint64_t kResolveNoMagicLinks = 0x02, kResolveBeneath = 0x08;
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#ifdef HSML_PE_TEST
+bool no_openat2() { return getenv("HSML_PE_TEST_NO_OPENAT2") != nullptr; }   // test core only: forces the fallback walk
+#else
+inline bool no_openat2() { return false; }
+#endif
+
+int open_walk(int rootfd, const std::string& rel, int flags, unsigned mode) {
+  std::vector<std::string> comps;
+  for (size_t i = 0; i <= rel.size();) {
+    size_t j = rel.find('/', i);
+    if (j == std::string::npos) j = rel.size();
+    std::string c = rel.substr(i, j - i);
+    if (c == "..") { errno = EACCES; return -1; }
+    if (!c.empty() && c != ".") comps.push_back(c);
+    i = j + 1;
+  }
+  if (comps.empty()) return openat(rootfd, ".", flags & ~(O_CREAT | O_EXCL), mode);
+  int cur = dup(rootfd);
+  if (cur < 0) return -1;
+  for (size_t i = 0; i + 1 < comps.size(); i++) {
+    int nx = openat(cur, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int e = errno;
+    close(cur);
+    if (nx < 0) { errno = e == ELOOP ? EACCES : e; return -1; }
+    cur = nx;
+  }
+  int fd = openat(cur, comps.back().c_str(), flags | O_NOFOLLOW, mode);
+  int e = errno;
+  close(cur);
+  if (fd < 0) errno = e == ELOOP ? EACCES : e;
+  return fd;
+}
+}  // namespace
+
+int fs_open(const std::string& host, int flags, unsigned mode) {
+  std::string rel, root;
+  for (auto& r : roots_now())
+    if (inside(host, r) && r.size() >= root.size()) { root = r; rel = host.size() > r.size() ? host.substr(r.size() + 1) : "."; }
+  if (root.empty()) { errno = EACCES; return -1; }
+  int rootfd = open(root.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (rootfd < 0) return -1;
+  int fd = -1;
+  if (!no_openat2()) {
+    OpenHow how = {(uint64_t)(unsigned)flags, (flags & O_CREAT) ? mode : 0, kResolveBeneath | kResolveNoMagicLinks};
+    fd = (int)syscall(SYS_openat2, rootfd, rel.c_str(), &how, sizeof how);
+    if (fd < 0 && (errno == EXDEV || errno == ELOOP)) errno = EACCES;   // it led out
+  }
+  if (fd < 0 && (no_openat2() || errno == ENOSYS)) fd = open_walk(rootfd, rel, flags, mode);
+  int e = errno;
+  close(rootfd);
+  if (fd < 0) errno = e;
+  return fd;
 }
 
 }  // namespace pe
