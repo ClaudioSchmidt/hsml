@@ -1,4 +1,4 @@
-HSML 2.1.2 - mod loader (PC) and shared Mod Menu (PC and Switch emulator) for Ocarina of Time (Switch 2), game 1.1.1
+HSML 2.1.3 - mod loader (PC) and shared Mod Menu (PC and Switch emulator) for Ocarina of Time (Switch 2), game 1.1.1
 PC ports: Hookshot, Longshot, Triforce, ReLink (Windows; Linux has its own zip). Switch: tested in the emulators
 Fritchii v6.5 and Lichii build-410 only.
 Install the zip of your platform once; mods that need HSML say so.
@@ -25,8 +25,9 @@ R / L, Page Down / Up ...... next / previous mod
 A or double click .......... the mod's settings
 B or Esc ................... back
 Minus or F2 ................ mod list at the side or in the top line
-Title bar arrow / X (PC) ... fold the menu to its bar / close it
-Touch (Switch) ............. works the menu; drag its right or bottom edge to resize
+Title bar arrow (PC) ....... fold the menu to its bar
+Title bar X ................ close the menu
+Touch (Switch) ............. works the menu; drag its title bar to move it, its right or bottom edge to resize
 Log: HSML Settings > Show log. A mod that did not load has a red cross; its info says why.
 Turn a mod off (PC): untick Enabled in its info, or rename its folder to start with _
 
@@ -34,4 +35,4 @@ LINKS
 Page:   https://gamebanana.com/mods/741559
 Source: https://github.com/ClaudioSchmidt/hsml (MIT-0, see LICENSE; SDK and example mods for authors)
 Switch module: built with exlaunch (https://github.com/shadowninja108/exlaunch, commit f9f4b0d; GPL-2.0, see
-  LICENSE-exlaunch-GPL-2.0.txt). Its full source: https://github.com/ClaudioSchmidt/hsml, tag v2.1.2 (switch/host/).
+  LICENSE-exlaunch-GPL-2.0.txt). Its full source: https://github.com/ClaudioSchmidt/hsml, tag v2.1.3 (switch/host/).

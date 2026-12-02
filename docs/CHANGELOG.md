@@ -3,6 +3,14 @@
 Newest first. Spec tests (T1 to T21) are those of the HSML 2.1 spec; "Triforce" and "fritchii v6.1" are where a test
 ran.
 
+## 2.1.3
+
+- Switch: the Mod Menu has the PC menu's title bar (name and version, X closes the menu) and is moved by dragging
+  it (touch). It had none: the panel was drawn with `NoTitleBar` and placed by the host at a fixed spot (left,
+  centred in height). Resizing by the right or bottom edge stays; the panel now keeps its top left while resized.
+  The place is kept until the game closes, not saved (as the PC window's). No fold arrow on Switch.
+- Windows and Linux unchanged.
+
 ## 2.1.2
 
 - Fixed (Windows): the Mod Menu did not open with NVIDIA Streamline (Triforce v0.8.5.1 with DLSS frame generation).

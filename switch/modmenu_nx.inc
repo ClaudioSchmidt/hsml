@@ -44,6 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "imgui.h"
+#include "imgui_internal.h"   // (the menu window's title bar height)
 #include "hsml_nx.h"
 #include "nx_fs.hpp"
 #include "menu.hpp"
@@ -267,6 +268,19 @@ u32 g_nxLut[3][256];                                       // display byte -> R1
 bool g_nxLutOk;
 
 std::atomic<bool> g_nxOpen{false}, g_nxDotWanted{false};
+// Where the panel sits: its top left as a share of the screen's width and height, once it was moved by its title bar or
+// sized by an edge (-1 until then: at the left, centred in height). Not saved (as the PC's window). Set on the host
+// mod's thread, read by the copies
+std::atomic<float> g_nxPosX{-1.f}, g_nxPosY{-1.f};
+// the panel (pw x ph) on a scrW x scrH screen: where it was put, always whole on the screen
+void NxPlace(int scrW, int scrH, int pw, int ph, int* x, int* y) {
+    float fx = g_nxPosX.load(std::memory_order_relaxed), fy = g_nxPosY.load(std::memory_order_relaxed);
+    int px = fx >= 0.f ? static_cast<int>(fx * static_cast<float>(scrW) + 0.5f) : scrW * 3 / 100;
+    int py = fy >= 0.f ? static_cast<int>(fy * static_cast<float>(scrH) + 0.5f) : (scrH - ph) / 2;
+    if (px > scrW - pw) px = scrW - pw;
+    if (py > scrH - ph) py = scrH - ph;
+    *x = px < 0 ? 0 : px; *y = py < 0 ? 0 : py;
+}
 std::atomic<u64> g_nxBeat{0};                              // tick of the last HsmlNxDot call
 
 // unsigned small float (5-bit exponent, mantissaBits of mantissa) of a value in 0..1
@@ -426,7 +440,7 @@ void NxCopy(void* cmd, const void* screen) {
         front = g_nxFront; pw = g_nxW; ph = g_nxH; r = g_nxDotR;
     }
     if (menu) {
-        x = w * 3 / 100; y = (h - ph) / 2;   // at the left, centred (HsmlNxFrame maps a touch the same way)
+        NxPlace(w, h, pw, ph, &x, &y);   // (HsmlNxFrame maps a touch the same way)
         if (pw < 1 || ph < 1 || x + pw > w || y < 0 || y + ph > h) return;
         NxRegion src{0, 0, 0, pw, ph, 1}, dst{x, y, 0, pw, ph, 1};
         a.barrier(cmd, NVN_BARRIER);
@@ -737,6 +751,7 @@ int g_nxLayW, g_nxLayH; float g_nxLayScale;
 u64 g_nxLastTick;
 u32 g_nxFrames, g_nxPaints;
 float g_nxPaintMs;
+float g_nxTitleH;   // the menu window's title bar height in panel pixels (0 before the first frame)
 
 // The panel for a screen of scrH rows at the menu's Menu size: menu scale and pixels, inside the images (mw x mh).
 // win_w x win_h pixels per 100 % of scale for the page (as dragged by its right / bottom edge; 0 = 768 x 534), and the
@@ -800,15 +815,17 @@ void HsmlNxFrame() {
     // The panel by Menu size. A new panel (the setting, the mod list in or out, new images) is a new layout: styled
     // again, painted and converted in full
     NxPanel(scrH, mw, mh, &screenK, &scale, &w, &h);
-    x0 = scrW * 3 / 100; y0 = (scrH - h) / 2;   // as NxCopy places it
+    NxPlace(scrW, scrH, w, h, &x0, &y0);   // as NxCopy places it
     // The touch screen (1280 x 720) on the screen image. A touch that goes down on the panel's right or bottom edge (a
     // finger's width outside it, a little inside) drags that edge, the corner both: the page's size per 100 % of scale
-    // goes to win_w / win_h, saved when the finger lifts. The panel stays centred in height, so its bottom edge is under
-    // the finger at a height of 2 x finger - screen. ImGui gets no touch meanwhile
+    // goes to win_w / win_h, saved when the finger lifts; the top left stays. A touch that goes down on the title bar
+    // (left of its X) moves the panel with the finger, as the PC's window; kept until the game closes, not saved. ImGui
+    // gets no touch meanwhile
     int tx = 0, ty = 0;
     bool touch = NxTouch(&tx, &ty);
     float sx = static_cast<float>(tx) * static_cast<float>(scrW) / 1280.f, sy = static_cast<float>(ty) * static_cast<float>(scrH) / 720.f;
-    static int drag;   // 1 the right edge, 2 the bottom edge, 3 the corner
+    static int drag;   // 1 the right edge, 2 the bottom edge, 3 the corner, 4 the title bar
+    static float grabX, grabY;   // the finger's place on the panel when it went down on the title bar
     bool dragging = drag != 0;
     if (touch && !g_nxTouchWas) {
         float out = 28.f * static_cast<float>(scrH) / 720.f, in = 10.f * static_cast<float>(scrH) / 720.f;
@@ -816,20 +833,34 @@ void HsmlNxFrame() {
         bool nearR = sx >= r - in && sx <= r + out && sy >= t - out && sy <= b + out;
         bool nearB = sy >= b - in && sy <= b + out && sx >= l - out && sx <= r + out;
         drag = (nearR ? 1 : 0) | (nearB ? 2 : 0);
+        if (!drag && g_nxTitleH > 0.f && sx >= l && sx < r - g_nxTitleH && sy >= t && sy < t + g_nxTitleH) {
+            drag = 4; grabX = sx - l; grabY = sy - t;
+        }
+        if (drag) {   // from now on the panel stays where it is (a bottom edge under the finger, not centred)
+            g_nxPosX.store(static_cast<float>(x0) / static_cast<float>(scrW), std::memory_order_relaxed);
+            g_nxPosY.store(static_cast<float>(y0) / static_cast<float>(scrH), std::memory_order_relaxed);
+        }
         dragging = drag != 0;
     }
-    if (drag && touch) {
+    if (drag == 4 && touch) {
+        g_nxPosX.store(fmaxf(sx - grabX, 0.f) / static_cast<float>(scrW), std::memory_order_relaxed);
+        g_nxPosY.store(fmaxf(sy - grabY, 0.f) / static_cast<float>(scrH), std::memory_order_relaxed);
+        NxPlace(scrW, scrH, w, h, &x0, &y0);
+    } else if (drag && touch) {
         float rail = hsui::g_set.railIn ? 0.f : NX_LIST_W;
         if (drag & 1) {
             float v = fminf(fmaxf((sx - static_cast<float>(x0)) / scale - rail, static_cast<float>(NX_LEAST_W)), static_cast<float>(mw) / scale - rail);
             hsui::g_set.winW = static_cast<int>(v + 0.5f);
         }
         if (drag & 2) {
-            float v = fminf(fmaxf((2.f * sy - static_cast<float>(scrH)) / scale, static_cast<float>(NX_LEAST_H)), static_cast<float>(mh) / scale);
+            float v = fminf(fmaxf((sy - static_cast<float>(y0)) / scale, static_cast<float>(NX_LEAST_H)), static_cast<float>(mh) / scale);
             hsui::g_set.winH = static_cast<int>(v + 0.5f);
         }
         NxPanel(scrH, mw, mh, &screenK, &scale, &w, &h);
-        y0 = (scrH - h) / 2;
+        NxPlace(scrW, scrH, w, h, &x0, &y0);
+    } else if (drag == 4) {
+        drag = 0;
+        NXM_LOG("moved: panel %dx%d at (%d, %d)", w, h, x0, y0);
     } else if (drag) {
         drag = 0;
         NXM_LOG("dragged: page %d x %d at 100 %%, panel %dx%d", hsui::g_set.winW, hsui::g_set.winH, w, h);
@@ -876,6 +907,8 @@ void HsmlNxFrame() {
     g_nxTouchWas = touch;
     ImGui::NewFrame();
     hsui::Build();
+    if (ImGuiWindow* win = ImGui::FindWindowByName("###hsml")) g_nxTitleH = win->TitleBarHeight;   // (the next touch's title bar)
+    if (hsui::TakeClose()) NxmSetOpen(false, true);   // (the title bar's X)
     ImGui::Render();
     g_nxFrames++;
     ImDrawData* dd = ImGui::GetDrawData();

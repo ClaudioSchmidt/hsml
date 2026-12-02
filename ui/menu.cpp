@@ -1485,8 +1485,8 @@ int Input(int kind, int a, int b) {
     }
     return 0;
 }
-// (user 2026-11-26) the window's own title bar (PC, Linux; a panel has none): its arrow folds the menu to that bar, its
-// X closes the menu. Folded: the game has the controller (FeedPad gives the menu nothing; the hosts ask Folded), the
+// (user 2026-11-26) the window's own title bar: its arrow folds the menu to that bar (PC, Linux; a panel has no arrow),
+// its X closes the menu. Folded: the game has the controller (FeedPad gives the menu nothing; the hosts ask Folded), the
 // mouse unfolds it, and every opening shows it unfolded. TakeClose: true once after the X, the host then closes
 bool g_folded, g_unfold, g_wantClose;
 bool Folded() { return g_folded; }
@@ -1786,7 +1786,7 @@ void Build() {
     if (g_host.panel) {
         ImGui::SetNextWindowPos(ImVec2(0, 0));
         ImGui::SetNextWindowSize(io.DisplaySize);
-        wf |= ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize;
+        wf |= ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize;   // (the title bar as on PC; the host moves and sizes the panel)
     } else {
         ImVec2 least(railW + 300.f * s + chrome, 240.f * s);
         if (least.x > io.DisplaySize.x) least.x = io.DisplaySize.x;
@@ -1807,7 +1807,7 @@ void Build() {
     snprintf(title, sizeof title, "%s v%s###hsml", g_host.brand ? Brand() : "HSML Mod Menu", g_release);
     bool stays = true;
     if (g_unfold) { ImGui::SetNextWindowCollapsed(false); g_unfold = false; }
-    bool shown = ImGui::Begin(title, g_host.panel ? nullptr : &stays, wf);
+    bool shown = ImGui::Begin(title, &stays, wf);
     if (!stays) g_wantClose = true;
     g_folded = !g_host.panel && ImGui::IsWindowCollapsed();
     if (!shown) { ImGui::End(); return; }

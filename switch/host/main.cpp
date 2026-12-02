@@ -21,7 +21,7 @@
 
 namespace nn::fs { Result MountSdCard(char const* mount); }   // (the mods import it the same way)
 
-#define HSML_RELEASE "2.1.2"
+#define HSML_RELEASE "2.1.3"
 
 namespace {
 

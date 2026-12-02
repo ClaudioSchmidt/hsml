@@ -1,4 +1,4 @@
-HSML 2.1.2 for Linux - mod loader for native Linux builds of the PC ports of Ocarina of Time (Switch 2), game 1.1.1
+HSML 2.1.3 for Linux - mod loader for native Linux builds of the PC ports of Ocarina of Time (Switch 2), game 1.1.1
 For a port's own Linux build (an x86-64 program in bin/, e.g. Hookshot v2.3.2's bin/hookshot; glibc 2.35 or newer).
 Tested in WSL with a software renderer (Hookshot v2.3.2, Triforce v0.8.3, Longshot v3.2.0): mods load, the menu opens.
 The Mod Menu (hsml/libhsml-ui.so) is the same as on Windows: Insert or R3 twice opens it, the mouse and the pad work
