@@ -62,7 +62,7 @@ typedef struct HsmlApi {
     uint32_t version;   // HSML_VERSION of the loader; a mod checks >= what it needs
     uint32_t size;      // sizeof(HsmlApi) of the loader: fields past it are not there
     uint64_t memBase;   // host = guest + memBase (read from the port's hos_guest_base where it has one)
-    uint64_t mainBase;  // guest address of the game's main module (from the port's hos_main_base where it has one, else 0x80020000)
+    uint64_t mainBase;  // guest address of the game's main module (from the port's hos_main_base where it has one and it is set at the start, else 0x80020000)
     const char* gameDir;   // <game>: the exe's folder, or the one above it when the exe is in bin\ (Hookshot, ReLink)
     // host address of f_<guest>, 0 if this build of the game has no such function
     uint64_t (*HostOf)(uint64_t guest);

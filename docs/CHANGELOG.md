@@ -3,6 +3,16 @@
 Newest first. Spec tests (T1 to T21) are those of the HSML 2.1 spec; "Triforce" and "fritchii v6.1" are where a test
 ran.
 
+## Unreleased
+
+- Fixed (Windows and Linux): no mod built with the SDK started in Longshot (nightly-1045). Longshot's
+  `hos_main_base` is data it sets in `main`, from its game module's table, so at the exe's entry point, where the
+  core reads the layout, it is still 0: the log said `main 0 (the port's hos_main_base): NOT what mods are built for`
+  and every mod logged `not started`. A 0 there now means "not set yet": the main base stays 0x80020000, assumed and
+  logged, as in a port without `hos_main_base`. A value other than 0 is read as before.
+- `test-start`: the stand-in exe has a `hos_main_base` that `main` sets, as Longshot's: run 1 (the proxy as an import)
+  checks the assumed line and that no mod is turned away, run 2 (`LoadLibrary` after `main`) that the value is read.
+
 ## 2.1.3
 
 - Switch: the Mod Menu has the PC menu's title bar (name and version, X closes the menu) and is moved by dragging

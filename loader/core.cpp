@@ -120,7 +120,9 @@ u64 HostSym(const char* name) { return name ? g_syms.Find(name) : 0; }
 
 // The guest memory layout the port uses. hos_guest_base is a function `movabs rax, <base>; ret` in all four ports
 // (read, not called: a later port might do more there before its own start-up ran); hos_main_base is data, in Triforce
-// only. What a port does not say stays the layout every port had so far
+// and Longshot. Longshot sets it in main, from its game module's table, so at the exe's entry point (where the core
+// starts) it still reads 0: no guest module is at 0, so 0 is "not set yet", not a layout. What a port does not say
+// stays the layout every port had so far
 void MemLayout(u64* mem, u64* main) {
     *mem = MEM_BASE; *main = MAIN_BASE;
     const char* memFrom = "assumed: the port has no hos_guest_base";
@@ -130,7 +132,11 @@ void MemLayout(u64* mem, u64* main) {
         if (b[0] == 0x48 && b[1] == 0xb8 && b[10] == 0xc3) { memcpy(mem, b + 2, 8); memFrom = "the port's hos_guest_base"; }
         else memFrom = "assumed: the port's hos_guest_base is not a constant, not read";
     }
-    if (u64 d = HostSym("hos_main_base")) { memcpy(main, reinterpret_cast<const void*>(d), 8); mainFrom = "the port's hos_main_base"; }
+    if (u64 d = HostSym("hos_main_base")) {
+        u64 v; memcpy(&v, reinterpret_cast<const void*>(d), 8);
+        if (v) { *main = v; mainFrom = "the port's hos_main_base"; }
+        else mainFrom = "assumed: the port's hos_main_base is 0 at the start, the port sets it later";
+    }
     bool same = *mem == MEM_BASE && *main == MAIN_BASE;
     Logf(same ? HSML_LOG_INFO : HSML_LOG_ERROR, nullptr, "memory: guest base %llx (%s), main %llx (%s)%s",
          static_cast<unsigned long long>(*mem), memFrom, static_cast<unsigned long long>(*main), mainFrom,

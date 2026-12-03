@@ -2,18 +2,23 @@
 // the exe starts), and has an f_ symbol in its COFF table (so the core takes it for a port, writes hsml.log and loads
 // mods\). Built with -DHOST_DYNAMIC it imports nothing from mfplat and loads the proxy with LoadLibrary in main, as a
 // process that loads it late would. main prints whether the mods had started before it ran.
+// hos_main_base is data that main sets, as in Longshot (it copies it from its game module's table first thing in
+// main): at the exe's entry point it still reads 0; loaded late, by LoadLibrary, it reads the value.
 // dynhost.exe --run <exe>: runs <exe> without Windows' crash dialog (for the crash-in-HsmlInit run) and returns its
 // exit code.
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 #ifndef HOST_DYNAMIC
 extern "C" __declspec(dllimport) LONGLONG WINAPI MFGetSystemTime(void);   // (mfapi.h; declared here to keep it small)
 #endif
 
 extern "C" __attribute__((used, noinline)) int f_80020000(int x) { return x + 1; }   // the "guest function"
+extern "C" { __attribute__((used)) volatile uint64_t hos_main_base; }
 
 int main(int argc, char** argv) {
+    hos_main_base = 0x80020000;
 #ifdef HOST_DYNAMIC
     if (argc > 2 && !strcmp(argv[1], "--run")) {
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);   // (inherited by the child)
