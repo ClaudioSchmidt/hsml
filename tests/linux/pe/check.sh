@@ -306,6 +306,9 @@ DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the sec
     has "[shimdll] TLS indexes: free 1st 1, free again 0 error 87, free never allocated 0 error 87, get freed 0 error 87, set freed 0 error 87, never reused yes, fresh one frees 1" "shims: TlsFree of an index that was never allocated or is freed already is ERROR_INVALID_PARAMETER, and so are Get and Set of it; no index is handed out twice"
     has "[shimdll] mappings: 2000 create/map/close/unmap rounds, failures 0, descriptors leaked 0; view outlives its closed handle: yes, unmap 1, unmap again 0 error 487; named, while open: error 183 shared: yes, with only a view open: error 183 same; named after all closed: error 0, fresh zeroed memory: yes; 2000 distinct names: failures 0, descriptors leaked 0" "shims: unnamed file mappings are freed with their last handle or view (2000 rounds leak no descriptor); a view outlives its closed handle; a named mapping is shared while a handle or view is open and is gone, name included, with the last of them (2000 distinct names leak no descriptor)"
     has "[shimdll] mapping cap: created 512 then error 8, closed 512, then one more ok; views of it: mapped 1022 then error 8, unmapped 1022, then one more ok" "shims: file mappings count against the same cap of 1024 as handles and streams (a mapping holds two slots, a view one): the next one fails with ERROR_NOT_ENOUGH_MEMORY 8, closing or unmapping gives the slots back"
+    # the named mappings are POSIX shared memory: no name is left behind in /dev/shm by the 2000 rounds and the 2000 distinct names
+    left=$(ls /dev/shm 2>/dev/null | grep -E '^hsml-(test|uniq)-' | head -3 | tr '\n' ' ')
+    if [ -z "$left" ]; then ok "shims: named mappings leave nothing in /dev/shm"; else no "shims: named mappings left $left in /dev/shm"; fi
     has "[shimdll] printf: legacy exact fit returns 5, no NUL written; legacy truncation -1, count characters and no NUL, standard 5 [abcd], neither bit -2 [abc]; no buffer, count 0: 5 5 5; buffer, count 0: -1 0 5 -1, untouched; caps 4096 4096 4096 4096 4096; out of memory returns -1; vfprintf out of memory returns -1" "shims: _vsnprintf (bit 0) of exactly count characters returns count and writes no NUL, cut output is count characters and -1, no buffer and count 0 gives the length needed, the neither-bit mode ends in a NUL and -2; width and precision (also from * and past int) are capped at 4096; running out of memory is -1, not an exception through the thunk (also through a stream: __stdio_common_vfprintf)"
     has "[shimdll] time: Sleep(50) moved GetTickCount64 by 50..1999 ms: yes" "shims: Sleep and GetTickCount64"
     has "[shimdll] WriteProcessMemory: own data 1 wrote 3 now ZZZAAAAA; read-only page 1 wrote 2 now QQ; other process 0 error 6 wrote 0; unmapped 0 error 998 wrote 0; zero bytes 1" "shims: WriteProcessMemory goes into our own memory only (another process handle: ERROR_INVALID_HANDLE; unmapped: ERROR_NOACCESS)"
@@ -320,6 +323,21 @@ DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the sec
     has "fb/hsml/fb.dll: load failed (import bcrypt.dll!BCryptGenRandom is not supported)" "shims: an unknown bcrypt import is refused by name"
     gone marker-fakecrt "shims: the remove DLL's DllMain never ran"
     gone marker-fakebc "shims: the BCryptGenRandom DLL's DllMain never ran"
+    # ---- named mappings shared between a .so and a DLL (loader/linux/pe/shims.cpp): shm1 DLL, shm2 .so, shm3 DLL, shm4 .so, shm5 .so, shm6 DLL, shm7 .so, in folder order ----
+    rm -rf mods marker-* standin.out
+    dll shm1 shim.dll shm1.dll; mod shm2 hsml/shm2.so; dll shm3 shim.dll shm3.dll; mod shm4 hsml/shm4.so; mod shm5 hsml/shm5.so; dll shm6 shim.dll shm6.dll; mod shm7 hsml/shm7.so
+    hostout
+    has "[shmdll] shm1: created Local name, error 0, marker written: yes" "shm: a DLL creates Local\\<name> (error 0) and writes a marker"
+    has "[shmso] shm2: DLL's block found with its marker: yes, own block made: yes" "shm: a native .so finds the DLL's Local\\<name> with shm_open(\"/<name>\"), sees its marker, makes a block of its own"
+    has "[shmdll] shm3: DLL-first block: error 183, native write-back seen: yes" "shm: the DLL sees what the .so wrote into the DLL's block (183)"
+    has "[shmdll] shm3: .so-first block: error 183, marker seen: yes; asking for 8192: handle null error 5; unprefixed name: error 183" "shm: a DLL meets the .so's block through Global\\<name> (183, marker), a bigger size is ERROR_ACCESS_DENIED, Local\\, Global\\ and no prefix are one name"
+    has "[shmdll] shm3: bad names: 0/123 0/123 0/123 0/123 0/123 0/123 long 0/123" "shm: names with / or \\ in them, an empty rest, . or .. and a 300-character name are ERROR_INVALID_NAME (123)"
+    has "[shmso] shm4: DLL-made block gone after its last close: yes; .so-made block kept: yes; block the DLL still holds: yes; DLL's write seen: yes; refused names left nothing: yes" "shm: the DLL-made name goes with its last handle and view, the .so-made one stays, refused names create nothing"
+    has "[shmso] shm5: block made with size 0: yes" "shm: a native creator makes its block (size 0)"
+    has "[shmdll] shm6: block still being sized: handle 1 error 183, view yes" "shm: a block still at size 0 (its creator is between create and ftruncate) is waited for: the DLL gets 183 and the memory, not ERROR_ACCESS_DENIED"
+    has "[shmso] shm7: late-sized block has its size: yes, creator's marker: yes, DLL's write seen: yes" "shm: the late-sized block is one memory for the .so thread and the DLL"
+    left=$(ls /dev/shm 2>/dev/null | grep -E '^hsml-test-shm' | head -3 | tr '\n' ' ')
+    if [ -z "$left" ]; then ok "shm: nothing of the run is left in /dev/shm"; else no "shm: left in /dev/shm: $left"; rm -f $(for f in $left; do echo /dev/shm/$f; done); fi
     # ---- the files (tests/linux/pe/winfs, files.cpp): filedll.dll reads, writes and lists in its own mod folder under other
     # spellings than the disk's, and every path that leaves the game and mod folders (..\\, absolute, drive, UNC, symlinks) fails
     # with a Windows error while nothing outside is read, changed or made ----

@@ -959,6 +959,101 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
     return 1;
 #elif defined(SHIMDLL)
     char b[512], *o;
+    // Named mappings against POSIX shared memory (check.sh "shm" run: folders shm1 (this DLL), shm2 (the native tests/deps/depmod.so), shm3
+    // (this DLL again), shm4 (native), shm5 (native: a block of size 0 that gets its size 8 ms later), shm6 (this DLL, asking for it at once),
+    // shm7 (native). Each role is told by the last part of modDir; any other folder runs the shim groups below.
+    {
+        const char* e = dir; const char* last = dir;
+        for (; *e; e++) if (*e == '/' || *e == '\\') last = e + 1;
+        if (last[0] == 's' && last[1] == 'h' && last[2] == 'm' && last[3] >= '1' && last[3] <= '6' && last[3] != '2' && last[3] != '4' && !last[4]) {
+            unsigned pid = static_cast<unsigned>(sc(39, 0, 0, 0, 0));   // getpid: GetCurrentProcessId is not in this DLL's imports
+            char nm[400], *q;
+            if (last[3] == '1') {
+                // DLL first: Local\hsml-test-shm-<pid>, 4096 bytes, a marker; kept open for the whole run (as a real mod keeps its block)
+                q = put(nm, "Local\\hsml-test-shm-"); q = putn(q, pid, 10); *q = 0;
+                SetLastError(0);
+                void* h = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, nm);
+                unsigned e1 = GetLastError();
+                char* v = static_cast<char*>(MapViewOfFile(h, 2, 0, 0, 0));
+                if (v) { v[0] = 'D'; v[1] = 'L'; v[2] = 'L'; v[3] = 0; }
+                o = put(b, "shm1: created Local name, error "); o = putn(o, e1, 10); o = put(o, ", marker written: "); o = put(o, v ? "yes" : "NO");
+                *o = 0; api->Log("shmdll", b);
+            } else if (last[3] == '3') {
+                // the DLL joins what the native mod wrote back, and what it created first
+                q = put(nm, "Local\\hsml-test-shm-"); q = putn(q, pid, 10); *q = 0;
+                SetLastError(0);
+                void* h = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, nm);
+                unsigned e1 = GetLastError();
+                char* v = static_cast<char*>(MapViewOfFile(h, 2, 0, 0, 0));
+                bool back = v && v[4] == 'S' && v[5] == 'O';
+                o = put(b, "shm3: DLL-first block: error "); o = putn(o, e1, 10); o = put(o, ", native write-back seen: "); o = put(o, back ? "yes" : "NO");
+                *o = 0; api->Log("shmdll", b);
+                if (v) UnmapViewOfFile(v);
+                if (h) CloseHandle(h);
+                // .so first: the native mod made /hsml-test-shm2-<pid> (4096, marker "SO")
+                q = put(nm, "Global\\hsml-test-shm2-"); q = putn(q, pid, 10); *q = 0;
+                SetLastError(0);
+                void* h2 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, nm);
+                unsigned e2 = GetLastError();
+                char* v2 = static_cast<char*>(MapViewOfFile(h2, 2, 0, 0, 0));
+                bool mark = v2 && v2[0] == 'S' && v2[1] == 'O';
+                if (v2) { v2[8] = 'W'; v2[9] = 0; }   // the native mod reads this at the end
+                SetLastError(0);
+                void* h3 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 8192, nm);
+                unsigned e3 = GetLastError();
+                // Local\, Global\ and no prefix are one name
+                q = put(nm, "hsml-test-shm2-"); q = putn(q, pid, 10); *q = 0;
+                SetLastError(0);
+                void* h4 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, nm);
+                unsigned e4 = GetLastError();
+                o = put(b, "shm3: .so-first block: error "); o = putn(o, e2, 10); o = put(o, ", marker seen: "); o = put(o, mark ? "yes" : "NO");
+                o = put(o, "; asking for 8192: handle "); o = put(o, h3 ? "NOT null" : "null"); o = put(o, " error "); o = putn(o, e3, 10);
+                o = put(o, "; unprefixed name: error "); o = putn(o, e4, 10);
+                *o = 0; api->Log("shmdll", b);
+                if (h4) CloseHandle(h4);
+                if (v2) UnmapViewOfFile(v2);
+                if (h2) CloseHandle(h2);
+                // a block this loader made goes with its last handle and view; the native mod looks for it in /dev/shm afterwards
+                q = put(nm, "Global\\hsml-test-shm3-"); q = putn(q, pid, 10); *q = 0;
+                void* h5 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, nm);
+                char* v5 = static_cast<char*>(MapViewOfFile(h5, 2, 0, 0, 0));
+                if (h5) CloseHandle(h5);
+                if (v5) UnmapViewOfFile(v5);
+                // names that are refused: ERROR_INVALID_NAME (123), nothing made
+                static const char* const bad[] = {"Local\\a/b", "Local\\", "Global\\", "a\\b", "Local\\..", "Local\\."};
+                o = put(b, "shm3: bad names:");
+                for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+                    SetLastError(0);
+                    void* hb = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, bad[i]);
+                    unsigned eb = GetLastError();
+                    o = put(o, " "); o = putn(o, hb ? 1 : 0, 10); o = put(o, "/"); o = putn(o, eb, 10);
+                    if (hb) CloseHandle(hb);
+                }
+                char big[320]; for (int i = 0; i < 300; i++) big[i] = 'x'; big[300] = 0;
+                SetLastError(0);
+                void* hl = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, big);
+                unsigned el = GetLastError();
+                o = put(o, " long "); o = putn(o, hl ? 1 : 0, 10); o = put(o, "/"); o = putn(o, el, 10);
+                if (hl) CloseHandle(hl);
+                *o = 0; api->Log("shmdll", b);
+            }
+            if (last[3] == '6') {
+                // the creator is between its create and its ftruncate: the shim waits a little for the size instead of ERROR_ACCESS_DENIED
+                q = put(nm, "Local\\hsml-test-shm5-"); q = putn(q, pid, 10); *q = 0;
+                SetLastError(0);
+                void* h6 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, nm);
+                unsigned e6 = GetLastError();
+                char* v6 = static_cast<char*>(MapViewOfFile(h6, 2, 0, 0, 0));
+                if (v6) v6[100] = 'D';
+                o = put(b, "shm6: block still being sized: handle "); o = putn(o, h6 ? 1 : 0, 10); o = put(o, " error "); o = putn(o, e6, 10);
+                o = put(o, ", view "); o = put(o, v6 ? "yes" : "NO");
+                *o = 0; api->Log("shmdll", b);
+                if (v6) UnmapViewOfFile(v6);
+                if (h6) CloseHandle(h6);
+            }
+            return 1;   // (shm2, shm4, shm5 and shm7 are native: depmod.cpp)
+        }
+    }
     { // BCryptHash: SHA-256 of "abc" (pseudo handle 0x41), the FIPS 180-4 test vector, and of nothing
         unsigned char out[32], none[32];
         unsigned st = BCryptHash(reinterpret_cast<void*>(0x41), nullptr, 0, reinterpret_cast<unsigned char*>(const_cast<char*>("abc")), 3, out, 32);
@@ -1062,31 +1157,33 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         bool alive = v[0] == 'k';
         int un = UnmapViewOfFile(v);
         SetLastError(0); int again = UnmapViewOfFile(v); unsigned eAgain = GetLastError();
-        // a named mapping: shared while a handle or view is open (183, same memory), gone with the last of them
-        void* n1 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, "hsml-test-map");
+        // a named mapping: shared while a handle or view is open (183, same memory), gone with the last of them. The names carry the
+        // pid (they are POSIX shared memory now: a leftover or a parallel run must not meet them)
+        char mapName[48]; { char* q = put(mapName, "hsml-test-map-"); q = putn(q, static_cast<unsigned>(sc(39, 0, 0, 0, 0)), 10); *q = 0; }
+        void* n1 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, mapName);
         char* nv = static_cast<char*>(MapViewOfFile(n1, 2, 0, 0, 0)); nv[0] = 'n';
         SetLastError(0);
-        void* n1b = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, "hsml-test-map");
+        void* n1b = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, mapName);
         unsigned eShared = GetLastError();
         char* nvb = static_cast<char*>(MapViewOfFile(n1b, 2, 0, 0, 0));
         bool shared = nvb && nvb[0] == 'n';
         CloseHandle(n1); CloseHandle(n1b); UnmapViewOfFile(nvb);
         bool viewHolds = nv[0] == 'n';          // one view is still open, so the name still shares it
         SetLastError(0);
-        void* n1c = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, "hsml-test-map");
+        void* n1c = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, mapName);
         unsigned eHeld = GetLastError();
         char* nvc = static_cast<char*>(MapViewOfFile(n1c, 2, 0, 0, 0));
         bool heldSame = nvc && nvc[0] == 'n';
         UnmapViewOfFile(nv); UnmapViewOfFile(nvc); CloseHandle(n1c);
         SetLastError(0);
-        void* n2 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, "hsml-test-map");
+        void* n2 = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, mapName);
         unsigned eNamed = GetLastError();
         char* nv2 = static_cast<char*>(MapViewOfFile(n2, 2, 0, 0, 0));
         bool fresh = nv2 && nv2[0] == 0;
         // distinct names, one per call: nothing may pile up (a leak ends in failures near the descriptor limit)
         long long fd2 = probe_fd(); unsigned nfails = 0;
         for (int i = 0; i < 2000; i++) {
-            char nm[32]; char* q = put(nm, "hsml-uniq-"); q = putn(q, static_cast<unsigned>(i), 10); *q = 0;
+            char nm[64]; char* q = put(nm, "hsml-uniq-"); q = putn(q, static_cast<unsigned>(sc(39, 0, 0, 0, 0)), 10); q = put(q, "-"); q = putn(q, static_cast<unsigned>(i), 10); *q = 0;
             void* nh = CreateFileMappingA(reinterpret_cast<void*>(-1), nullptr, 4, 0, 4096, nm);
             if (!nh) { nfails++; continue; }
             CloseHandle(nh);

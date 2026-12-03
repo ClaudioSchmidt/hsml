@@ -14,6 +14,7 @@
 #include <linux/futex.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -44,7 +45,7 @@ typedef uint64_t u64;
 typedef uint32_t u32;
 
 constexpr u32 ERR_ACCESS_DENIED = 5, ERR_INVALID_HANDLE = 6, ERR_INVALID_PARAMETER = 87,
-              ERR_MOD_NOT_FOUND = 126, ERR_ALREADY_EXISTS = 183, ERR_PARTIAL_COPY = 299,
+              ERR_INVALID_NAME = 123, ERR_MOD_NOT_FOUND = 126, ERR_ALREADY_EXISTS = 183, ERR_PARTIAL_COPY = 299,
               ERR_NOACCESS = 998, ERR_INVALID_ADDRESS = 487, ERR_NOT_ENOUGH_MEMORY = 8;
 
 // ---- Windows printf over a Win64 va_list (an array of 8-byte slots) ----
@@ -518,25 +519,97 @@ void sh_get_system_info(uint8_t* si) {
   memcpy(si + 0x28, &gran, 4);
 }
 
-// ---- file mappings (named, in-process) ----
-// refs counts the handles and the views of it. The last one to go frees the mapping (its memfd with it) and, for a
-// named one, the name (a later create with it makes a new zeroed mapping, no ERROR_ALREADY_EXISTS). While any handle or
-// view is open, the name shares the same memory.
-// Each handle, each mapping (its memfd) and each view holds one slot of the cap that files.cpp keeps for file handles and CRT
+// ---- file mappings (named: POSIX shared memory) ----
+// A named mapping is a block of POSIX shared memory (shm_open), so a native .so mod that opens "/<name>" and a DLL mod that calls
+// CreateFileMappingA(INVALID_HANDLE_VALUE, ..., "Local\\<name>") meet in one block, as two modules of one game do on Windows (the Hyrule HUD
+// Suite runtimes agree on HUD placement that way). Unnamed mappings stay a private memfd.
+// The name: a leading "Local\" or "Global\" (exactly, case as written) is dropped, no prefix is the same as "Local\", and the shm name is
+// "/" + the rest: Local\X, Global\X and X are one block, /X. It is refused with ERROR_INVALID_NAME (123), and nothing is made, when the rest
+// is empty, is "." or "..", holds a "/" or a "\", or "/" + rest is longer than NAME_MAX (255). A name is never rewritten into another one.
+// A refused name is logged once (a hostile mod cannot flood the log: 32 distinct names, then silence). Mode 0600.
+// Create: a name this process holds already is shared as it is (ERROR_ALREADY_EXISTS 183, ERROR_ACCESS_DENIED 5 when the new size is bigger).
+// Otherwise shm_open(O_CREAT|O_EXCL) and ftruncate make the block (we created it); if the name exists (a native mod made it, or another
+// process) it is opened instead (183), and a block smaller than asked, or not ours (another owner, not a regular file), is ERROR_ACCESS_DENIED.
+// A name that disappears between the two opens is tried again, 3 times, then ERROR_NOT_ENOUGH_MEMORY (8) as any other failure.
+// refs counts the handles and the views of it. The last one to go frees the mapping and, when we created the block, unlinks the name
+// (a later create makes a new zeroed block, no 183); a block we only opened is never unlinked, since its owner still means it. An
+// unlink that fails is ignored. While any handle or view is open the name shares the same memory.
+// Two things this does not guard against, both for the same user only (mode 0600; another user cannot reach the names): the last release
+// unlinks by name, so if another process unlinked and recreated the name while we held our block, we remove the newer block's name; and a
+// DLL can name any /dev/shm entry of the same user (e.g. "sem.x", or another program's block), which it then opens or, when it is a
+// regular file of ours and big enough, maps. The loader never unlinks a block it did not create.
+// A block smaller than asked is looked at again for up to 50 ms (its creator may be between create and ftruncate) before it is refused.
+// Left over: a block from an earlier run that crashed (a fixed name, as the Hyrule HUD Suite uses with the pid) is opened with its old contents
+// and 183, where Windows would give a fresh one. Accepted: only the creator's last release removes a name, and a crash has none.
+// Each handle, each mapping (its descriptor) and each view holds one slot of the cap that files.cpp keeps for file handles and CRT
 // streams (slot_reserve / slot_release: 1024 together), so a loop of CreateFileMapping cannot use up descriptors or memory
-// without end. A full cap is ERROR_NOT_ENOUGH_MEMORY (8), as a memfd that cannot be made already is; a new unnamed mapping
+// without end. A full cap is ERROR_NOT_ENOUGH_MEMORY (8), as a descriptor that cannot be made already is; a new unnamed mapping
 // with its handle takes two slots, and each view one more. The slots go back at CloseHandle, UnmapViewOfFile and the last release.
-struct Mapping { int fd; u64 size; u64 refs; std::string name; };
+struct Mapping { int fd; u64 size; u64 refs; std::string name; bool created; };   // name: the shm name ("/X"), empty when unnamed
 struct View { u64 len; Mapping* m; };
 std::mutex g_fmu;
-std::map<std::string, Mapping*> g_named;
+std::map<std::string, Mapping*> g_named;   // shm name -> the mapping this process holds for it
 std::set<void*> g_handles;       // valid file-mapping handles
 std::map<u64, View> g_views;     // view address -> length and its mapping
+std::set<std::string> g_badNames;   // refused names already logged (g_fmu held)
 void release(Mapping* m) {   // (g_fmu held)
   if (--m->refs != 0) return;
-  if (!m->name.empty()) g_named.erase(m->name);   // as on Windows: the name goes with the last handle and view
+  if (!m->name.empty()) {
+    g_named.erase(m->name);   // the name goes with the last handle and view
+    if (m->created) shm_unlink(m->name.c_str());   // only a block we made; a failure is ignored
+  }
   close(m->fd); delete m;
   slot_release();   // (the mapping's own slot)
+}
+
+// The shm name for a mapping name, or an empty string when the name is refused (ERROR_INVALID_NAME). (g_fmu held: the once-log)
+std::string shm_name_of(const std::string& nm) {
+  std::string rest = nm;
+  if (rest.compare(0, 6, "Local\\") == 0) rest.erase(0, 6);
+  else if (rest.compare(0, 7, "Global\\") == 0) rest.erase(0, 7);
+  if (!rest.empty() && rest != "." && rest != ".." && rest.find_first_of("/\\") == std::string::npos && rest.size() + 1 <= 255)
+    return "/" + rest;
+  if (g_badNames.size() < 32 && g_badNames.insert(nm).second) {
+    std::string shown;
+    for (size_t i = 0; i < nm.size() && i < 64; i++) shown += (nm[i] >= 0x20 && nm[i] < 0x7f) ? nm[i] : '?';
+    if (nm.size() > 64) shown += "...";
+    NoteToLog(("CreateFileMappingA: the name \"" + shown + "\" is refused (an empty or dot name, a / or \\ in it, or longer than 255 characters)").c_str());
+  }
+  return "";
+}
+
+// Make or open the block "name" (a shm name) for a mapping of at least `size` bytes. Returns the descriptor, or -1 with `err` set;
+// `created` tells whether we made it, `actual` is its size.
+int shm_get(const std::string& name, u64 size, bool& created, u64& actual, u32& err) {
+  for (int attempt = 0; attempt < 3; attempt++) {
+    int fd = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+      if (ftruncate(fd, (off_t)size) != 0) { close(fd); shm_unlink(name.c_str()); err = ERR_NOT_ENOUGH_MEMORY; return -1; }
+      created = true; actual = size;
+      return fd;
+    }
+    if (errno != EEXIST) { err = ERR_NOT_ENOUGH_MEMORY; return -1; }
+    fd = shm_open(name.c_str(), O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+      if (errno == ENOENT) continue;   // it went away between the two opens
+      err = ERR_NOT_ENOUGH_MEMORY; return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); err = ERR_NOT_ENOUGH_MEMORY; return -1; }
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid()) { close(fd); err = ERR_ACCESS_DENIED; return -1; }
+    // Smaller than asked: its creator may be between shm_open(O_CREAT) and ftruncate (a native mod does both, one after the other), so look
+    // again for up to 50 ms (50 x 1 ms) before taking it for a block that is too small. g_fmu is held meanwhile; the bound is small and
+    // only another mapping call of a mod is held up by it, once, in the rare case of that race.
+    for (int wait = 0; wait < 50 && (u64)st.st_size < size; wait++) {
+      usleep(1000);
+      if (fstat(fd, &st) != 0) { close(fd); err = ERR_NOT_ENOUGH_MEMORY; return -1; }
+    }
+    if ((u64)st.st_size < size) { close(fd); err = ERR_ACCESS_DENIED; return -1; }
+    created = false; actual = (u64)st.st_size > (1ull << 32) ? (1ull << 32) : (u64)st.st_size;
+    return fd;
+  }
+  err = ERR_NOT_ENOUGH_MEMORY;
+  return -1;
 }
 
 u64 sh_create_file_mapping(u64 hFile, void*, u32 protect, u32 hi, u32 lo, const char* name) {
@@ -547,26 +620,33 @@ u64 sh_create_file_mapping(u64 hFile, void*, u32 protect, u32 hi, u32 lo, const 
   std::lock_guard<std::mutex> g(g_fmu);
   Mapping* m = nullptr;
   bool existed = false;
-  std::string nm = name ? name : "";
-  if (!nm.empty()) {
+  std::string nm;
+  if (name && *name) {
+    nm = shm_name_of(name);
+    if (nm.empty()) { set_last_error(ERR_INVALID_NAME); return 0; }
     auto it = g_named.find(nm);
     if (it != g_named.end()) { m = it->second; existed = true; }
   }
   if (m && m->size < size) { set_last_error(ERR_ACCESS_DENIED); return 0; }
   if (!slot_reserve()) { set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }   // (the handle's slot)
   if (!m) {
-    int fd = -1;
+    int fd = -1; bool created = false; u64 actual = size; u32 err = ERR_NOT_ENOUGH_MEMORY;
     if (slot_reserve()) {   // (the mapping's slot)
-      fd = memfd_create("hsml-map", MFD_CLOEXEC);
-      if (fd >= 0 && ftruncate(fd, (off_t)size) != 0) { close(fd); fd = -1; }
+      if (nm.empty()) {
+        fd = memfd_create("hsml-map", MFD_CLOEXEC);
+        if (fd >= 0 && ftruncate(fd, (off_t)size) != 0) { close(fd); fd = -1; }
+      } else {
+        fd = shm_get(nm, size, created, actual, err);
+        existed = fd >= 0 && !created;
+      }
       if (fd < 0) slot_release();
     }
     if (fd < 0) {
       slot_release();   // (the handle's)
-      set_last_error(ERR_NOT_ENOUGH_MEMORY);
+      set_last_error(err);
       return 0;
     }
-    m = new Mapping{fd, size, 0, nm};
+    m = new Mapping{fd, actual, 0, nm, created};
     if (!nm.empty()) g_named[nm] = m;
   }
   m->refs++;
