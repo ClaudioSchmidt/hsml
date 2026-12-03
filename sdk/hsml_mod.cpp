@@ -48,7 +48,8 @@ thread_local InHook* t_scope;
 }
 
 // The layout check: since HSML 2.1 the loader reads memBase from the port (hos_guest_base, all four ports have it) and
-// mainBase where the port says it (hos_main_base: Triforce only; elsewhere the loader reports 0x80020000 unchecked).
+// mainBase where the port says it (hos_main_base: Triforce, and Longshot, which sets it only in main, so there it is
+// still 0 at the start; elsewhere, and there, the loader reports 0x80020000 unchecked).
 // A loader before 2.1 reports the constants, so there the check passes whatever the port does
 bool HsmlModStart(const HsmlApi* api, const char* mod, const char* logName) {
     if (!api || api->version < 1 || api->memBase != HS_MEM || api->mainBase != HS_MAIN) return false;

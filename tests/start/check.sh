@@ -13,11 +13,14 @@ check hsml.log "start-check\hsml\start-check.dll: loading " "run 1: 'loading' li
 check hsml.log "start-check\hsml\start-check.dll: init" "run 1: 'init' line before HsmlInit"
 check hsml.log "warning [start-check] a warning through LogLevel" "run 1: LogLevel (API 4) writes its level"
 check hsml.log "start-up done" "run 1: start-up finishes"
+check hsml.log "main 80020000 (assumed: the port's hos_main_base is 0 at the start" "run 1: hos_main_base, set in main, reads 0 at the entry point: main assumed"
+grep -qF "NOT what mods are built for" hsml.log && { echo "FAIL run 1: the layout check turns mods away"; fail=1; }
 case "$out" in *"MFGetSystemTime works, mods started before main: yes"*) echo "ok   run 1: the forwarder works, mods started before main";;
     *) echo "FAIL run 1: host output"; fail=1;; esac
 out=$(./dynhost.exe); echo "$out"   # run 2: the proxy by LoadLibrary
 check hsml.log "start: inside DllMain (loaded by LoadLibrary" "run 2: loaded late, the core starts inside DllMain (the 2.0 path)"
 check hsml.log "[start-check] init: loader lock held: yes" "run 2: inside DllMain HsmlInit sees the loader lock held"
+check hsml.log "main 80020000 (the port's hos_main_base)" "run 2: loaded after main set it, hos_main_base is read"
 ./host.exe > /dev/null; ./host.exe > /dev/null   # runs 3 and 4
 check hsml/hsml-2.log "start: inside DllMain" "logs: run 2 kept as hsml\hsml-2.log"
 check hsml/hsml-1.log "start: at the exe's entry point" "logs: run 3 kept as hsml\hsml-1.log"
