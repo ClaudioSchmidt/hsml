@@ -123,7 +123,7 @@ The same source builds a `.so` for a port's own Linux build. What an author must
 |---|---|
 | Export | `HSML_EXPORT int HsmlInit(...)` (`sdk/hsml_mod.hpp`). `extern "C" __declspec(dllexport)` works too: on Linux the SDK defines `__declspec(x)` as "exported" |
 | Detours | nothing to change: guest functions are `u64 f(Ctx*)` on both, the compiler puts the context where each port expects it (`rcx` on Windows, `rdi` on Linux). Only hand-written assembly must know which |
-| Paths | `/`, and file names are case-sensitive: `<game>/mods/<Name>/hsml/<mod>.so` beside a `.dll` is fine (each OS loads its own) |
+| Paths | `/`, and file names are case-sensitive: `<game>/mods/<Name>/hsml/<mod>.so` beside a `.dll` is fine (each OS loads its own; Linux loads the `.dll` only when the folder has no `.so`) |
 | Windows calls | none in the SDK; a mod's own (`windows.h`, `GetTickCount`, `FindFirstFile`, ...) need a Linux body. The two released mods keep theirs in one block at the top of `hookshot/hs_rt.cpp`; `src/` (the game logic) is the same file for Switch, Windows and Linux |
 | Keys | the menu passes Windows virtual keys on every system (`HSML_IN_KEY_*`) |
 | Build | `-fPIC -fvisibility=hidden -shared -static-libstdc++ -static-libgcc -Wl,-z,defs` and `-include <hsml>/loader/linux/glibc_compat.h` (the ports need glibc 2.35; without it a build on a newer system asks for 2.38). The example's lines: `loader/linux/build.sh`; a mod's: `hookshot/build.sh linux` in either mod |
@@ -134,6 +134,24 @@ Windows; keys come as Windows virtual keys (`HSML_IN_KEY_*`, from SDL's scancode
 `HsmlMenuRegister` returns 0 and the mod runs from its settings file, as on Windows without `hsml-ui.dll`; where it
 can't take the port's input (a port without those input calls: logged) the page registers but the menu stays closed. A page
 check on Linux: `sh build.sh linux ui-check-mod <mod .so> <folder>`.
+
+#### A mod with only a `.dll`
+
+On Linux, a mod folder with no `.so` has its `.dll` loaded through a PE loader: a fallback, so that DLL-only mods
+can run at all, with limits. Ship a `.so` to support Linux; the fallback is not a target to build for. A DLL is
+refused, with one line in hsml.log naming the reason, and none of its code runs, when it has:
+
+- an import outside the loader's short list of KERNEL32, UCRT and bcrypt calls (`DLL!function` in the line). That
+  rules out MSVC's runtimes (`MSVCR120.dll`, `VCRUNTIME140.dll`) and USER32 or GDI32 (windows, key polling);
+- the SEH unwinder (`RtlUnwindEx`, `RtlVirtualUnwind`, `RaiseException`, `__C_specific_handler`): C++ exceptions, or
+  a static libc++ that links it even if the mod never throws (`objdump -p <mod>.dll` lists the imports);
+- delay-load imports, or managed (CLR) code.
+
+A DLL that loads works within these limits: `Hook` detours of up to 4 integer or pointer arguments and `HostSym`
+functions of up to 8, no float arguments or results (they would be miscalled); writes only in its own mod folder
+(`CreateFileW` fails with error 5 elsewhere, `fopen` with `EACCES`); no menu page yet (`HsmlMenuRegister` answers
+success, nothing shows); `GetModuleHandleW(NULL)` matches no game build, so a mod that checks the build should
+refuse itself.
 
 ## The menu page
 
