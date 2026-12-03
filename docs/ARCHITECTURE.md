@@ -89,7 +89,7 @@ of Hookshot v2.3.2, Triforce v0.8.3 and Longshot v3.2.0 in WSL (software rendere
 | 1 | `loader/linux/preload.c` -> `hsml/libhsml_preload.so` | Stage 0, in `LD_PRELOAD` (`hsml/hsml-start.sh`). Its constructor runs before the exe's static constructors and before `main`. It starts nothing unless `/proc/self/exe`'s `.symtab` has an `f_` function (a port) and the run is no helper run (`--crash-watch`, `--crash-show`, `--prepare-shaders`, `--compile-shaders`). Then it takes its own path out of `LD_PRELOAD` (children get no HSML; the port's Restart re-executes with the environment the game started with, so it gets HSML again), loads `hsml/libhsml.so` beside it and calls `HsmlCoreStartFrom("libhsml_preload.so", "in the preload constructor, before main")`. |
 | 2 | `core.cpp`, `Start` | As steps 4 to 8 on Windows. Once per process: an abstract socket `hsml-<pid>` (closed on exec). The exe is `/proc/self/exe`; in `bin/`, the game folder is the one above. Symbols: `linux/syms_elf.hpp`, the ELF's `.symtab` read from the file (locals included: a port's static data such as `target_ok`), host = `st_value` + the load base (the first object `dl_iterate_phdr` reports). |
 | 3 | `LoadUi` | `hsml/libhsml-ui.so` (the menu, [Menu](#menu)), loaded `RTLD_LOCAL` with the same exports as on Windows; the Vulkan loader later loads the same file as a layer, and gets the same object (glibc knows a loaded file by device and inode). Its absence is logged as on Windows: `no hsml/libhsml-ui.so: mods run without the shared menu`. |
-| 4 | `LoadMods` | `mods/<folder>/hsml/*.so` (a folder may hold a `.dll` and a `.so`: each OS loads its own), sorted by name, `dlopen(RTLD_NOW \| RTLD_LOCAL)` (two mods' copies of Dear ImGui never bind to each other); `dlerror()`'s text is the reason. `HsmlInit` runs with `sigaction` on SIGSEGV, SIGILL, SIGBUS and SIGFPE (on a stack of its own): the line names the signal, the fault address, the module + offset (`dladdr`); then the earlier handlers go back and the signal ends the process as without HSML. |
+| 4 | `LoadMods` | `mods/<folder>/hsml/*.so` (a folder may hold a `.dll` and a `.so`: each OS loads its own; a folder with no `.so` loads its `.dll` files through the PE loader instead, [below](#dll-mods-on-linux-fallback)), sorted by name, `dlopen(RTLD_NOW \| RTLD_LOCAL)` (two mods' copies of Dear ImGui never bind to each other); `dlerror()`'s text is the reason. `HsmlInit` runs with `sigaction` on SIGSEGV, SIGILL, SIGBUS and SIGFPE (on a stack of its own): the line names the signal, the fault address, the module + offset (`dladdr`); then the earlier handlers go back and the signal ends the process as without HSML. |
 
 | | Windows | Linux |
 |---|---|---|
@@ -100,6 +100,27 @@ of Hookshot v2.3.2, Triforce v0.8.3 and Longshot v3.2.0 in WSL (software rendere
 
 `mprotect` to read-write-execute on the game's code may be refused on a hardened system (SELinux `execmod`): the hook
 line then logs the error.
+
+### DLL mods on Linux (fallback)
+
+A fallback for mods that ship only a Windows DLL; a `.so` stays the way a mod supports Linux. On by default,
+`HSML_LINUX_DLL=0` turns it off (one line: `.dll fallback off (HSML_LINUX_DLL=0)`). `os::LoadLib`, `LibSym`, `FreeLib`
+and `ModuleOf` in `os_linux.hpp` hand a `.dll` path to `loader/linux/pe/` and anything else to `dlopen`;
+`LibSym(dll, "HsmlInit")` comes back System V-callable, so from there the core runs a DLL mod as it runs a `.so` mod
+(load order, `mod.txt`, the crash handler, hooks taken out on failure). The log line is
+`<folder>/hsml/<file>.dll: loaded through the PE loader`, or the reason it was refused. A DLL whose real file lies
+outside its mod folder (a symlink) is refused (`pe.cpp`).
+
+| File | What |
+|---|---|
+| `image.cpp` | PE32+ AMD64 only, every header field checked without reading outside the file (SizeOfImage up to 64 MB), DIR64 relocations, imports, section rights set after binding. Refused with their own text: delay-load imports, a CLR header, unwinder imports |
+| `winabi.cpp` | a fake TEB per thread (`arch_prctl` GS); Win64 to System V thunks and back, from a memfd pool, cached per function, never freed. Integer and pointer arguments only: `Hook` detours up to 4, `HostSym` functions up to 8, no floats |
+| `tls.cpp` | static TLS (64 slots, 1 MiB a block, 16 callbacks, alignment up to 8192), each thread's block made when it first enters DLL code; process- and thread-attach callbacks, no detach |
+| `shims.cpp` | the KERNEL32, UCRT and bcrypt calls the surveyed mods import, nothing more. Any other import refuses the DLL before any of its code runs, named as `DLL!function` or `DLL!#ordinal`. `GetModuleHandleW(NULL)` gives a stand-in header that matches no game build |
+| `winfs.cpp`, `files.cpp` | file calls: `\` to `/`, `.` and `..` folded, each name matched without case, relative to the game folder; reads in the game folder and the loaded mods' folders, writes only in the calling DLL's own mod folder (`openat2` with `RESOLVE_BENEATH` under a pinned root, or a per-name `O_NOFOLLOW` walk); no FIFOs. A stream or handle answers only the mod that opened it; a refused load closes what its DLL opened |
+
+The menu calls `MenuRegister` and `MenuOpenPage` answer success and show nothing for a DLL. Checked by
+`sh build.sh linux test-pe` ([CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## Menu
 

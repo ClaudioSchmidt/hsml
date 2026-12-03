@@ -66,7 +66,8 @@ inline bool ModuleOf(const void* addr, char* path, size_t cap, uint64_t* base) {
     return true;
 }
 
-inline void* LoadLib(const char* path, char* log, size_t logCap, char* reason, size_t reasonCap) {
+inline void* LoadLib(const char* path, char* log, size_t logCap, char* reason, size_t reasonCap, char* how, size_t howCap) {
+    if (how && howCap) how[0] = 0;
     HMODULE m = LoadLibraryExA(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!m) {
         DWORD e = GetLastError();
@@ -77,6 +78,7 @@ inline void* LoadLib(const char* path, char* log, size_t logCap, char* reason, s
 }
 inline void* LibSym(void* lib, const char* name) { return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), name)); }
 inline void FreeLib(void* lib) { FreeLibrary(static_cast<HMODULE>(lib)); }
+inline bool LibFallbackOn() { return false; }   // (HS_LIB_FALLBACK is empty: the core never asks)
 
 inline uint64_t PageSize() { SYSTEM_INFO si; GetSystemInfo(&si); return si.dwPageSize; }
 inline uint64_t AllocGranularity() { SYSTEM_INFO si; GetSystemInfo(&si); return si.dwAllocationGranularity; }
