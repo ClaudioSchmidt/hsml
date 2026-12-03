@@ -163,10 +163,11 @@ std::string format_win(const char* fmt, const char* va) {
 // No exception may leave a shim: it would unwind through a Win64 thunk into DLL code. An allocation failure (or any
 // other exception) in the formatting is -1.
 u64 sh_vfprintf(u64, FILE* stream, const char* fmt, u64, const char* va) {
+  u64 caller = take_caller();   // (first, before the formatting runs anything)
   if (!stream || !fmt) return (u64)-1;
   std::string s;
   try { s = format_win(fmt, va); } catch (...) { return (u64)-1; }
-  return sh_stream_write(stream, s.data(), s.size()) ? (u64)s.size() : (u64)-1;
+  return sh_stream_write(stream, s.data(), s.size(), caller) ? (u64)s.size() : (u64)-1;
 }
 
 u64 sh_vsprintf(u64 options, char* buf, u64 count, const char* fmt, u64, const char* va) {
@@ -608,8 +609,9 @@ u32 sh_unmap_view(u64 addr) {
 }
 
 u32 sh_close_handle(void* h) {
+  u64 caller = take_caller();   // (first)
   teb_ensure();
-  { u32 ok; if (file_close_handle(h, ok)) return ok; }   // a file of files.cpp
+  { u32 ok; if (file_close_handle(h, ok, caller)) return ok; }   // a file of files.cpp
   std::lock_guard<std::mutex> g(g_fmu);
   auto it = g_handles.find(h);
   if (it == g_handles.end()) { set_last_error(ERR_INVALID_HANDLE); return 0; }

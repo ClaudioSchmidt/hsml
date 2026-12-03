@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "../../../hsml.h"
+#include "files.hpp"
 #include "image.hpp"
 #include "shims.hpp"
 #include "tls.hpp"
@@ -317,7 +318,12 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
     // registered before DllMain runs (it may be the code that faults: the crash handler names <dll>+0x<offset> from
     // the registry); a refusal takes it back out
     g_count.store(slot + 1, std::memory_order_release);
-    auto refuse = [&](const std::string& why, const std::string& player) {
+    auto refuse = [&](const std::string& why0, const std::string& player) {
+        // what the DLL opened in DllMain goes first: its base is free for the next DLL as soon as the image unmaps. Lock order:
+        // g_loadMu (held here) -> files.cpp's g_mu; nothing holds g_mu while it waits for g_loadMu (the file shims never load a
+        // DLL). When DllMain faulted inside a file shim (a bad buffer handed to fread), the guard's jump left g_mu held by this
+        // thread: files_forget_owner releases it first.
+        const std::string why = why0 + files_forget_owner(m.base);   // (said in the load-failure line: Say is silent before the first HsmlInit)
         g_count.store(slot, std::memory_order_release);
         m.base = m.size = 0;
         DropRoot(m);

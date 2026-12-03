@@ -239,9 +239,15 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         # (names the table does not have: a CRT call that is not ported, and a bcrypt function that is not SHA-256)
         printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nremove\n' > $D/fakecrt.def
         printf 'LIBRARY bcrypt.dll\nEXPORTS\nBCryptGenRandom\n' > $D/fakebc.def
-        for n in shk32 shstr shio shrt shbc filek32 filecrt fakecrt fakebc; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nCreateFileA\nReadFile\nWriteFile\nFindFirstFileA\nFindNextFileA\nFindClose\nCloseHandle\nVirtualAlloc\n' > $D/ownk32.def
+        for n in shk32 shstr shio shrt shbc filek32 filecrt ownk32 fakecrt fakebc; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
         $W $WF -DMARK='"marker-shim"' -DSHIMDLL -o $D/shim.dll tests/linux/pe/testdll.cpp $D/libshk32.a $D/libshstr.a $D/libshio.a $D/libshrt.a $D/libshbc.a
         $W $WF -DMARK='"marker-file"' -DFILEDLL -o $D/filedll.dll tests/linux/pe/testdll.cpp $D/libfilek32.a $D/libfilecrt.a
+        # (who may use an open stream or handle, tests/linux/pe/testdll.cpp OWNDLL: the owner and another mod)
+        $W $WF -DMARK='"marker-ownown"' -DOWNDLL -DROLE_OWN -o $D/ownown.dll tests/linux/pe/testdll.cpp $D/libownk32.a $D/libfilecrt.a
+        $W $WF -DMARK='"marker-ownusr"' -DOWNDLL -DROLE_USR -o $D/ownusr.dll tests/linux/pe/testdll.cpp $D/libownk32.a $D/libfilecrt.a
+        $W $WF -DMARK='"marker-owndm"' -DOWNDLL -DROLE_DM -DNOINIT -o $D/owndm.dll tests/linux/pe/testdll.cpp $D/libownk32.a $D/libfilecrt.a
+        $W $WF -DMARK='"marker-owndmf"' -DOWNDLL -DROLE_DM -DDMFREAD -DNOINIT -o $D/owndmf.dll tests/linux/pe/testdll.cpp $D/libownk32.a $D/libfilecrt.a
         $W $WF -DMARK='"marker-fakecrt"' -DFAKEIMP=remove -o $D/fakecrt.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakecrt.a
         $W $WF -DMARK='"marker-fakebc"' -DFAKEIMP=BCryptGenRandom -o $D/fakebc.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakebc.a
     fi
