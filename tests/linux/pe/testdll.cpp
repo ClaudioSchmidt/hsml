@@ -7,6 +7,8 @@
 //   NOINIT     no HsmlInit export (a DLL that is not a HSML mod: the loader unloads it)
 //   DMCRASH    DllMain writes through a null pointer (after the marker)
 //   DMFALSE    DllMain returns FALSE (after the marker): the load is refused
+//   ROLE_DM    (with OWNDLL) DllMain opens a file handle, a Find handle and a stream, then returns FALSE; with DMFREAD it
+//              instead opens a stream and freads into address 8: the fault is in libc, inside the shim, with files.cpp's lock held
 //   HDRWRITE   HsmlInit writes to the first byte of the image (the PE headers, which must be read-only)
 //   HOOKDLL    HsmlInit hooks the stand-in's f_80001000 (adds 20000 to what the chain behind it returns) and f_80001200
 //              (checks its four arguments, adds 5); with HOOKFAIL it then returns 0, so the core must take the hooks out;
@@ -29,6 +31,11 @@
 //              CreateFile/ReadFile/WriteFile/Find*/GetFileAttributes in the A and W forms and the CRT's fopen family, tries
 //              paths that lead out of the game and mod folders (all must fail, with the Windows error), and reads what
 //              GetModuleHandleW(NULL) and the PEB hand out as the main image. Each result is a "[filedll] ..." line.
+//   OWNDLL     (built twice: ROLE_OWN and ROLE_USR) who may use an open stream or handle. The owner opens a CRT stream, a
+//              CreateFile handle and a Find handle in its mod folder, tells their values in share.txt and, once the stand-in calls
+//              the f_80001000 it hooks (after every HsmlInit), uses them again. The other mod reads share.txt, tries the
+//              three on its own (all refused, "[ownusr] ..."), uses its own, and uses its own and ones it made through a call
+//              whose return address lies outside every DLL (a stub it builds: an unattributable caller, let through).
 // Every variant's DllMain writes the file MARK in the current directory (raw Linux syscalls: this DLL runs on Linux),
 // so a test can tell that process-attach ran (the file is there) or did not (it is not).
 #include "hsml.h"
@@ -197,6 +204,7 @@ static char g_mod[512];                  // the mod folder: HsmlInit's dir
 static char g_pb[4][640];
 static u16 g_wb[4][640];
 static int g_pi;
+#ifndef ROLE_DM   // the refusing DLL needs none of these
 static const char* M(const char* rel) { char* o = g_pb[g_pi++ & 3]; char* e = put(o, g_mod); e = put(e, rel); *e = 0; return o; }
 static const u16* W(const char* s) { u16* o = g_wb[g_pi++ & 3]; u16* e = o; while (*s) *e++ = static_cast<unsigned char>(*s++); *e = 0; return o; }
 static void* opn(bool wide, const char* p, unsigned acc, unsigned disp) {
@@ -236,6 +244,7 @@ static bool spit(bool wide, const char* p, unsigned disp, const char* text) {
     CloseHandle(h);
     return ok && n == len;
 }
+#endif
 alignas(8) static char g_fd[600];        // WIN32_FIND_DATAW (592 bytes) or WIN32_FIND_DATAA (320)
 static char* list(char* o, bool wide, const char* pat) {   // the matches of a pattern: [name size attributes], then how the listing ended
     SetLastError(0);
@@ -332,6 +341,124 @@ __attribute__((used, section(".rdata$T"))) extern const TlsDir _tls_used = {
 static u64 DetMany(void*, u64, u64, u64) { return 777; }   // (never calls on: nothing here needs the trampolines)
 #endif
 
+#ifdef OWNDLL
+typedef unsigned long long u64;
+extern "C" {
+__declspec(dllimport) void* CreateFileA(const char*, unsigned, unsigned, void*, unsigned, unsigned, void*);
+__declspec(dllimport) int ReadFile(void*, void*, unsigned, unsigned*, void*);
+__declspec(dllimport) int WriteFile(void*, const void*, unsigned, unsigned*, void*);
+__declspec(dllimport) void* FindFirstFileA(const char*, void*);
+__declspec(dllimport) int FindNextFileA(void*, void*);
+__declspec(dllimport) int FindClose(void*);
+__declspec(dllimport) int CloseHandle(void*);
+__declspec(dllimport) void* VirtualAlloc(void*, u64, unsigned, unsigned);
+struct CFile;
+__declspec(dllimport) CFile* fopen(const char*, const char*);
+__declspec(dllimport) int fclose(CFile*);
+__declspec(dllimport) u64 fread(void*, u64, u64, CFile*);
+__declspec(dllimport) char* fgets(char*, int, CFile*);
+__declspec(dllimport) int _fseeki64(CFile*, long long, int);
+__declspec(dllimport) long long _ftelli64(CFile*);
+__declspec(dllimport) int __stdio_common_vfprintf(u64, void*, const char*, void*, char*);
+}
+static void* const BAD = reinterpret_cast<void*>(~0ull);
+static char g_mod[512];
+static char g_pb[4][640];
+static int g_pi;
+[[maybe_unused]] static const char* M(const char* rel) { char* o = g_pb[g_pi++ & 3]; char* e = put(o, g_mod); e = put(e, rel); *e = 0; return o; }
+[[maybe_unused]] static int fwr(CFile* f, const char* fmt, ...) {
+    __builtin_va_list ap; __builtin_va_start(ap, fmt);
+    int r = __stdio_common_vfprintf(0, f, fmt, nullptr, reinterpret_cast<char*>(ap));
+    __builtin_va_end(ap);
+    return r;
+}
+#ifndef DMFREAD   // (the fread-fault variant opens no Find handle)
+alignas(8) static char g_fd[600];   // WIN32_FIND_DATAA (320)
+#endif
+#ifndef ROLE_DM
+static const HsmlApi* g_api;
+#endif
+#ifdef ROLE_OWN
+#define WHO "ownown"
+#else
+#define WHO "ownusr"
+#endif
+// a result: "<n>" or "NULL"; the Windows error after a failed handle call
+#ifndef ROLE_DM
+static char* num(char* o, long long v) { if (v < 0) { *o++ = '-'; v = -v; } return putn(o, static_cast<u64>(v), 10); }
+static char* err(char* o, unsigned long e) { o = put(o, " error "); return putn(o, e, 10); }
+#endif
+// What was opened: a stream, a file handle, a Find handle
+struct Mine { CFile* s; void* h; void* f; };
+#ifdef ROLE_OWN
+static Mine g_mine;   // the owner's
+#endif
+#ifdef ROLE_OWN
+typedef u64 (*FnO)(void*, u64, u64, u64);
+static FnO g_nextO;
+static u64 DetOwn(void* c, u64 a, u64 b, u64 d) {
+    static bool done;
+    if (!done) {
+        done = true;
+        char out[512], *o, buf[32];
+        // the stream: where it stands (the other mod's reads must not have moved it), a read, a write, the close
+        long long tl = _ftelli64(g_mine.s);
+        u64 r = fread(buf, 1, 4, g_mine.s); buf[r < 31 ? r : 31] = 0;
+        _fseeki64(g_mine.s, 0, 0);
+        int w = fwr(g_mine.s, "Z");
+        int c1 = fclose(g_mine.s);
+        o = put(out, "owner later: stream tell "); o = num(o, tl); o = put(o, " fread "); o = num(o, static_cast<long long>(r)); o = put(o, " ["); o = put(o, buf); o = put(o, "] printf "); o = num(o, w);
+        o = put(o, " fclose "); o = num(o, c1);
+        // the handle: its position, a write, the close
+        unsigned got = 0; int rf = ReadFile(g_mine.h, buf, 4, &got, nullptr); buf[got < 31 ? got : 31] = 0;
+        unsigned put1 = 0; int wf = WriteFile(g_mine.h, "Q", 1, &put1, nullptr);
+        int ch = CloseHandle(g_mine.h);
+        o = put(o, "; handle ReadFile "); o = num(o, rf); o = put(o, " ["); o = put(o, buf); o = put(o, "] WriteFile "); o = num(o, wf); o = put(o, " CloseHandle "); o = num(o, ch);
+        // the Find handle: the next entry is still there, then the end, then the close
+        SetLastError(0); int n1 = FindNextFileA(g_mine.f, g_fd);
+        SetLastError(0); int n2 = FindNextFileA(g_mine.f, g_fd); unsigned long e2 = GetLastError();
+        int cf = FindClose(g_mine.f);
+        o = put(o, "; find next "); o = num(o, n1); o = put(o, " then "); o = num(o, n2); o = err(o, e2); o = put(o, " close "); o = num(o, cf);
+        *o = 0; g_api->Log(WHO, out);
+    }
+    return g_nextO(c, a, b, d);
+}
+#endif
+#ifdef ROLE_USR
+// A call whose return address is in no DLL: a stub of our own (an executable page), a Win64 function that calls `fn` with the
+// first four arguments as given and the fifth (a stack argument: ReadFile's overlapped, CreateFileA's disposition) = fifth,
+// the sixth = 0x80 and the seventh = 0.
+static void* stub(void* fn, unsigned char fifth) {
+    static unsigned char* page; static int used;
+    if (!page) page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, 0x3000, 0x40));
+    unsigned char* p = page + 64 * used++;
+    static const unsigned char code[] = {
+        0x48, 0x83, 0xEC, 0x38,                                  // sub rsp, 0x38
+        0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00,    // mov qword [rsp+0x20], fifth
+        0x48, 0xC7, 0x44, 0x24, 0x28, 0x80, 0x00, 0x00, 0x00,    // mov qword [rsp+0x28], 0x80
+        0x48, 0xC7, 0x44, 0x24, 0x30, 0x00, 0x00, 0x00, 0x00,    // mov qword [rsp+0x30], 0
+        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,                      // mov rax, fn
+        0xFF, 0xD0,                                              // call rax
+        0x48, 0x83, 0xC4, 0x38,                                  // add rsp, 0x38
+        0xC3 };
+    for (unsigned i = 0; i < sizeof code; i++) p[i] = code[i];
+    p[9] = fifth;
+    u64 a = reinterpret_cast<u64>(fn);
+    for (int i = 0; i < 8; i++) p[33 + i] = static_cast<unsigned char>(a >> (8 * i));
+    return p;
+}
+static u64 hexval(const char* s) { u64 v = 0; for (;; s++) { char c = *s; int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; if (d < 0) return v; v = v * 16 + static_cast<u64>(d); } }
+typedef CFile* (*FOpen)(const char*, const char*);
+typedef int (*FClose)(CFile*);
+typedef u64 (*FRead)(void*, u64, u64, CFile*);
+typedef void* (*FCreate)(const char*, unsigned, unsigned, void*, unsigned, unsigned, void*);
+typedef int (*FRF)(void*, void*, unsigned, unsigned*, void*);
+typedef int (*FCH)(void*);
+typedef void* (*FFF)(const char*, void*);
+typedef int (*FFN)(void*, void*);
+#endif
+#endif
+
 extern "C" int __stdcall DllMain(void*, unsigned long reason, void*) {
     if (reason == 1) {
         long long fd = sc(257, -100, static_cast<long long>(reinterpret_cast<unsigned long long>(MARK)), 0x241, 0644);   // openat(AT_FDCWD, MARK, O_WRONLY|O_CREAT|O_TRUNC)
@@ -343,6 +470,17 @@ extern "C" int __stdcall DllMain(void*, unsigned long reason, void*) {
         *static_cast<volatile int*>(nullptr) = 1;
 #endif
 #ifdef DMFALSE
+        return 0;
+#endif
+#if defined(ROLE_DM) && defined(DMFREAD)
+        fread(reinterpret_cast<void*>(8), 1, 1, fopen("..\\mods\\04df\\own.txt", "rb"));
+        return 0;   // (never reached)
+#elif defined(ROLE_DM)
+        // opens a file handle (the first of the process: 0x1000), a Find handle (0x1008) and a stream in the game folder, and
+        // refuses its own load: files.cpp must close and drop all three before the image goes
+        CreateFileA("..\\mods\\05dm\\own.txt", 0x80000000u, 7, nullptr, 3, 0x80, nullptr);
+        FindFirstFileA("..\\mods\\05dm\\*.dat", g_fd);
+        fopen("..\\mods\\05dm\\own.txt", "rb");
         return 0;
 #endif
     }
@@ -443,6 +581,123 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
     o = put(o, ", MenuTakesPad = "); o = putn(o, static_cast<unsigned>(api->MenuTakesPad()), 10);
     *o = 0; api->Log("apidll", b);
     return g_nextScale != 0 && g_nextOf != 0;
+#elif defined(OWNDLL)
+    g_api = api;
+    { u64 n = 0; while (dir[n] && n < 500) { g_mod[n] = dir[n]; n++; } g_mod[n] = 0; }
+    char b[1024], *o;
+#ifdef ROLE_USR
+    char buf[64];
+#endif
+#ifdef ROLE_OWN
+    { // open one of each in the own folder, tell the values (share.txt), and use them later (DetOwn, when the host runs its hooked function)
+        g_mine.s = fopen(M("\\data.txt"), "r+");
+        g_mine.h = CreateFileA(M("\\data2.txt"), 0xC0000000u, 7, nullptr, 3, 0x80, nullptr);
+        g_mine.f = FindFirstFileA(M("\\*.dat"), g_fd);
+        o = put(b, "S="); o = putn(o, reinterpret_cast<u64>(g_mine.s), 16); o = put(o, " H="); o = putn(o, reinterpret_cast<u64>(g_mine.h), 16);
+        o = put(o, " F="); o = putn(o, reinterpret_cast<u64>(g_mine.f), 16); o = put(o, "\n"); *o = 0;
+        void* sh = CreateFileA(M("\\share.txt"), 0x40000000u, 7, nullptr, 2, 0x80, nullptr);
+        unsigned n = 0, len = 0; while (b[len]) len++;
+        int ok = sh != BAD && WriteFile(sh, b, len, &n, nullptr) && n == len;
+        if (sh != BAD) CloseHandle(sh);
+        g_nextO = reinterpret_cast<FnO>(api->Hook(WHO, 0x80001000, reinterpret_cast<void*>(DetOwn)));
+        o = put(b, "opened: stream "); o = put(o, g_mine.s ? "ok" : "NULL"); o = put(o, ", handle "); o = put(o, g_mine.h != BAD ? "ok" : "BAD");
+        o = put(o, ", find "); o = put(o, g_mine.f != BAD ? "ok" : "BAD"); o = put(o, ", share.txt "); o = put(o, ok ? "ok" : "FAILED"); o = put(o, ", hook "); o = put(o, g_nextO ? "ok" : "refused");
+        *o = 0; api->Log(WHO, b);
+        return g_mine.s && g_mine.h != BAD && g_mine.f != BAD && ok && g_nextO;
+    }
+#else
+    { // the other mod: the owner's values, from its folder
+        void* sh = CreateFileA(M("\\..\\10ow\\share.txt"), 0x80000000u, 7, nullptr, 3, 0x80, nullptr);
+        unsigned got = 0; buf[0] = 0;
+        if (sh != BAD) { ReadFile(sh, buf, 63, &got, nullptr); CloseHandle(sh); buf[got] = 0; }
+        CFile* os = nullptr; void* oh = BAD; void* of = BAD;
+        for (const char* c = buf; *c; c++) {
+            if (c[0] == 'S' && c[1] == '=') os = reinterpret_cast<CFile*>(hexval(c + 2));
+            if (c[0] == 'H' && c[1] == '=') oh = reinterpret_cast<void*>(hexval(c + 2));
+            if (c[0] == 'F' && c[1] == '=') of = reinterpret_cast<void*>(hexval(c + 2));
+        }
+        char rb[16] = {0}; unsigned n;
+        { // the owner's stream
+            u64 r = fread(rb, 1, 4, os);
+            char* g = fgets(rb, 8, os);
+            int sk = _fseeki64(os, 5, 0);
+            long long tl = _ftelli64(os);
+            int w = fwr(os, "Y");
+            int cl = fclose(os);
+            o = put(b, "other mod's stream: fread "); o = num(o, static_cast<long long>(r)); o = put(o, ", fgets "); o = put(o, g ? "text" : "NULL"); o = put(o, ", seek "); o = num(o, sk);
+            o = put(o, ", tell "); o = num(o, tl); o = put(o, ", printf "); o = num(o, w); o = put(o, ", fclose "); o = num(o, cl);
+            *o = 0; api->Log(WHO, b);
+        }
+        { // the owner's file handle
+            SetLastError(0); int r = ReadFile(oh, rb, 4, &n, nullptr); unsigned long e1 = GetLastError();
+            SetLastError(0); int w = WriteFile(oh, "Y", 1, &n, nullptr); unsigned long e2 = GetLastError();
+            SetLastError(0); int c = CloseHandle(oh); unsigned long e3 = GetLastError();
+            o = put(b, "other mod's handle: ReadFile "); o = num(o, r); o = err(o, e1); o = put(o, ", WriteFile "); o = num(o, w); o = err(o, e2); o = put(o, ", CloseHandle "); o = num(o, c); o = err(o, e3);
+            *o = 0; api->Log(WHO, b);
+        }
+        { // the owner's Find handle
+            SetLastError(0); int nx = FindNextFileA(of, g_fd); unsigned long e1 = GetLastError();
+            SetLastError(0); int c = FindClose(of); unsigned long e2 = GetLastError();
+            o = put(b, "other mod's find handle: FindNextFile "); o = num(o, nx); o = err(o, e1); o = put(o, ", FindClose "); o = num(o, c); o = err(o, e2);
+            *o = 0; api->Log(WHO, b);
+        }
+    }
+    { // its own: used by itself, then through the stub (an unattributable caller)
+        CFile* s = fopen(M("\\own.txt"), "rb");
+        void* h = CreateFileA(M("\\own.txt"), 0x80000000u, 7, nullptr, 3, 0x80, nullptr);
+        void* f = FindFirstFileA(M("\\*.txt"), g_fd);
+        char rb[16] = {0}; unsigned n = 0;
+        u64 r = fread(rb, 1, 5, s); rb[r < 15 ? r : 15] = 0;
+        int cs = fclose(s);
+        int rh = ReadFile(h, buf, 5, &n, nullptr); buf[n < 63 ? n : 63] = 0;
+        int ch = CloseHandle(h);
+        int nf = FindNextFileA(f, g_fd);
+        int cf = FindClose(f);
+        o = put(b, "own objects: stream fread "); o = num(o, static_cast<long long>(r)); o = put(o, " ["); o = put(o, rb); o = put(o, "] fclose "); o = num(o, cs);
+        o = put(o, ", handle ReadFile "); o = num(o, rh); o = put(o, " ["); o = put(o, buf); o = put(o, "] CloseHandle "); o = num(o, ch);
+        o = put(o, ", find next "); o = num(o, nf); o = put(o, " close "); o = num(o, cf);
+        *o = 0; api->Log(WHO, b);
+    }
+    { // its own objects, used from a call whose return address is in no DLL: let through
+        CFile* s = fopen(M("\\own.txt"), "rb");
+        void* h = CreateFileA(M("\\own.txt"), 0x80000000u, 7, nullptr, 3, 0x80, nullptr);
+        void* f = FindFirstFileA(M("\\*.txt"), g_fd);
+        char rb[16] = {0}; unsigned n = 0;
+        u64 r = reinterpret_cast<FRead>(stub(reinterpret_cast<void*>(fread), 0))(rb, 1, 5, s); rb[r < 15 ? r : 15] = 0;
+        int cs = reinterpret_cast<FClose>(stub(reinterpret_cast<void*>(fclose), 0))(s);
+        int rh = reinterpret_cast<FRF>(stub(reinterpret_cast<void*>(ReadFile), 0))(h, buf, 5, &n, nullptr); buf[n < 63 ? n : 63] = 0;
+        int ch = reinterpret_cast<FCH>(stub(reinterpret_cast<void*>(CloseHandle), 0))(h);
+        int nf = reinterpret_cast<FFN>(stub(reinterpret_cast<void*>(FindNextFileA), 0))(f, g_fd);
+        int cf = reinterpret_cast<FCH>(stub(reinterpret_cast<void*>(FindClose), 0))(f);
+        o = put(b, "unattributable caller on own objects: stream fread "); o = num(o, static_cast<long long>(r)); o = put(o, " ["); o = put(o, rb); o = put(o, "] fclose "); o = num(o, cs);
+        o = put(o, ", handle ReadFile "); o = num(o, rh); o = put(o, " ["); o = put(o, buf); o = put(o, "] CloseHandle "); o = num(o, ch);
+        o = put(o, ", find next "); o = num(o, nf); o = put(o, " close "); o = num(o, cf);
+        *o = 0; api->Log(WHO, b);
+    }
+    { // objects opened through the stub (owner unknown), used by this mod: let through
+        CFile* s = reinterpret_cast<FOpen>(stub(reinterpret_cast<void*>(fopen), 0))(M("\\own.txt"), "rb");
+        void* h = reinterpret_cast<FCreate>(stub(reinterpret_cast<void*>(CreateFileA), 3))(M("\\own.txt"), 0x80000000u, 7, nullptr, 3, 0x80, nullptr);
+        void* f = reinterpret_cast<FFF>(stub(reinterpret_cast<void*>(FindFirstFileA), 0))(M("\\*.txt"), g_fd);
+        char rb[16] = {0}; unsigned n = 0;
+        u64 r = fread(rb, 1, 5, s); rb[r < 15 ? r : 15] = 0;
+        int cs = fclose(s);
+        int rh = ReadFile(h, buf, 5, &n, nullptr); buf[n < 63 ? n : 63] = 0;
+        int ch = CloseHandle(h);
+        int nf = FindNextFileA(f, g_fd);
+        int cf = FindClose(f);
+        o = put(b, "objects of an unattributable caller: stream fread "); o = num(o, static_cast<long long>(r)); o = put(o, " ["); o = put(o, rb); o = put(o, "] fclose "); o = num(o, cs);
+        o = put(o, ", handle ReadFile "); o = num(o, rh); o = put(o, " ["); o = put(o, buf); o = put(o, "] CloseHandle "); o = num(o, ch);
+        o = put(o, ", find next "); o = num(o, nf); o = put(o, " close "); o = num(o, cf);
+        *o = 0; api->Log(WHO, b);
+    }
+    { // what a DLL whose load was refused had open (handles 0x1000 and 0x1008): gone, though this unattributable caller passes any owner check
+        SetLastError(0); int c1 = reinterpret_cast<FCH>(stub(reinterpret_cast<void*>(CloseHandle), 0))(reinterpret_cast<void*>(0x1000)); unsigned long e1 = GetLastError();
+        SetLastError(0); int c2 = reinterpret_cast<FCH>(stub(reinterpret_cast<void*>(FindClose), 0))(reinterpret_cast<void*>(0x1008)); unsigned long e2 = GetLastError();
+        o = put(b, "objects of a refused DLL: CloseHandle "); o = num(o, c1); o = err(o, e1); o = put(o, ", FindClose "); o = num(o, c2); o = err(o, e2);
+        *o = 0; api->Log(WHO, b);
+    }
+    return 1;
+#endif
 #elif defined(FILEDLL)
     char b[1024], *o, buf[64];
     { u64 n = 0; while (dir[n] && n < 500) { g_mod[n] = dir[n]; n++; } g_mod[n] = 0; }   // (dir is the mod folder)

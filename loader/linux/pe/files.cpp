@@ -127,6 +127,7 @@ struct Obj {
   std::vector<Found> list;
   size_t next = 0;
   size_t counted = 0;          // what it holds of g_findEntries
+  u64 owner = 0;               // the module (base) of the DLL that opened it; 0: not known (see module_id)
   Obj() = default;
   Obj(const Obj&) = delete;
   Obj& operator=(const Obj&) = delete;
@@ -134,11 +135,36 @@ struct Obj {
 };
 typedef std::shared_ptr<Obj> ObjP;
 std::mutex g_mu;
+// g_mu is taken only through MuLock, which notes on the thread that it holds it. A fault inside a shim while g_mu is held (a mod
+// that hands fread a bad buffer: the copy into it faults in libc) is caught by the DllMain crash guard when it happens in DllMain,
+// and its jump back skips MuLock's destructor: the thread is left owning g_mu. files_forget_owner, which the refused load calls
+// next on that thread, sees the note and releases it, so neither that call nor any later file call waits for it forever.
+thread_local bool t_holdsMu = false;
+struct MuLock {
+  MuLock() { g_mu.lock(); t_holdsMu = true; }
+  ~MuLock() { t_holdsMu = false; g_mu.unlock(); }
+  MuLock(const MuLock&) = delete;
+  MuLock& operator=(const MuLock&) = delete;
+};
 std::map<u64, ObjP> g_objs;
 size_t g_extraSlots = 0;       // slots held by file mappings (shims.cpp): the same cap
-std::set<FILE*> g_streams;     // the CRT streams fopen gave out: they count against the same cap as the handles (a mod that leaks
-                               // them would otherwise use up the game's descriptors)
+std::map<FILE*, u64> g_streams;   // the CRT streams fopen gave out, each with the module that opened it (0: not known): they count
+                               // against the same cap as the handles (a mod that leaks them would otherwise use up the game's descriptors)
 u64 g_nextHandle = 0x1000;     // (a heap pointer is never this small: no clash with the file mapping handles)
+
+// Who a call is from: the base of the loaded DLL that holds the return address `caller` (take_caller; 0: unknown, or in no DLL).
+// A base names one module for as long as it owns anything: an accepted module stays mapped for good, and a module whose load is
+// refused (DllMain FALSE or crashing, no TEB) is unmapped only after files_forget_owner has closed and dropped everything it
+// opened, so the next DLL that gets the same base inherits nothing. Lock-free (ModuleOf), so it is safe to call with g_mu held.
+u64 module_id(u64 caller) {
+  char path[8];
+  u64 base = 0;
+  if (!caller || !ModuleOf(reinterpret_cast<const void*>(caller), path, sizeof path, &base)) return 0;
+  return base;
+}
+// A stream or handle belongs to the mod that opened it: another mod that got hold of the value (the values are guessable, or
+// passed by a shared API) is refused. Only when BOTH sides are known: an owner or a caller that cannot be told is let through.
+bool foreign(u64 owner, u64 who) { return owner != 0 && who != 0 && owner != who; }
 
 // Writes only in the mod folder of the DLL that made the call. `caller` is the return address take_caller() gave (0: unknown).
 bool write_allowed(const std::string& host, u64 caller) {
@@ -147,23 +173,28 @@ bool write_allowed(const std::string& host, u64 caller) {
 }
 
 // Takes the object in (it is dropped, and its descriptor closed, when no handle is made); 0 with the error set.
-u64 new_handle(const ObjP& o) {
-  std::lock_guard<std::mutex> g(g_mu);
+u64 new_handle(const ObjP& o, u64 caller) {
+  MuLock g;
   if (g_objs.size() + g_streams.size() + g_extraSlots >= kMaxHandles) { set_last_error(ERR_TOO_MANY_OPEN); return 0; }
   if (o->find) {
     if (g_findEntries.load() + o->list.size() > find_budget()) { set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
     o->counted = o->list.size();
     g_findEntries += o->counted;
   }
+  o->owner = module_id(caller);
   u64 h = g_nextHandle; g_nextHandle += 8;
   g_objs.emplace(h, o);
   return h;
 }
-// The file behind a handle (nullptr: not a file handle of ours), kept alive for the caller.
-ObjP file_of(void* h) {
-  std::lock_guard<std::mutex> g(g_mu);
+// The file behind a handle (nullptr: not a file handle of ours, or one another mod opened: `api` says that refusal), kept alive
+// for the caller.
+ObjP file_of(void* h, const char* api, u64 caller) {
+  u64 who = module_id(caller);
+  MuLock g;
   auto it = g_objs.find((u64)h);
-  return it == g_objs.end() || it->second->find ? nullptr : it->second;
+  if (it == g_objs.end() || it->second->find) return nullptr;
+  if (foreign(it->second->owner, who)) { say_refusal(api, "handle", "opened by another mod"); return nullptr; }
+  return it->second;
 }
 
 u32 win_error_of(int e, const std::string& host) {
@@ -282,7 +313,7 @@ u64 create_file(const char* api, const std::string& win, u32 access, u32 disp, u
   { int fl = fcntl(fd, F_GETFL); if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
   if ((disp == 2 || disp == 5) && wr && ftruncate(fd, 0) != 0) { u32 e = win_error_of(errno, host); close(fd); set_last_error(e); return kInvalidHandle; }
   ObjP o = std::make_shared<Obj>(); o->fd = fd;
-  u64 h = new_handle(o);
+  u64 h = new_handle(o, caller);
   if (!h) return kInvalidHandle;   // (the error is set; o closes the descriptor)
   set_last_error((disp == 2 || disp == 4) && existed ? ERR_ALREADY_EXISTS : 0);
   return h;
@@ -307,7 +338,7 @@ bool fill_find(void* data, bool wide, const Found& f) {
   return true;
 }
 
-u64 find_first(const char* api, const std::string& pattern, void* data, bool wide) {
+u64 find_first(const char* api, const std::string& pattern, void* data, bool wide, u64 caller) {
   teb_ensure();
   if (!data) { set_last_error(ERR_INVALID_PARAMETER); return kInvalidHandle; }
   std::string pat = pattern;
@@ -344,18 +375,20 @@ u64 find_first(const char* api, const std::string& pattern, void* data, bool wid
   while (o->next < o->list.size() && !fill_find(data, wide, o->list[o->next])) o->next++;
   if (o->next >= o->list.size()) { set_last_error(ERR_FILE_NOT_FOUND); return kInvalidHandle; }
   o->next++;
-  u64 h = new_handle(o);
+  u64 h = new_handle(o, caller);
   if (!h) return kInvalidHandle;
   set_last_error(0);
   return h;
 }
 
-u32 find_next(void* h, void* data, bool wide) {
+u32 find_next(const char* api, void* h, void* data, bool wide, u64 caller) {
+  u64 who = module_id(caller);
   teb_ensure();
   if (!data) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
-  std::lock_guard<std::mutex> g(g_mu);
+  MuLock g;
   auto it = g_objs.find((u64)h);
   if (it == g_objs.end() || !it->second->find) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+  if (foreign(it->second->owner, who)) { say_refusal(api, "find handle", "opened by another mod"); set_last_error(ERR_INVALID_HANDLE); return 0; }
   Obj& o = *it->second;
   while (o.next < o.list.size()) {
     if (fill_find(data, wide, o.list[o.next++])) { set_last_error(0); return 1; }
@@ -415,7 +448,7 @@ FILE* sh_fopen(const char* path, const char* mode) {
     if (*m == '+') plus = true;
     else if (*m != 'b' && *m != 't') { errno = EINVAL; return nullptr; }
   }
-  { std::lock_guard<std::mutex> g(g_mu); if (g_objs.size() + g_streams.size() + g_extraSlots >= kMaxHandles) { errno = EMFILE; return nullptr; } }
+  { MuLock g; if (g_objs.size() + g_streams.size() + g_extraSlots >= kMaxHandles) { errno = EMFILE; return nullptr; } }
   std::string host, win(path, strnlen(path, kMaxWide + 1));
   uint32_t err = 0; const char* why = "";
   if (win.size() > kMaxWide) { errno = ENAMETOOLONG; return nullptr; }
@@ -443,46 +476,65 @@ FILE* sh_fopen(const char* path, const char* mode) {
   FILE* f = fdopen(fd, first == 'r' ? (plus ? "r+" : "r") : first == 'w' ? (plus ? "w+" : "w") : (plus ? "a+" : "a"));
   if (!f) { int e = errno; close(fd); errno = e; return nullptr; }
   { // (the check above and this insert are not one step: a thread that raced past it is turned back here)
-    std::lock_guard<std::mutex> g(g_mu);
+    MuLock g;
     if (g_objs.size() + g_streams.size() + g_extraSlots >= kMaxHandles) { fclose(f); errno = EMFILE; return nullptr; }
-    g_streams.insert(f);
+    g_streams.emplace(f, module_id(caller));
   }
   return f;
 }
-// A FILE* is used only if fopen gave it out and fclose has not taken it back: a stale or made-up pointer (a double fclose, a read
-// after fclose, a pointer into the host) is EBADF, never handed to libc. The host's own stdin, stdout and stderr are not ours either.
+// The entry of f for this caller, or end() with errno EBADF (a foreign stream is also said in hsml.log). g_mu must be held.
+static std::map<FILE*, u64>::iterator stream_of(FILE* f, const char* api, u64 who) {
+  auto it = g_streams.find(f);
+  if (it == g_streams.end()) { errno = EBADF; return g_streams.end(); }
+  if (foreign(it->second, who)) { say_refusal(api, "stream", "opened by another mod"); errno = EBADF; return g_streams.end(); }
+  return it;
+}
+// A FILE* is used only if fopen gave it out, fclose has not taken it back, and the mod using it is the one that opened it: a stale
+// or made-up pointer (a double fclose, a read after fclose, a pointer into the host) and a stream of another mod are EBADF, never
+// handed to libc. The host's own stdin, stdout and stderr are not ours either. The owner is the DLL of the return address
+// fopen came in with, the user the DLL of the call's own (take_caller): refused only when both are known and differ (a caller
+// that cannot be told is let through, as for the write check above).
 // g_mu is held across the libc call, so a concurrent fclose cannot free a stream that another thread is reading (the calls on a
-// regular file are short, and none of them takes another lock: no lock order to keep).
+// regular file are short, and none of them takes another lock: no lock order to keep; module_id is lock-free).
 int sh_fclose(FILE* f) {
-  std::lock_guard<std::mutex> g(g_mu);
-  if (g_streams.erase(f) == 0) { errno = EBADF; return -1; }
+  u64 who = module_id(take_caller());
+  MuLock g;
+  auto it = stream_of(f, "fclose", who);
+  if (it == g_streams.end()) return -1;   // (a refused fclose leaves the stream open and ours)
+  g_streams.erase(it);
   return fclose(f);
 }
 size_t sh_fread(void* buf, size_t size, size_t n, FILE* f) {
-  std::lock_guard<std::mutex> g(g_mu);
-  if (!g_streams.count(f)) { errno = EBADF; return 0; }
+  u64 who = module_id(take_caller());
+  MuLock g;
+  if (stream_of(f, "fread", who) == g_streams.end()) return 0;
   return fread(buf, size, n, f);
 }
 char* sh_fgets(char* buf, int n, FILE* f) {
-  std::lock_guard<std::mutex> g(g_mu);
-  if (!g_streams.count(f)) { errno = EBADF; return nullptr; }
+  u64 who = module_id(take_caller());
+  MuLock g;
+  if (stream_of(f, "fgets", who) == g_streams.end()) return nullptr;
   return fgets(buf, n, f);
 }
 int sh_fseeki64(FILE* f, int64_t off, int whence) {
-  std::lock_guard<std::mutex> g(g_mu);
-  if (!g_streams.count(f)) { errno = EBADF; return -1; }
+  u64 who = module_id(take_caller());
+  MuLock g;
+  if (stream_of(f, "_fseeki64", who) == g_streams.end()) return -1;
   return fseeko(f, (off_t)off, whence);
 }
 int64_t sh_ftelli64(FILE* f) {
-  std::lock_guard<std::mutex> g(g_mu);
-  if (!g_streams.count(f)) { errno = EBADF; return -1; }
+  u64 who = module_id(take_caller());
+  MuLock g;
+  if (stream_of(f, "_ftelli64", who) == g_streams.end()) return -1;
   return (int64_t)ftello(f);
 }
 // The write of the printf family: to a stream of ours, or to the host's stdout or stderr (which __acrt_iob_func hands out).
-bool sh_stream_write(FILE* f, const void* p, size_t n) {
+// `caller` is the return address the printf shim got (take_caller).
+bool sh_stream_write(FILE* f, const void* p, size_t n, u64 caller) {
   if (f == stdout || f == stderr) return fwrite(p, 1, n, f) == n;
-  std::lock_guard<std::mutex> g(g_mu);
-  if (!g_streams.count(f)) { errno = EBADF; return false; }
+  u64 who = module_id(caller);
+  MuLock g;
+  if (stream_of(f, "fwrite", who) == g_streams.end()) return false;
   return fwrite(p, 1, n, f) == n;
 }
 
@@ -504,13 +556,14 @@ u64 sh_create_file_a(const char* name, u32 access, u32, void*, u32 disp, u32 fla
 }
 
 u32 sh_read_file(void* h, void* buf, u32 n, u32* got, void* overlapped) {
+  u64 caller = take_caller();   // (first, see sh_fopen)
   teb_ensure();
   if (got) *got = 0;
   if (overlapped) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
-  ObjP o = file_of(h);   // (kept for the whole call: a CloseHandle meanwhile cannot close the descriptor under it)
+  ObjP o = file_of(h, "ReadFile", caller);   // (kept for the whole call: a CloseHandle meanwhile cannot close the descriptor under it)
   if (!o) { set_last_error(ERR_INVALID_HANDLE); return 0; }
   int fd = o->fd;
-  if (test_close_in_read(n)) { u32 ok; file_close_handle(h, ok); }
+  if (test_close_in_read(n)) { u32 ok; file_close_handle(h, ok, 0); }
   if (n && !buf) { set_last_error(ERR_NOACCESS); return 0; }
   u32 total = 0;
   while (total < n) {
@@ -525,10 +578,11 @@ u32 sh_read_file(void* h, void* buf, u32 n, u32* got, void* overlapped) {
 }
 
 u32 sh_write_file(void* h, const void* buf, u32 n, u32* put, void* overlapped) {
+  u64 caller = take_caller();
   teb_ensure();
   if (put) *put = 0;
   if (overlapped) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
-  ObjP o = file_of(h);   // (kept for the whole call, as in ReadFile)
+  ObjP o = file_of(h, "WriteFile", caller);   // (kept for the whole call, as in ReadFile)
   if (!o) { set_last_error(ERR_INVALID_HANDLE); return 0; }
   int fd = o->fd;
   if (n && !buf) { set_last_error(ERR_NOACCESS); return 0; }
@@ -544,25 +598,29 @@ u32 sh_write_file(void* h, const void* buf, u32 n, u32* put, void* overlapped) {
 }
 
 u64 sh_find_first_file_w(const uint16_t* pattern, void* data) {
+  u64 caller = take_caller();
   teb_ensure();
   std::string n;
   if (!wide_name(pattern, n)) return kInvalidHandle;
-  return find_first("FindFirstFileW", n, data, true);
+  return find_first("FindFirstFileW", n, data, true, caller);
 }
 u64 sh_find_first_file_a(const char* pattern, void* data) {
+  u64 caller = take_caller();
   teb_ensure();
   std::string n;
   if (!ansi_name(pattern, n)) return kInvalidHandle;
-  return find_first("FindFirstFileA", n, data, false);
+  return find_first("FindFirstFileA", n, data, false, caller);
 }
-u32 sh_find_next_file_w(void* h, void* data) { return find_next(h, data, true); }
-u32 sh_find_next_file_a(void* h, void* data) { return find_next(h, data, false); }
+u32 sh_find_next_file_w(void* h, void* data) { u64 caller = take_caller(); return find_next("FindNextFileW", h, data, true, caller); }
+u32 sh_find_next_file_a(void* h, void* data) { u64 caller = take_caller(); return find_next("FindNextFileA", h, data, false, caller); }
 
 u32 sh_find_close(void* h) {
+  u64 who = module_id(take_caller());
   teb_ensure();
-  std::lock_guard<std::mutex> g(g_mu);
+  MuLock g;
   auto it = g_objs.find((u64)h);
   if (it == g_objs.end() || !it->second->find) { set_last_error(ERR_INVALID_HANDLE); return 0; }
+  if (foreign(it->second->owner, who)) { say_refusal("FindClose", "find handle", "opened by another mod"); set_last_error(ERR_INVALID_HANDLE); return 0; }   // (not closed, not forgotten)
   g_objs.erase(it);
   set_last_error(0);
   return 1;
@@ -582,25 +640,57 @@ u32 sh_get_file_attributes_a(const char* name) {
 }
 
 bool slot_reserve() {
-  std::lock_guard<std::mutex> g(g_mu);
+  MuLock g;
   if (g_objs.size() + g_streams.size() + g_extraSlots >= kMaxHandles) return false;
   g_extraSlots++;
   return true;
 }
 void slot_release() {
-  std::lock_guard<std::mutex> g(g_mu);
+  MuLock g;
   if (g_extraSlots) g_extraSlots--;
 }
 
-bool file_close_handle(void* h, u32& ok) {
-  std::lock_guard<std::mutex> g(g_mu);
+bool file_close_handle(void* h, u32& ok, u64 caller) {
+  u64 who = module_id(caller);
+  MuLock g;
   auto it = g_objs.find((u64)h);
   if (it == g_objs.end()) return false;
+  if (foreign(it->second->owner, who)) {   // (not closed, not forgotten: the owner still has it)
+    say_refusal("CloseHandle", "handle", "opened by another mod");
+    set_last_error(ERR_INVALID_HANDLE); ok = 0; return true;
+  }
   if (it->second->find) { set_last_error(ERR_INVALID_HANDLE); ok = 0; return true; }   // (a Find handle is closed by FindClose)
   g_objs.erase(it);   // (the descriptor closes with the last reference: see Obj)
   set_last_error(0);
   ok = 1;
   return true;
+}
+
+std::string files_forget_owner(u64 base) {
+  size_t streams = 0, handles = 0;
+  // Only the DllMain crash guard's jump can leave this thread holding g_mu here (the file shims never load a DLL, so no shim
+  // frame is below this call): that frame is gone, so the lock is released for it. The tables are whole: what can fault under
+  // g_mu is the libc call or the copy into the mod's buffer, and no shim leaves a table half changed around either. A stream
+  // whose own lock libc left held by this thread still closes (glibc's stream locks are recursive per thread).
+  const bool stuck = t_holdsMu;
+  if (stuck) { t_holdsMu = false; g_mu.unlock(); }
+  if (base) {
+    MuLock g;
+    for (auto it = g_streams.begin(); it != g_streams.end();) {
+      if (it->second == base) { fclose(it->first); it = g_streams.erase(it); streams++; } else ++it;
+    }
+    for (auto it = g_objs.begin(); it != g_objs.end();) {
+      if (it->second->owner == base) { it = g_objs.erase(it); handles++; } else ++it;   // (a call in progress keeps its reference: the descriptor closes with it)
+    }
+  }
+  std::string note;
+  if (streams || handles) {
+    char b[160];
+    snprintf(b, sizeof b, "; it had left %zu stream(s) and %zu file or Find handle(s) open: closed", streams, handles);
+    note = b;
+  }
+  if (stuck) note += "; a file call of it faulted with the file table locked: released";
+  return note;
 }
 
 }  // namespace pe

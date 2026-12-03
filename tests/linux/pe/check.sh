@@ -396,6 +396,36 @@ DllMain reason 1 cnt 7" ]; then ok "$v: no thread-attach callback ran on the sec
     [ -z "$(ls -A outside-dir)" ] && ok "files: nothing was made in the folder a symlink points at" || no "files: outside-dir holds: $(ls -A outside-dir)"
     gone x "files: ..\\..\\x and ..\\x made nothing outside the mod and game folders"
     gone /tmp/hsml-pe-test-never "files: /tmp/hsml-pe-test-never was not made"
+    # ---- who may use an open stream or handle (files.cpp): the DLL in 10ow opens a CRT stream, a CreateFile handle and a Find handle and
+    # tells their values; the DLL in 20us (a second mod) tries all three on its own: refused (the stream with the usual failure return, the
+    # handles with ERROR_INVALID_HANDLE 6), nothing read, written, moved or closed; the owner then uses them (the host's hooked function
+    # runs after both HsmlInits). The user's own objects, used from a call whose return address is in no DLL, and objects made by such a
+    # call, are let through ----
+    rm -rf mods marker-* standin.out
+    dll 04df owndmf.dll df.dll; printf 'x' > mods/04df/own.txt; dll 05dm owndm.dll dm.dll; printf 'x' > mods/05dm/own.txt; printf 'y' > mods/05dm/f.dat; dll 10ow ownown.dll ow.dll; dll 20us ownusr.dll us.dll
+    printf '0123456789' > mods/10ow/data.txt; printf 'abcdefgh' > mods/10ow/data2.txt; printf 'A' > mods/10ow/a.dat; printf 'B' > mods/10ow/b.dat
+    printf 'hello' > mods/20us/own.txt; printf 'world' > mods/20us/own2.txt
+    # (timeout: the DLL in 04df faults in fread inside DllMain, with files.cpp's lock held; if the lock were not released, the next
+    # file call would wait for it forever)
+    LD_PRELOAD=./hsml/libhsml_preload.so timeout 60 ./bin/standin > /dev/null; rc=$?
+    [ $rc -ne 124 ] && ok "owners: the run ended by itself after a DllMain faulted inside a file shim" || no "owners: the run hit the 60 s timeout (files.cpp's lock left held by the fault?)"
+    has "04df/hsml/df.dll: load failed (DllMain crashed: signal 11 (segmentation fault, address 8) at " "owners: a DllMain that faults inside fread (bad buffer) is refused like any DllMain crash"
+    has "it had left 1 stream(s) and 0 file or Find handle(s) open: closed; a file call of it faulted with the file table locked: released" "owners: the lock the faulted fread held is released, and the stream it read is closed"
+    has "[ownown] opened: stream ok, handle ok, find ok, share.txt ok, hook ok" "owners: the first mod opened a stream, a file handle and a Find handle"
+    has "[ownusr] other mod's stream: fread 0, fgets NULL, seek -1, tell -1, printf -1, fclose -1" "owners: a stream another mod opened is refused by fread, fgets, _fseeki64, _ftelli64, the printf family and fclose"
+    has "[ownusr] other mod's handle: ReadFile 0 error 6, WriteFile 0 error 6, CloseHandle 0 error 6" "owners: a file handle another mod opened is ERROR_INVALID_HANDLE 6 for ReadFile, WriteFile and CloseHandle"
+    has "[ownusr] other mod's find handle: FindNextFile 0 error 6, FindClose 0 error 6" "owners: a Find handle another mod opened is ERROR_INVALID_HANDLE 6 for FindNextFile and FindClose"
+    has "[ownown] owner later: stream tell 0 fread 4 [0123] printf 1 fclose 0; handle ReadFile 1 [abcd] WriteFile 1 CloseHandle 1; find next 1 then 0 error 18 close 1" "owners: the refused calls changed nothing (position, entries) and closed nothing: the owner's stream, handle and Find handle still work, and it can close them"
+    has "[ownusr] objects of a refused DLL: CloseHandle 0 error 6, FindClose 0 error 6" "owners: what a DLL whose load was refused (DllMain FALSE) had open is closed and dropped before its image is unmapped, so the next DLL cannot inherit it"
+    has "it had left 1 stream(s) and 2 file or Find handle(s) open: closed" "owners: the drop of a refused DLL's open files is said in the load-failure line of hsml.log"
+    has "fclose refused" "owners: a refused fclose is said in hsml.log"
+    has "FindNextFileA refused" "owners: a refused FindNextFile is said in hsml.log"
+    [ "$(cat mods/10ow/data.txt)" = "Z123456789" ] && [ "$(cat mods/10ow/data2.txt)" = "abcdQfgh" ] && ok "owners: the other mod's refused writes reached neither file (only the owner's own writes did)" || no "owners: data.txt is \"$(cat mods/10ow/data.txt)\", data2.txt \"$(cat mods/10ow/data2.txt)\""
+    has "[ownusr] own objects: stream fread 5 [hello] fclose 0, handle ReadFile 1 [hello] CloseHandle 1, find next 1 close 1" "owners: a mod's own stream, handle and Find handle work as before"
+    has "[ownusr] unattributable caller on own objects: stream fread 5 [hello] fclose 0, handle ReadFile 1 [hello] CloseHandle 1, find next 1 close 1" "owners: a call whose return address is in no DLL is let through (the caller cannot be told)"
+    has "[ownusr] objects of an unattributable caller: stream fread 5 [hello] fclose 0, handle ReadFile 1 [hello] CloseHandle 1, find next 1 close 1" "owners: what a call from no DLL opened (no owner known) is let through for a DLL"
+    has "fread refused" "owners: a refused stream call is said in hsml.log"
+    has "ReadFile refused" "owners: a refused handle call is said in hsml.log"
     # the test hooks are in the test core only: the plain core (bin/libhsml-ship.so, built the way the shipped one is) has none of their names
     if grep -q HSML_PE_TEST bin/libhsml.so && ! grep -q HSML_PE_TEST bin/libhsml-ship.so; then ok "files: the test hooks are in the test core and not in the plain core"; else no "files: HSML_PE_TEST names: test core $(grep -c HSML_PE_TEST bin/libhsml.so), plain core $(grep -c HSML_PE_TEST bin/libhsml-ship.so)"; fi
     ./bin/winfstest > winfstest.out; [ $? -eq 0 ] && ok "winfstest: $(tail -1 winfstest.out)" || no "winfstest: $(grep FAIL winfstest.out | head -3 | tr '\n' ' ')"
