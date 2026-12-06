@@ -3,6 +3,17 @@
 Newest first. Spec tests (T1 to T21) are those of the HSML 2.1 spec; "Triforce" and "fritchii v6.1" are where a test
 ran.
 
+## 2.1.4
+
+- Fixed: on Longshot nightlies (seen with nightly-1179) every mod stayed off ("not installed: its HsmlInit returned
+  0"). The port's `hos_main_base` is now filled during its boot and still 0 when HSML starts, so HSML took the
+  layout for a different one. A 0 there now keeps the usual layout (main 80020000), which the port's `f_` names show.
+- Longshot nightlies: the game is `longshot-game.exe` (the launcher is `longshot.exe`); HSML knows it as the port
+  `longshot`, and the launcher beside it writes no `hsml.log`.
+- Longshot nightlies: moving the mouse over the menu turns no camera again (the port's mouse camera is now
+  `game_core::camera::mouse::update`; `hos_mouse_camera` is gone).
+- Switch module: only the new version.
+
 ## 2.1.3
 
 - Switch: the Mod Menu has the PC menu's title bar (name and version, X closes the menu) and is moved by dragging

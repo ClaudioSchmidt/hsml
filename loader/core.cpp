@@ -24,7 +24,7 @@
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
 
 #ifndef HSML_RELEASE   // (build.sh test-deps sets its own: its checks of "requires = hsml" don't follow the release)
-#define HSML_RELEASE "2.1.3"
+#define HSML_RELEASE "2.1.4"
 #endif
 #define HSML_PRINTF(f, a) __attribute__((format(gnu_printf, f, a)))   // (ucrt: C99 formats, %zu and %llx)
 
@@ -130,7 +130,13 @@ void MemLayout(u64* mem, u64* main) {
         if (b[0] == 0x48 && b[1] == 0xb8 && b[10] == 0xc3) { memcpy(mem, b + 2, 8); memFrom = "the port's hos_guest_base"; }
         else memFrom = "assumed: the port's hos_guest_base is not a constant, not read";
     }
-    if (u64 d = HostSym("hos_main_base")) { memcpy(main, reinterpret_cast<const void*>(d), 8); mainFrom = "the port's hos_main_base"; }
+    // Longshot nightly ~1100+ (seen in 1179): hos_main_base is writable data the port fills during its boot, still 0 at
+    // the exe's entry point, where HSML starts. 0 is no layout: the f_<guest address> names keep 80020000 then
+    if (u64 d = HostSym("hos_main_base")) {
+        u64 v; memcpy(&v, reinterpret_cast<const void*>(d), 8);
+        if (v) { *main = v; mainFrom = "the port's hos_main_base"; }
+        else mainFrom = "assumed: the port's hos_main_base is still 0 (set during its boot)";
+    }
     bool same = *mem == MEM_BASE && *main == MAIN_BASE;
     Logf(same ? HSML_LOG_INFO : HSML_LOG_ERROR, nullptr, "memory: guest base %llx (%s), main %llx (%s)%s",
          static_cast<unsigned long long>(*mem), memFrom, static_cast<unsigned long long>(*main), mainFrom,
@@ -705,6 +711,7 @@ void LoadMods() {
 // (Linux: the same names without .exe; a port is the binary, bin/hookshot, not its launcher script)
 const struct { const char* exe; const char* port; } kKnown[] = {
     {"hookshot" HS_EXE, "hookshot"}, {"longshot" HS_EXE, "longshot"}, {"triforce" HS_EXE, "triforce"}, {"relink-game" HS_EXE, "relink"},
+    {"longshot-game" HS_EXE, "longshot"},   // Longshot nightlies ~1100+: the game is longshot-game.exe, longshot.exe the launcher
 };
 
 void PortOf(const char* exe, bool* known) {
@@ -736,6 +743,9 @@ void Start(const char* proxy, const char* how) {
         char inBin[HS_PATH];
         snprintf(inBin, sizeof inBin, "%s" HS_SEP "bin" HS_SEP "%s", g_dir, strrchr(g_exe, HS_SEPC) + 1);
         if (os::StrICmp(inBin, g_exe) && os::Exists(inBin)) return;
+        char game[HS_PATH];   // Longshot nightlies: <game>\longshot.exe (launcher) starts <game>\longshot-game.exe
+        snprintf(game, sizeof game, "%s" HS_SEP "longshot-game" HS_EXE, g_dir);
+        if (os::Exists(game)) return;
     }
     if (!known && !syms) return;
     KeepOldLogs();

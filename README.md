@@ -7,7 +7,7 @@ HSML is the mod loader and in-game Mod Menu I use for my mods of The Legend of Z
 
 | | |
 |---|---|
-| Version | 2.1.3 (API version 4, Switch menu version 4) |
+| Version | 2.1.4 (API version 4, Switch menu version 4) |
 | Runs on | Windows, Linux, Switch / emulator |
 | Game | OoT (Switch 2) 1.1.1, title 0400486024DEC000 |
 | Download | [GameBanana](https://gamebanana.com/mods/741559) |
@@ -42,6 +42,7 @@ A port update can break a mod until the mod is updated. Tests per release: [docs
 **Windows**
 
 1. Extract the PC zip into the port's root folder: the one holding `bin\`, or the exe when there is no `bin\`.
+   Longshot launcher: the launcher's "Open versions folder", then `<version>\builds\default` (holds `longshot-game.exe`).
 2. Extract each mod into the same folder.
 3. Start the game. `hsml.log` in the root folder lists each mod as `loaded`, or why not.
 
@@ -302,7 +303,7 @@ curl -L -o vendor/stb_image.h https://raw.githubusercontent.com/nothings/stb/mas
 sh build.sh                  # out/: mfplat.dll, hsml.dll, hsml-ui.dll, hsml-example.dll, ui_preview.exe
 sh build.sh test all         # offline: how many f_ functions HSML can hook in a port's exe
 sh build.sh ui-check         # offline: the menu at 8 sizes, layout and pad checks
-python release/pack.py       # release/hsml-windows-v2.1.3.zip and release/hsml-mod-menu-switch-v2.1.3.zip
+python release/pack.py       # release/hsml-windows-v2.1.4.zip and release/hsml-mod-menu-switch-v2.1.4.zip
 
 # Switch (Git Bash)
 sh switch/host/build.sh      # out/switch/HSML/exefs/subsdk3
@@ -312,7 +313,7 @@ sh example/switch/build.sh   # out/switch/HSML Example/exefs/subsdk4
 sh build.sh linux            # out/linux/hsml/ (stage 0, core, hsml-start.sh, libhsml-ui.so), out/linux/hsml-example.so
 sh build.sh linux ui-check   # offline: the Linux menu at 8 sizes
 sh build.sh linux ui-test    # offline: the Linux menu's input in a stand-in port
-python release/pack.py linux # release/hsml-linux-v2.1.3.zip
+python release/pack.py linux # release/hsml-linux-v2.1.4.zip
 ```
 
 Every check and what it proves: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).

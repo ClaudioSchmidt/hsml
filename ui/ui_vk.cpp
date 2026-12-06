@@ -794,6 +794,9 @@ extern "C" __declspec(dllexport) int HsmlUiStart(const HsmlApi* api) {
     // a failed hook leaves a null o_npad: that forwarder is then simply not ours (its detour was never installed)
     // the ports' mouse camera (a host function: HostSym / HookHost, API v1 fields)
     u64 mc = api->HostSym ? api->HostSym("hos_mouse_camera") : 0;
+    // Longshot nightlies (seen in 1179): the mouse camera is Rust, game_core::camera::mouse::update(cam), the same call in
+    // the same place. Its name carries the crate's hash: a nightly with another hash finds nothing (logged as before)
+    if (!mc && api->HostSym) mc = api->HostSym("_RNvNtNtCs9ufMulZCz3R_9game_core6camera5mouse6update");
     g_take = api->HostSym ? reinterpret_cast<MouseTakeFn>(api->HostSym("hos_mouse_take")) : nullptr;
     if (mc && g_take && api->HookHost) o_mcam = reinterpret_cast<MouseCamFn>(api->HookHost("hsml-ui", mc, reinterpret_cast<void*>(D_mcam)));
     UiLog("mouse over the menu: %s", o_mcam ? "its moves turn no camera (the port's mouse camera is hooked)" : "the port's mouse camera was not found: moving it over the menu may still turn the camera");
