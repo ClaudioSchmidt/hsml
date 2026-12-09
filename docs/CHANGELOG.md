@@ -3,11 +3,30 @@
 Newest first. Spec tests (T1 to T21) are those of the HSML 2.1 spec; "Triforce" and "fritchii v6.1" are where a test
 ran.
 
+## 2.1.5
+
+- Fixed: on Longshot 4.x builds made by players' launchers the pad did not open or work the menu (1 of 5 pad reads
+  hooked; hsml#5). Such a build is made from another exefs, so the SDK's functions move. The menu now finds the 5
+  pad reads through their import thunks in main (`sdk/hsml_thunk.hpp`, also for mods), and logs a moved one.
+- README: installing per port, and Longshot 4.x: start with `Longshot.exe` in the version's folder; the launcher's
+  Play runs the game in a sandbox that can't read `hsml\`.
+- ReKarina (2.0.10): HSML loads (`dwmapi.dll` beside `game\Rekarina.exe`: its exe imports no `mfplat`; `winmm`
+  would overwrite OptiScaler's in Triforce), the menu opens (keyboard and pad) and
+  mods built with this SDK run there. Its `f_` names start at 7000000000, its guest memory has base 0, it imports
+  Vulkan instead of loading it, its thunks look their target up when they run, and its register context keeps sp at
+  +0x100 and v0.. at +0x200. Mods built with an older SDK stay off there.
+- SDK: the layout is read at start (`Main()`, `P`, `Rd`, `HsMem()`), `Ctx::SP()` replaces the `sp` field and
+  `S(i)` follows the port. `HostOf` / `Hook` / `CallGuest` take main's addresses in the usual layout everywhere; compare
+  a value read from the game (a ctx's lr) with `G(address)`. `HsmlBehindThunk` hooks a thunk that looks its target up
+  at run time (`onThunk`).
+  `GuestHeapPtr` follows the layout too: in ReKarina (heap at 0x1xxxxxxxx) it checks that the memory is readable.
+
 ## 2.1.4
 
 - Fixed: on Longshot nightlies (seen with nightly-1179) every mod stayed off ("not installed: its HsmlInit returned
   0"). The port's `hos_main_base` is now filled during its boot and still 0 when HSML starts, so HSML took the
   layout for a different one. A 0 there now keeps the usual layout (main 80020000), which the port's `f_` names show.
+  Found the same way by @Zorkats in hsml#3.
 - Longshot nightlies: the game is `longshot-game.exe` (the launcher is `longshot.exe`); HSML knows it as the port
   `longshot`, and the launcher beside it writes no `hsml.log`.
 - Longshot nightlies: moving the mouse over the menu turns no camera again (the port's mouse camera is now

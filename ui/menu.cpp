@@ -123,7 +123,7 @@ const char* KeyHint(int k) {
     }
 }
 const char* const HSML_AUTHOR = "ClaudioSchmidt";   // (the GitHub name, as the mods have it)
-const Link HSML_LINKS[] = {{"GameBanana", "https://gamebanana.com/mods/741559"}, {"GitHub", "https://github.com/ClaudioSchmidt/hsml"}};   // HSML's own pages: Source in About
+const Link HSML_LINKS[] = {{"GameBanana", "https://gamebanana.com/tools/25276"}, {"GitHub", "https://github.com/ClaudioSchmidt/hsml"}};   // HSML's own pages: Source in About
 // recording the open buttons: 0 off, 1 waiting until the pad is let go, 2 recording (pad thread; the result goes to
 // g_capResult, which the menu's frame takes and saves)
 volatile int g_padCap, g_capResult = -1;

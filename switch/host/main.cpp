@@ -21,7 +21,7 @@
 
 namespace nn::fs { Result MountSdCard(char const* mount); }   // (the mods import it the same way)
 
-#define HSML_RELEASE "2.1.4"
+#define HSML_RELEASE "2.1.5"
 
 namespace {
 
@@ -165,7 +165,7 @@ extern "C" void HsmlImAssert(const char* expr, const char* file, int line) {
 #define HSML_NX_RELEASE HSML_RELEASE
 #define HSML_NX_AUTHOR "ClaudioSchmidt"
 #define HSML_NX_ABOUT "The shared Mod Menu for Switch mods: installed once, it shows every mod's settings page and keeps the log."
-#define HSML_NX_META "link = GameBanana | https://gamebanana.com/mods/741559\nlink = GitHub | https://github.com/ClaudioSchmidt/hsml\nlicense = MIT\n"
+#define HSML_NX_META "link = GameBanana | https://gamebanana.com/tools/25276\nlink = GitHub | https://github.com/ClaudioSchmidt/hsml\nlicense = MIT\n"
 #define HSML_NX_BRAND "HSML Mod Menu"
 #define HSML_NX_BRAND_SHORT "HSML"
 #define HSML_NX_NO_ENTRY

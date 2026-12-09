@@ -7,10 +7,10 @@ HSML is the mod loader and in-game Mod Menu I use for my mods of The Legend of Z
 
 | | |
 |---|---|
-| Version | 2.1.4 (API version 4, Switch menu version 4) |
+| Version | 2.1.5 (API version 4, Switch menu version 4) |
 | Runs on | Windows, Linux, Switch / emulator |
 | Game | OoT (Switch 2) 1.1.1, title 0400486024DEC000 |
-| Download | [GameBanana](https://gamebanana.com/mods/741559) |
+| Download | [GameBanana](https://gamebanana.com/tools/25276) |
 | License | MIT-0 (MIT No Attribution) |
 | Mods using it | [Immersive Camera](https://github.com/ClaudioSchmidt/oot-immersive-camera), [Ragdoll Button](https://github.com/ClaudioSchmidt/oot-ragdoll-button) |
 | Write your own mod | [Write a mod](#write-a-mod), [docs/WRITING-A-MOD.md](docs/WRITING-A-MOD.md), [AGENTS.md](AGENTS.md) |
@@ -41,10 +41,21 @@ A port update can break a mod until the mod is updated. Tests per release: [docs
 
 **Windows**
 
-1. Extract the PC zip into the port's root folder: the one holding `bin\`, or the exe when there is no `bin\`.
-   Longshot launcher: the launcher's "Open versions folder", then `<version>\builds\default` (holds `longshot-game.exe`).
-2. Extract each mod into the same folder.
-3. Start the game. `hsml.log` in the root folder lists each mod as `loaded`, or why not.
+1. Find the game folder of your port (table below).
+2. Extract the PC zip there: `mfplat.dll`, `dwmapi.dll` and `hsml\` sit beside the game's exe (or beside `bin\`).
+3. Extract each mod into the same folder: its files go to `mods\<mod name>\`.
+4. Start the game as the table says. `hsml.log` in the game folder lists each mod as `loaded`, or why not.
+
+| Port | Game folder (extract here) | Start |
+|---|---|---|
+| Hookshot, ReLink | the folder holding `bin\` | as usual |
+| Triforce | the folder holding `Triforce.exe` | as usual |
+| ReKarina | `game\` (holds `Rekarina.exe`) | as usual |
+| Longshot v3.x | the folder holding `bin\` | as usual |
+| Longshot 4.x (Longshot Launcher) | Launcher > Versions > open your version's folder > `builds\` > the one folder in it (`default` or a random name). It holds `longshot-game.exe` | **`Longshot.exe` in the version's folder** (make a desktop shortcut). The launcher's Play starts the game in a sandbox that can't read `hsml\`: no mods, no `hsml.log` |
+
+- Longshot 4.x: a new version gets a new folder. Install HSML and the mods there again.
+- Longshot 4.x: romfs / exefs mods still go through the launcher's own mod list; only HSML mods go to `mods\` in the game folder.
 
 **Linux**
 
@@ -62,7 +73,7 @@ A port update can break a mod until the mod is updated. Tests per release: [docs
 
 | | Windows | Linux | Switch / emulator |
 |---|---|---|---|
-| Starts HSML | `mfplat.dll`, `bin\mfplat.dll` | `hsml/hsml-start.sh`, `hsml/libhsml_preload.so` | the system |
+| Starts HSML | `mfplat.dll`, `bin\mfplat.dll`, `dwmapi.dll` (ReKarina) | `hsml/hsml-start.sh`, `hsml/libhsml_preload.so` | the system |
 | Core | `hsml\hsml.dll` | `hsml/libhsml.so` | `HSML/exefs/subsdk3` |
 | Menu | `hsml\hsml-ui.dll` | `hsml/libhsml-ui.so` | in `subsdk3` |
 | A mod | `mods\<name>\hsml\<mod>.dll` | `mods/<name>/hsml/<mod>.so` | `<mod folder>/exefs/subsdkN` |
@@ -70,7 +81,7 @@ A port update can break a mod until the mod is updated. Tests per release: [docs
 | Log | `hsml.log`, `hsml\hsml-1.log`, `hsml\hsml-2.log` | the same | the emulator's log, lines tagged `[hsml]` |
 | Menu settings | `hsml\hsml.txt` | `hsml/hsml.txt` | `sdmc:/OoT-Mods/mod_menu.txt` |
 | Update | extract over the old version | extract over the old version | replace the folder `HSML` |
-| Uninstall | delete both `mfplat.dll`, `hsml\` and the mods | delete `hsml/` and the mods | delete the folder `HSML` |
+| Uninstall | delete `mfplat.dll` (root and `bin\`), `dwmapi.dll`, `hsml\` and the mods | delete `hsml/` and the mods | delete the folder `HSML` |
 
 - Windows, from 1.2 or older: first delete `dbghelp.dll` and `winmm.dll` (root and `bin\`).
 - Windows, Linux: a mod is off when its folder name starts with `_` or `-`.
@@ -221,7 +232,8 @@ requires = hsml 2.1
 ### Windows
 
 1. Every port imports Media Foundation, so Windows loads the proxy `mfplat.dll` from beside the exe. Its `DllMain`
-   fills the forwarders to `System32\mfplat.dll` and writes a 14-byte jump over the exe's entry point.
+   fills the forwarders to `System32\mfplat.dll` and writes a 14-byte jump over the exe's entry point. ReKarina
+   imports no `mfplat`: there `dwmapi.dll` does the same. Both in one process: the core starts once.
 2. At the entry point, on the main thread and outside the loader lock, the proxy puts the 14 bytes back and loads
    `hsml\hsml.dll`.
 3. The core reads the exe's `f_<guest address>` symbols (COFF table, or `<exe>.map` with a matching timestamp), loads
@@ -303,7 +315,7 @@ curl -L -o vendor/stb_image.h https://raw.githubusercontent.com/nothings/stb/mas
 sh build.sh                  # out/: mfplat.dll, hsml.dll, hsml-ui.dll, hsml-example.dll, ui_preview.exe
 sh build.sh test all         # offline: how many f_ functions HSML can hook in a port's exe
 sh build.sh ui-check         # offline: the menu at 8 sizes, layout and pad checks
-python release/pack.py       # release/hsml-windows-v2.1.4.zip and release/hsml-mod-menu-switch-v2.1.4.zip
+python release/pack.py       # release/hsml-windows-v2.1.5.zip and release/hsml-mod-menu-switch-v2.1.5.zip
 
 # Switch (Git Bash)
 sh switch/host/build.sh      # out/switch/HSML/exefs/subsdk3
@@ -313,7 +325,7 @@ sh example/switch/build.sh   # out/switch/HSML Example/exefs/subsdk4
 sh build.sh linux            # out/linux/hsml/ (stage 0, core, hsml-start.sh, libhsml-ui.so), out/linux/hsml-example.so
 sh build.sh linux ui-check   # offline: the Linux menu at 8 sizes
 sh build.sh linux ui-test    # offline: the Linux menu's input in a stand-in port
-python release/pack.py linux # release/hsml-linux-v2.1.4.zip
+python release/pack.py linux # release/hsml-linux-v2.1.5.zip
 ```
 
 Every check and what it proves: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
@@ -327,7 +339,7 @@ Every check and what it proves: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
 - Switch: run in the emulators Fritchii and Lichii only. Real Switch 2 hardware is not tested.
 - Linux: tested in WSL with a software renderer only (see [Tested](#tested)); Steam not tested.
 - The Windows build under Proton or Wine (`WINEDLLOVERRIDES="mfplat=n,b"`): not tested.
-- Windows: a tool that also ships `mfplat.dll` cannot run beside HSML.
+- Windows: a tool that also ships `mfplat.dll` (or, in ReKarina, `dwmapi.dll`) cannot run beside HSML.
 
 ## Docs
 
@@ -349,4 +361,4 @@ Every check and what it proves: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
 - Not part of, or made by the authors of, Hookshot, Longshot, Triforce or ReLink
 
 Code written with Claude Opus 5.5 and Claude Fable 5.2 (Anthropic); idea, design, decisions and testing by
-ClaudioSchmidt. Breakdown on the [GameBanana page](https://gamebanana.com/mods/741559).
+ClaudioSchmidt. Breakdown on the [GameBanana page](https://gamebanana.com/tools/25276).

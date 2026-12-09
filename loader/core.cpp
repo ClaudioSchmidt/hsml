@@ -24,7 +24,7 @@
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
 
 #ifndef HSML_RELEASE   // (build.sh test-deps sets its own: its checks of "requires = hsml" don't follow the release)
-#define HSML_RELEASE "2.1.4"
+#define HSML_RELEASE "2.1.5"
 #endif
 #define HSML_PRINTF(f, a) __attribute__((format(gnu_printf, f, a)))   // (ucrt: C99 formats, %zu and %llx)
 
@@ -115,7 +115,13 @@ void KeepOldLogs() {
 }
 
 syms::Table g_syms;
-u64 HostOf(u64 guest) { return g_syms.HostOf(guest); }
+// A port whose main is not at 80020000 (ReKarina: 7000000000, the same game build): an address in main written for the
+// usual layout (a mod's constant, f_82b50de0) is taken as the same offset in this port's main. kMainSize: main's size
+// in this game build ("loaded main at 0x7000000000 size 0x4ea0000" in ReKarina's log). Set once by Start, before mods
+u64 g_mainNow = MAIN_BASE;
+constexpr u64 kMainSize = 0x4ea0000;
+u64 Native(u64 g) { return g_mainNow != MAIN_BASE && g >= MAIN_BASE && g < MAIN_BASE + kMainSize ? g - MAIN_BASE + g_mainNow : g; }
+u64 HostOf(u64 guest) { return g_syms.HostOf(Native(guest)); }
 u64 HostSym(const char* name) { return name ? g_syms.Find(name) : 0; }
 
 // The guest memory layout the port uses. hos_guest_base is a function `movabs rax, <base>; ret` in all four ports
@@ -136,6 +142,15 @@ void MemLayout(u64* mem, u64* main) {
         u64 v; memcpy(&v, reinterpret_cast<const void*>(d), 8);
         if (v) { *main = v; mainFrom = "the port's hos_main_base"; }
         else mainFrom = "assumed: the port's hos_main_base is still 0 (set during its boot)";
+    }
+    // ReKarina (2.0.10, 2026-12-09) has neither symbol: its recompiled code uses guest addresses as host addresses (guest
+    // base 0) and its loader puts main at 0x7000000000 ("loaded main at 0x7000000000" in game/logs/rekarina.log; its f_
+    // names start there). Same game build: main's offsets match the other ports'
+    if (!HostSym("hos_guest_base") && !HostSym("hos_main_base") && !strcmp(g_port, "rekarina")) {
+        *mem = 0; *main = 0x7000000000ull;
+        memFrom = mainFrom = "ReKarina's layout (guest memory at its own addresses, main where its loader puts it)";
+        Info(nullptr, "memory: guest base 0, main 7000000000 (%s): mods built with HSML 2.1.5's SDK or later follow it, older ones stay off", memFrom);
+        return;
     }
     bool same = *mem == MEM_BASE && *main == MAIN_BASE;
     Logf(same ? HSML_LOG_INFO : HSML_LOG_ERROR, nullptr, "memory: guest base %llx (%s), main %llx (%s)%s",
@@ -712,6 +727,7 @@ void LoadMods() {
 const struct { const char* exe; const char* port; } kKnown[] = {
     {"hookshot" HS_EXE, "hookshot"}, {"longshot" HS_EXE, "longshot"}, {"triforce" HS_EXE, "triforce"}, {"relink-game" HS_EXE, "relink"},
     {"longshot-game" HS_EXE, "longshot"},   // Longshot nightlies ~1100+: the game is longshot-game.exe, longshot.exe the launcher
+    {"rekarina" HS_EXE, "rekarina"},        // ReKarina: <install>\game\Rekarina.exe (the one beside game\ is its launcher: no f_)
 };
 
 void PortOf(const char* exe, bool* known) {
@@ -760,6 +776,7 @@ void Start(const char* proxy, const char* how) {
     g_hookLock.Init();
     u64 mem, main;
     MemLayout(&mem, &main);
+    g_mainNow = main;
     g_api = {HSML_VERSION, sizeof(HsmlApi), mem, main, g_dir, HostOf, Hook, ApiLog, HostSym, HookHost,
              g_port, g_exe, HSML_RELEASE, MenuRegister, MenuOpenPage, MenuIsOpen, MenuTakesPad, ApiLogLevel};
     LoadUi();
@@ -789,6 +806,7 @@ int main(int argc, char** argv) {
     if (!syms::Load(g_syms, argv[1], base)) { Err(nullptr, "symbols: %s", g_syms.why.c_str()); return 1; }
     Info(nullptr, "port %s: %zu guest functions, from the %s", g_port, g_syms.guest.size(), g_syms.source.c_str());
     u64 mem, main; MemLayout(&mem, &main);
+    g_mainNow = main;
     ImageOf(base);
     int bad = 0;
     for (int i = 2; i < argc; i++) {

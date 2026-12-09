@@ -64,7 +64,9 @@ typedef struct HsmlApi {
     uint64_t memBase;   // host = guest + memBase (read from the port's hos_guest_base where it has one)
     uint64_t mainBase;  // guest address of the game's main module (from the port's hos_main_base where it has one, else 0x80020000)
     const char* gameDir;   // <game>: the exe's folder, or the one above it when the exe is in bin\ (Hookshot, ReLink)
-    // host address of f_<guest>, 0 if this build of the game has no such function
+    // host address of f_<guest>, 0 if this build of the game has no such function. HostOf and Hook take an address in
+    // main as in the usual layout (main at 0x80020000) on every port: where main is elsewhere (2.1.5, ReKarina: mainBase
+    // 0x7000000000) the loader takes the same offset in this port's main
     uint64_t (*HostOf)(uint64_t guest);
     // detour f_<guest> to `detour` (same signature); returns what the detour calls to go on (the original, or the
     // detour of a mod that hooked it before), 0 on failure. Several mods may hook one function: the last one runs first.

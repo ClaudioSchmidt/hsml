@@ -15,6 +15,7 @@
 // own pad hook sees the cleared states too.
 // Dear ImGui: vendor/imgui (MIT), the SDK's version (sdk/hsml_imconfig.h).
 #include "ui_host.hpp"
+#include "hsml_thunk.hpp"
 #ifdef _WIN32
 #include "image_win.hpp"
 #else
@@ -124,7 +125,10 @@ bool ReadText(const char* path, char* out, size_t cap) {
 
 // ---- pads: GetNpadStates' forwarders (the same five Immersive First Person and Ragdoll Button hook) ----
 // states are 0x28 bytes: sampling s64, buttons u64, sticks s32[4], attributes; the newest first
-const u64 F_NPAD[5] = {0x8566b410, 0x8566ac30, 0x8566b500, 0x8566b5f0, 0x8566ad20};
+const u64 F_NPAD[5] = {0x8566b410, 0x8566ac30, 0x8566b500, 0x8566b5f0, 0x8566ad20};   // as in the builds HSML was made on
+// their thunks in main (sdk/hsml_thunk.hpp): F_NPAD moves with the SDK module (Longshot 4.x builds made from another
+// exefs), the thunks don't, so each forwarder is looked up through its thunk first
+const u64 F_NPAD_THUNK[5] = {0x83c627f0, 0x83c62800, 0x83c62810, 0x83c62820, 0x83c62830};
 typedef u64 (*GuestFn)(void* ctx, u64, u64, u64);
 GuestFn o_npad[5];
 struct PadSlot { volatile u64 buttons; volatile float lx, ly; volatile u64 tick; };
@@ -680,6 +684,46 @@ PFN_vkVoidFunction VKAPI_CALL InGetInstanceProcAddr(VkInstance i, const char* n)
     if (PFN_vkVoidFunction w = DeviceFn(n)) return w;
     return f;
 }
+
+// A port that imports vulkan-1.dll's functions (ReKarina 2.0.10: 160 of them, bound before HSML starts) calls them
+// through its import table, not through vkGetInstanceProcAddr: ui_win.cpp OsVulkan points the entries the menu needs
+// at these. The device ones take the menu's path only for its device (and its queues), else the import's own function
+struct ImportOrig {
+    PFN_vkDestroyDevice destroyDevice; PFN_vkGetDeviceQueue getQueue; PFN_vkGetDeviceQueue2 getQueue2;
+    PFN_vkCreateSwapchainKHR createSc; PFN_vkDestroySwapchainKHR destroySc; PFN_vkQueuePresentKHR present;
+} g_imp;
+bool OurQueue(VkQueue q) { for (int i = 0; i < g.nq; i++) if (g.queues[i] == q) return true; return false; }
+VKAPI_ATTR void VKAPI_CALL I_DestroyDevice(VkDevice dv, const VkAllocationCallbacks* a) {
+    if (g.dev && dv == g.dev) L_DestroyDevice(dv, a); else g_imp.destroyDevice(dv, a);
+}
+VKAPI_ATTR void VKAPI_CALL I_GetDeviceQueue(VkDevice dv, uint32_t fam, uint32_t i, VkQueue* q) {
+    if (g.dev && dv == g.dev) L_GetDeviceQueue(dv, fam, i, q); else g_imp.getQueue(dv, fam, i, q);
+}
+VKAPI_ATTR void VKAPI_CALL I_GetDeviceQueue2(VkDevice dv, const VkDeviceQueueInfo2* qi, VkQueue* q) {
+    if (g.dev && dv == g.dev) L_GetDeviceQueue2(dv, qi, q); else g_imp.getQueue2(dv, qi, q);
+}
+VKAPI_ATTR VkResult VKAPI_CALL I_CreateSwapchainKHR(VkDevice dv, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks* a, VkSwapchainKHR* out) {
+    return g.dev && dv == g.dev ? L_CreateSwapchainKHR(dv, ci, a, out) : g_imp.createSc(dv, ci, a, out);
+}
+VKAPI_ATTR void VKAPI_CALL I_DestroySwapchainKHR(VkDevice dv, VkSwapchainKHR sc, const VkAllocationCallbacks* a) {
+    if (g.dev && dv == g.dev) L_DestroySwapchainKHR(dv, sc, a); else g_imp.destroySc(dv, sc, a);
+}
+VKAPI_ATTR VkResult VKAPI_CALL I_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR* pi) {
+    return g.dev && OurQueue(q) ? L_QueuePresentKHR(q, pi) : g_imp.present(q, pi);
+}
+PFN_vkVoidFunction ImportFn(const char* n, PFN_vkVoidFunction was) {
+#define I(x, y) if (!strcmp(n, #x)) return reinterpret_cast<PFN_vkVoidFunction>(y)
+#define K(x, y, slot) if (!strcmp(n, #x)) { g_imp.slot = reinterpret_cast<PFN_##x>(was); return reinterpret_cast<PFN_vkVoidFunction>(y); }
+    I(vkGetInstanceProcAddr, InGetInstanceProcAddr); I(vkGetDeviceProcAddr, InGetDeviceProcAddr);
+    I(vkCreateInstance, L_CreateInstance); I(vkDestroyInstance, L_DestroyInstance); I(vkCreateDevice, L_CreateDevice);
+    if (PFN_vkVoidFunction w = OsInstanceFn(n)) return w;   // (vkCreateWin32SurfaceKHR)
+    K(vkDestroyDevice, I_DestroyDevice, destroyDevice); K(vkGetDeviceQueue, I_GetDeviceQueue, getQueue);
+    K(vkGetDeviceQueue2, I_GetDeviceQueue2, getQueue2); K(vkCreateSwapchainKHR, I_CreateSwapchainKHR, createSc);
+    K(vkDestroySwapchainKHR, I_DestroySwapchainKHR, destroySc); K(vkQueuePresentKHR, I_QueuePresentKHR, present);
+#undef I
+#undef K
+    return nullptr;
+}
 #endif
 
 void HostLog(const char* t) { UiLog("%s", t); }
@@ -790,7 +834,15 @@ extern "C" __declspec(dllexport) int HsmlUiStart(const HsmlApi* api) {
     void* det[5] = {reinterpret_cast<void*>(D_npad<0>), reinterpret_cast<void*>(D_npad<1>), reinterpret_cast<void*>(D_npad<2>),
                     reinterpret_cast<void*>(D_npad<3>), reinterpret_cast<void*>(D_npad<4>)};
     int nm = 0;
-    for (int i = 0; i < 5; i++) if ((o_npad[i] = reinterpret_cast<GuestFn>(api->Hook("hsml-ui", F_NPAD[i], det[i])))) nm++;
+    for (int i = 0; i < 5; i++) {
+        bool moved = false;
+        bool onThunk;
+        u64 g = HsmlBehindThunk(api->HostOf, F_NPAD_THUNK[i], F_NPAD[i], &moved, &onThunk);
+        if (!g) { UiLog("pad read %d: not found in this build (not through its thunk f_%llx, and f_%llx not taken as a guess)", i, (unsigned long long)F_NPAD_THUNK[i], (unsigned long long)F_NPAD[i]); continue; }
+        if (onThunk) UiLog("pad read %d: on its thunk f_%llx (it looks its target up when it runs)", i, (unsigned long long)g);
+        else if (moved) UiLog("pad read %d: f_%llx in this build (through its thunk f_%llx; f_%llx in the builds HSML was made on)", i, (unsigned long long)g, (unsigned long long)F_NPAD_THUNK[i], (unsigned long long)F_NPAD[i]);
+        if ((o_npad[i] = reinterpret_cast<GuestFn>(api->Hook("hsml-ui", g, det[i])))) nm++;
+    }
     // a failed hook leaves a null o_npad: that forwarder is then simply not ours (its detour was never installed)
     // the ports' mouse camera (a host function: HostSym / HookHost, API v1 fields)
     u64 mc = api->HostSym ? api->HostSym("hos_mouse_camera") : 0;

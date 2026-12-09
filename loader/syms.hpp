@@ -15,7 +15,7 @@
 
 namespace syms {
 
-struct Sym { uint32_t guest; uint64_t host; };
+struct Sym { uint64_t guest; uint64_t host; };
 struct Named { std::string name; uint64_t host; };
 
 struct Table {
@@ -55,12 +55,15 @@ struct Table {
     }
 };
 
-inline bool GuestName(const char* name, uint32_t* g) {
+// f_<guest hex>: the Switch's addresses (0x80000000 up: Hookshot, Longshot, Triforce, ReLink), or ReKarina's, whose loader
+// puts main at 0x7000000000 (its names run 0x7000000000 .. 0x7005a7e840 in 2.0.10)
+inline bool GuestName(const char* name, uint64_t* g) {
     if (name[0] != 'f' || name[1] != '_') return false;
     char* end = nullptr;
     uint64_t v = strtoull(name + 2, &end, 16);
-    if (!end || *end || end == name + 2 || v < 0x80000000ull || v >= 0x100000000ull) return false;
-    *g = static_cast<uint32_t>(v);
+    if (!end || *end || end == name + 2) return false;
+    if (!(v >= 0x80000000ull && v < 0x100000000ull) && !(v >= 0x7000000000ull && v < 0x7100000000ull)) return false;
+    *g = v;
     return true;
 }
 
@@ -88,7 +91,7 @@ inline bool FromCoff(Table& t, const char* exe) {
             uint32_t o = *reinterpret_cast<const uint32_t*>(s + 4);
             if (o < strLen) strncpy(name, &t.strs[o], 23);
         } else memcpy(name, s, 8);
-        uint32_t val = *reinterpret_cast<const uint32_t*>(s + 8), g;
+        uint32_t val = *reinterpret_cast<const uint32_t*>(s + 8); uint64_t g;
         short secNo = *reinterpret_cast<const short*>(s + 12);
         if (secNo > 0 && secNo <= t.nSec && GuestName(name, &g)) t.guest.push_back({g, t.base + t.sec[secNo - 1].VirtualAddress + val});
         i += 1 + s[17];
@@ -119,7 +122,7 @@ inline bool FromMap(Table& t, const char* exe) {
         unsigned s, o; char name[512]; unsigned long long va;
         if (!pref || sscanf(line, " %x:%x %511s %llx", &s, &o, name, &va) != 4 || !s || va < pref || va - pref >= imgSize) continue;
         uint64_t host = t.base + (va - pref);
-        uint32_t g;
+        uint64_t g;
         if (GuestName(name, &g)) guest.push_back({g, host}); else named.push_back({name, host});
     }
     fclose(f);

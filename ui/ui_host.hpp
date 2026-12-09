@@ -102,6 +102,9 @@ PFN_vkVoidFunction VKAPI_CALL InGetDeviceProcAddr(VkDevice dv, const char* name)
 // GetProcAddress, not through vkGetInstanceProcAddr)
 VKAPI_ATTR VkResult VKAPI_CALL L_CreateInstance(const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* a, VkInstance* out);
 VKAPI_ATTR VkResult VKAPI_CALL L_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* a, VkDevice* out);
+// ... and for the exe's own imports from vulkan-1.dll (ReKarina): the menu's function for the import named n (was: the
+// function the import table holds), 0 to leave it
+PFN_vkVoidFunction ImportFn(const char* n, PFN_vkVoidFunction was);
 #endif
 
 // ---- each OS file (ui_win.cpp / ui_linux.cpp), called by ui_vk.cpp where ui.cpp did that work itself ----

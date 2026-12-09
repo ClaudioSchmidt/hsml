@@ -3,6 +3,7 @@
 // <name>_names.inc from gen_fwd.py <name>; entry_stub.S for all):
 //   mfplat.dll    the default: every port imports it, no other mod tool uses the name (game folder and bin\)
 //   winmm.dll, dbghelp.dll   spares, built but not shipped (OptiScaler and ASI loaders use these names)
+//   dwmapi.dll    ReKarina (its exe imports no mfplat; ordinal-only exports kept at their numbers), game folder only
 // Where release/pack.py puts each: loader/proxies.txt.
 // It passes every export on to System32\<name>.dll and loads the loader core, <game>\hsml\hsml.dll (or hsml.dll beside
 // itself), which runs once per process however many proxies load. Without the core it only forwards.

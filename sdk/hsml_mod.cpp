@@ -39,8 +39,12 @@ u64 Ticks() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return static_cast
 u64 TickFreq() { return 1000000000ull; }   // (ns: as QueryPerformanceCounter, a count and its rate)
 #endif
 
+u64 g_hsMem = HS_MEM, g_hsMain = HS_MAIN;
+u32 g_hsCtxSp = 0xf8, g_hsCtxV = 0x110;
+
 namespace {
-constexpr size_t CTX_SAVE = 0x190;   // x0..x31, flags, v0..v7
+size_t CtxSave() { return g_hsCtxV + 8 * 16; }   // x0..x31, flags, what the port keeps there, v0..v7
+constexpr size_t CTX_SAVE_MAX = 0x280;
 const HsmlApi* g_api;
 const char* g_mod = "mod";
 FILE* g_log;
@@ -49,9 +53,15 @@ thread_local InHook* t_scope;
 
 // The layout check: since HSML 2.1 the loader reads memBase from the port (hos_guest_base, all four ports have it) and
 // mainBase where the port says it (hos_main_base: Triforce only; elsewhere the loader reports 0x80020000 unchecked).
-// A loader before 2.1 reports the constants, so there the check passes whatever the port does
+// A loader before 2.1 reports the constants, so there the check passes whatever the port does. 2.1.5: ReKarina's
+// layout (guest base 0, main 0x7000000000; its Ctx keeps sp at +0x100, v0.. at +0x200) is taken too; any other stays off
 bool HsmlModStart(const HsmlApi* api, const char* mod, const char* logName) {
-    if (!api || api->version < 1 || api->memBase != HS_MEM || api->mainBase != HS_MAIN) return false;
+    if (!api || api->version < 1) return false;
+    bool usual = api->memBase == HS_MEM && api->mainBase == HS_MAIN;
+    bool rekarina = api->memBase == 0 && api->mainBase == 0x7000000000ull;
+    if (!usual && !rekarina) return false;
+    g_hsMem = api->memBase; g_hsMain = api->mainBase;
+    if (rekarina) { g_hsCtxSp = 0x100; g_hsCtxV = 0x200; }
     g_api = api; g_mod = mod;
     LockInit();
     char path[HS_PATHLEN]; snprintf(path, sizeof path, "%s" HS_SEP "%s", api->gameDir, logName);
@@ -94,6 +104,23 @@ void HsLog(const char* fmt, ...) {
     Unlock();
 }
 
+#ifdef _WIN32
+bool HsGuestReadable(uintptr_t p) {
+    struct Reg { u64 lo, hi; };
+    static thread_local Reg cache[16];
+    static thread_local unsigned next;
+    for (auto& r : cache) if (p >= r.lo && p < r.hi) return true;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(reinterpret_cast<void*>(p + g_hsMem), &mbi, sizeof mbi)) return false;
+    if (mbi.State != MEM_COMMIT || !mbi.Protect || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+    u64 lo = reinterpret_cast<u64>(mbi.BaseAddress) - g_hsMem;
+    cache[next++ % 16] = {lo, lo + mbi.RegionSize};
+    return true;
+}
+#else
+bool HsGuestReadable(uintptr_t) { return true; }   // (Linux ports keep the usual layout: GuestHeapPtr's range check)
+#endif
+
 u64 HostOfGuest(u64 guest) { return g_api ? g_api->HostOf(guest) : 0; }
 GuestFn HookGuest(const char* what, u64 guest, void* detour) {
     GuestFn f = g_api ? reinterpret_cast<GuestFn>(g_api->Hook(g_mod, guest, detour)) : nullptr;
@@ -103,7 +130,7 @@ GuestFn HookGuest(const char* what, u64 guest, void* detour) {
 
 InHook::InHook(Ctx* c) {
     InHook* prev = t_scope;
-    u64 base = prev && prev->sc.ctx == c ? prev->sc.top : c->sp;   // nested in the same context: below the outer scratch
+    u64 base = prev && prev->sc.ctx == c ? prev->sc.top : c->SP();   // nested in the same context: below the outer scratch
     sc.ctx = c; sc.top = (base - 0x100) & ~15ull; sc.low = sc.top - 0x4000; sc.prev = reinterpret_cast<HsScope*>(prev);
     t_scope = this;
 }
@@ -120,13 +147,14 @@ GuestRet HsCall(uintptr_t fn, const u64* args, int n) {
         return r;
     }
     Ctx* c = sc->sc.ctx;
-    u8 save[CTX_SAVE];
-    memcpy(save, c, CTX_SAVE);
+    u8 save[CTX_SAVE_MAX];
+    size_t keep = CtxSave();
+    memcpy(save, c, keep);
     for (int i = 0; i < n; i++) c->x[i] = args[i];
-    c->sp = (sc->sc.top - 0x100) & ~15ull;   // the callee's frames go below our scratch
+    c->SP() = (sc->sc.top - 0x100) & ~15ull;   // the callee's frames go below our scratch
     reinterpret_cast<GuestFn>(host)(c, 0, 0, 0);
     r.x0 = c->x[0]; r.s[0] = c->S(0); r.s[1] = c->S(1); r.s[2] = c->S(2);
-    memcpy(c, save, CTX_SAVE);
+    memcpy(c, save, keep);
     return r;
 }
 uintptr_t ToGuest(const void* p, size_t n) {

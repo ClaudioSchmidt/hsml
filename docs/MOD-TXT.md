@@ -22,7 +22,7 @@ mod's info; the loader (HSML 2.1) reads it before it loads the mod's DLL. Every 
 | `author` | menu | shown in the info | `author = HSML` |
 | `about` | menu | the info's text | `about = Logs Link's position every few seconds.` |
 | `link` | menu | `<text> \| <address>`, up to 4: the info's Source row; on PC a click or A opens it in the browser (`http://` and `https://` only). Without `\|` the address alone | `link = Source \| https://example.com/source` |
-| `url` | menu | the older form: one link, named after its site | `url = https://gamebanana.com/mods/741559` |
+| `url` | menu | the older form: one link, named after its site | `url = https://gamebanana.com/tools/25276` |
 | `license` | menu | the info's License row | `license = MIT` |
 | `id` | loader | the name other mods use for this one. Default: the folder's name without a leading `_` or `-` (a mod switched off keeps its id). Compared without case | `id = hsml-example` |
 | `requires` | loader | `hsml <version>`: the lowest HSML release the mod runs on. Lower: the DLL is not loaded | `requires = hsml 2.1` |

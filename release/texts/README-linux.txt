@@ -1,4 +1,4 @@
-HSML 2.1.4 for Linux - mod loader for native Linux builds of the PC ports of Ocarina of Time (Switch 2), game 1.1.1
+HSML 2.1.5 for Linux - mod loader for native Linux builds of the PC ports of Ocarina of Time (Switch 2), game 1.1.1
 For a port's own Linux build (an x86-64 program in bin/, e.g. Hookshot v2.3.2's bin/hookshot; glibc 2.35 or newer).
 Tested in WSL with a software renderer (Hookshot v2.3.2, Triforce v0.8.3, Longshot v3.2.0): mods load, the menu opens.
 The Mod Menu (hsml/libhsml-ui.so) is the same as on Windows: Insert or R3 twice opens it, the mouse and the pad work
@@ -34,6 +34,6 @@ Install the PC zip as on Windows, then start hookshot.exe with
 whether HSML ran. The menu probably can't draw there; it then never opens and never takes the controller.
 
 LINKS
-Page:   https://gamebanana.com/mods/741559
+Page:   https://gamebanana.com/tools/25276
 Source: https://github.com/ClaudioSchmidt/hsml (MIT-0, see LICENSE; SDK and example mods for authors)
 The menu links Dear ImGui (MIT, LICENSE-imgui-MIT.txt) and stb_image (Sean Barrett, public domain).

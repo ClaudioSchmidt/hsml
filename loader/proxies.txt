@@ -5,6 +5,9 @@
 # A name in KnownDLLs (HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs) never loads from the exe's folder.
 # mfplat: every port imports it (the game's videos) and no other mod tool installs under that name. winmm and dbghelp
 # (OptiScaler, ASI loaders use those names): spares for a port that stops importing mfplat.
+# dwmapi (2.1.5): ReKarina imports it and not mfplat; no port or mod tool installs under that name (Triforce has
+# OptiScaler as winmm.dll). In the game folder only: ReKarina's exe is in game\, the folder players extract into.
 mfplat  . bin
 winmm
+dwmapi  .
 dbghelp

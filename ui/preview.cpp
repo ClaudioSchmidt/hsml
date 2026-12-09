@@ -921,7 +921,7 @@ int main(int argc, char** argv) {
         }
         if (hsui::OpenLink("file:///C:/Windows/notepad.exe") || hsui::OpenLink("cmd.exe")) { printf("links: an address that is not http(s) was opened\n"); bad++; }
         // the older url = line: one link, named after its site
-        hsui::ModSeen("Url Test", "", "name = Url Test\nurl = https://gamebanana.com/mods/741559\n", hsui::MOD_RUNNING);
+        hsui::ModSeen("Url Test", "", "name = Url Test\nurl = https://gamebanana.com/tools/25276\n", hsui::MOD_RUNNING);
         hsui::Select(hsui::ModCount() - 1, 0); shot("link-url", 0, 4);
         if (!hsui::LinkAt(0, &lx, &ly) || hsui::LinkAt(1, &lx, &ly)) { printf("links: url = did not give one link\n"); bad++; }
         hsui::g_set.railIn = 1;

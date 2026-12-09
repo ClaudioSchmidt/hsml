@@ -195,6 +195,33 @@ static DWORD* ExportSlot(HMODULE m, const char* name) {
     }
     return nullptr;
 }
+// the exe's own imports from vulkan-1.dll (ReKarina 2.0.10 imports 160 Vulkan functions; the other ports none): the
+// table was filled before HSML started, so the export slots below never reach these calls. Each entry ImportFn names
+// points at the menu's function instead. Returns how many
+static int ExeImportsToMenu() {
+    BYTE* b = reinterpret_cast<BYTE*>(GetModuleHandleA(nullptr));
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(b + reinterpret_cast<IMAGE_DOS_HEADER*>(b)->e_lfanew);
+    const IMAGE_DATA_DIRECTORY& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dd.VirtualAddress) return 0;
+    int n = 0;
+    for (auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(b + dd.VirtualAddress); imp->Name; imp++) {
+        if (_stricmp(reinterpret_cast<const char*>(b + imp->Name), "vulkan-1.dll") || !imp->OriginalFirstThunk) continue;
+        auto* names = reinterpret_cast<IMAGE_THUNK_DATA64*>(b + imp->OriginalFirstThunk);
+        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA64*>(b + imp->FirstThunk);
+        for (; names->u1.AddressOfData; names++, iat++) {
+            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
+            const char* nm = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(b + names->u1.AddressOfData)->Name;
+            PFN_vkVoidFunction to = ImportFn(nm, reinterpret_cast<PFN_vkVoidFunction>(iat->u1.Function));
+            if (!to) continue;
+            DWORD prot;
+            if (!VirtualProtect(&iat->u1.Function, 8, PAGE_READWRITE, &prot)) { UiLog("Vulkan: the exe's import %s could not be written (error %lu)", nm, GetLastError()); continue; }
+            iat->u1.Function = reinterpret_cast<ULONGLONG>(to);
+            VirtualProtect(&iat->u1.Function, 8, prot, &prot);
+            n++;
+        }
+    }
+    return n;
+}
 bool OsVulkan(const char* dir, char* where, int cap) {
     // (an older HSML's manifest: nothing points at it any more)
     char json[MAX_PATH];
@@ -268,6 +295,7 @@ bool OsVulkan(const char* dir, char* where, int cap) {
     }
     UiLog("Vulkan: %s's vkGetInstanceProcAddr and vkGetDeviceProcAddr%s lead to the menu (in the process, above the Vulkan loader: no layer, no environment variables)",
           path, n == 4 ? ", vkCreateInstance and vkCreateDevice" : "");
+    if (int imp = ExeImportsToMenu()) UiLog("Vulkan: %d of the exe's own imports from vulkan-1.dll lead to the menu too (it imports them)", imp);
     snprintf(where, static_cast<size_t>(cap), "Vulkan entry in the process (%s)", path);
     return true;
 }
