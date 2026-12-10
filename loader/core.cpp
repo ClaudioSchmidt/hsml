@@ -622,8 +622,8 @@ bool LoadDll(ModDir& md, const std::string& sub, const std::string& file, int* l
     char label[HS_PATH]; snprintf(label, sizeof label, "%s" HS_SEP "%s" HS_SEP "%s", d, sub.c_str(), file.c_str());
     char why[400];
     Info(nullptr, "%s: loading %s", label, dll);   // (before LoadLibrary: a DllMain that crashes is named)
-    char err[500], reason[500];
-    void* m = os::LoadLib(dll, err, sizeof err, reason, sizeof reason);
+    char err[500], reason[500], how[100];
+    void* m = os::LoadLib(dll, err, sizeof err, reason, sizeof reason, how, sizeof how);
     if (!m) {
         Err(nullptr, "%s: load failed (%s)", label, err);
         snprintf(why, sizeof why, "%s did not load (%s)", file.c_str(), reason);
@@ -631,6 +631,7 @@ bool LoadDll(ModDir& md, const std::string& sub, const std::string& file, int* l
         if (md.why.empty()) md.why = why;
         return false;
     }
+    if (how[0]) Info(nullptr, "%s: %s", label, how);   // ("loaded through the PE loader")
     auto init = reinterpret_cast<HsmlInitFn>(os::LibSym(m, "HsmlInit"));
     if (!init) { Warn(nullptr, "%s: no HsmlInit export: not a HSML mod (unloaded)", label); os::FreeLib(m); return true; }
     int owner = static_cast<int>(g_owners.size());
@@ -661,6 +662,7 @@ void LoadMods() {
     // every folder with a DLL is a mod: its DLLs and its mod.txt, read before anything loads (Linux: its .so files; a
     // folder may hold both, each OS loads its own)
     std::vector<ModDir> mods;
+    bool fallbackOff = false;   // (HS_LIB_FALLBACK files exist in a folder but the player turned them off: said once)
     for (const std::string& d : dirs) {
         ModDir md;
         md.folder = d; md.dir = std::string(g_dir) + HS_SEP "mods" HS_SEP + d;
@@ -674,6 +676,23 @@ void LoadMods() {
                 bool twin = false;   // a DLL name in both hsml\ and hookshot\ loads once (from hsml\)
                 for (auto& x : md.dlls) twin |= !os::StrICmp(x.file.c_str(), file.c_str());
                 md.dlls.push_back({sub, file, twin});
+            }
+        }
+        if (md.dlls.empty() && HS_LIB_FALLBACK[0]) {   // no HS_LIB file in either folder: HS_LIB_FALLBACK files, per mod folder
+            const bool on = os::LibFallbackOn();
+            for (const char* sub : {"hsml", "hookshot"}) {
+                char subDir[HS_PATH]; snprintf(subDir, sizeof subDir, "%s" HS_SEP "%s", md.dir.c_str(), sub);
+                std::vector<std::string> files;
+                if (!os::List(subDir, false, HS_LIB_FALLBACK, files)) continue;
+                if (!on) {
+                    if (!fallbackOff && !files.empty()) { Info(nullptr, "%s fallback off (HSML_LINUX_DLL=0)", HS_LIB_FALLBACK); fallbackOff = true; }
+                    continue;
+                }
+                for (const std::string& file : files) {
+                    bool twin = false;
+                    for (auto& x : md.dlls) twin |= !os::StrICmp(x.file.c_str(), file.c_str());
+                    md.dlls.push_back({sub, file, twin});
+                }
             }
         }
         if (md.dlls.empty()) continue;
