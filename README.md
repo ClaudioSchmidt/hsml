@@ -52,7 +52,7 @@ A port update can break a mod until the mod is updated. Tests per release: [docs
 | Triforce | the folder holding `Triforce.exe` | as usual |
 | ReKarina | `game\` (holds `Rekarina.exe`) | as usual |
 | Longshot v3.x | the folder holding `bin\` | as usual |
-| Longshot 4.x (Longshot Launcher) | Launcher > Versions > open your version's folder > `builds\` > the one folder in it (`default` or a random name). It holds `longshot-game.exe` | **`Longshot.exe` in the version's folder** (make a desktop shortcut). The launcher's Play starts the game in a sandbox that can't read `hsml\`: no mods, no `hsml.log` |
+| Longshot 4.x (Longshot Launcher) | Launcher > Versions > open your version's folder > `builds\` > the one folder in it (`default` or a random name). It holds `longshot-game.exe` | **`Longshot.exe` in the version's folder** (make a desktop shortcut). If the launcher's Play starts the game with no mods and no `hsml.log`, start it this way. Longshot's sandbox is off by default; if you turned it on (`HOS_SANDBOX`), turn it off |
 
 - Longshot 4.x: a new version gets a new folder. Install HSML and the mods there again.
 - Longshot 4.x: romfs / exefs mods still go through the launcher's own mod list; only HSML mods go to `mods\` in the game folder.
