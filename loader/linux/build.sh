@@ -252,7 +252,7 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         $W $WF -DMARK='"marker-fakebc"' -DFAKEIMP=BCryptGenRandom -o $D/fakebc.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakebc.a
         # exception dispatch (loader/linux/pe/unwind.cpp): frames written by hand in tests/linux/pe/sehasm.S, chain.S and
         # hostile.S, driven by tests/linux/pe/sehdll.cpp (one scenario per -DS_<NAME>); these have unwind data (-fasynchronous-unwind-tables)
-        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nRaiseException\nRtlUnwindEx\nRtlCaptureContext\nRtlRestoreContext\nRtlVirtualUnwind\nRtlLookupFunctionEntry\nRtlPcToFileHeader\n' > $D/sehk32.def
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nRaiseException\nRtlUnwindEx\nRtlCaptureContext\nRtlRestoreContext\nRtlVirtualUnwind\nRtlLookupFunctionEntry\nRtlPcToFileHeader\nVirtualProtect\n' > $D/sehk32.def
         printf 'LIBRARY VCRUNTIME140.dll\nEXPORTS\n_CxxThrowException\n' > $D/fakevcr.def
         for n in sehk32 fakevcr; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
         SF="$WF -fasynchronous-unwind-tables -O0"
@@ -268,7 +268,23 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         sehdll sehnoh NOH ""
         sehdll sehcap CAP ""
         sehdll sehvu VU ""
-        for h in CNT VER OP RSP SAVRSP CHIND FPREG RUN HOUT HDATA LOOP CHOUT CHEMPTY CHMIS CHINFOOUT RVA INDIRECT MISALIGN EMPTY OUTCODE UNSORT OVERLAP GOOD; do
+        sehdll sehvupc VUPC ""
+        sehdll sehtamper TAMPER tests/linux/pe/hostile.S -DHZ_TAMPER
+        # the nesting cap (64), the chain cap (32) and the frame cap (10000): one DLL at the cap, one over it
+        sehdll sehnest63 NEST "" -DNEST_LIM=63
+        sehdll sehnest64 NEST "" -DNEST_LIM=64
+        sehdll sehchl32 CHLONG tests/linux/pe/chainlong.S -DCHL_N=32
+        sehdll sehchl33 CHLONG tests/linux/pe/chainlong.S -DCHL_N=33
+        sehdll sehfrr9997 FRR "" -DFR_N=9997
+        sehdll sehfrr9998 FRR "" -DFR_N=9998
+        sehdll sehfru9996 FRU "" -DFR_N=9996
+        sehdll sehfru9997 FRU "" -DFR_N=9997
+        # the four unwind codes the .seh_ directives do not make (hand-written data in sehasm.S); MACH=1: with an error code
+        sehdll sehcodes0 CODES "" -DMACH=0
+        sehdll sehcodes1 CODES "" -DMACH=1
+        # (HDRD: .hzx is the last section of the image, so the handler RVA at its end is past the image)
+        sehdll hzHDRD HZ tests/linux/pe/hostile.S -DHZ_HDRD -Wl,--section-start,.hzx=0x10100000
+        for h in CNT CHRD VER OP RSP SAVRSP CHIND FPREG RUN HOUT HDATA LOOP CHOUT CHEMPTY CHMIS CHINFOOUT RVA INDIRECT MISALIGN EMPTY OUTCODE UNSORT OVERLAP GOOD; do
             sehdll hz$h HZ tests/linux/pe/hostile.S -DHZ_$h
         done
         # the linker sorts .pdata: swap the last two 12-byte entries of hzUNSORT in the finished file

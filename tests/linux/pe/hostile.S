@@ -27,10 +27,20 @@ hz_good:
     GOOD_CODES
 #if defined(HZ_CNT)
     .space 4080            /* hz_info is the last 8 bytes of its page */
+#elif defined(HZ_HDRD)
+    .space 4084            /* hz_info is the last 4 bytes of its page */
+#elif defined(HZ_CHRD)
+    .space 4076            /* hz_info is the last 12 bytes of its page */
 #endif
 hz_info:
 #if defined(HZ_CNT)
     .byte 1, 4, 255, 0      /* 255 codes announced, the section ends first */
+#elif defined(HZ_HDRD)
+    .byte 9, 4, 0, 0       /* EHANDLER, no codes: its 4-byte handler RVA starts where the section ends (build.sh makes .hzx the last section, so
+                              nothing is mapped there) */
+#elif defined(HZ_CHRD)
+    .byte 0x21, 0, 0, 0    /* chained: the 12-byte entry would run 8 bytes over the end of the page */
+    .space 8
 #elif defined(HZ_VER)
     .byte 2, 4, 1, 0
     GOOD_CODES
@@ -95,7 +105,11 @@ hz_info:
     GOOD_CODES
 #endif
 
+#if defined(HZ_TAMPER)
+.section .pdata, "dw"   /* writable: the DLL edits its own table after the loader checked it (S_TAMPER) */
+#else
 .section .pdata, "dr"
+#endif
 .balign 4
 #if defined(HZ_RVA)
     .rva hz_raise, hz_end

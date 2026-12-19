@@ -10,6 +10,14 @@
 //   S_CAP     nobody handles it, 10100 frames down
 //   S_HZ      (with HZ_<n> in hostile.S) the same, through unwind data that is not what it should be
 //   S_VU      RtlLookupFunctionEntry + RtlVirtualUnwind on a captured context
+//   S_VUPC    RtlVirtualUnwind with an entry of this DLL and a control address outside it
+//   S_TAMPER  (with HZ_TAMPER in hostile.S, whose .pdata is writable) the DLL edits its own function table after it was
+//             published, then raises through it
+//   S_NEST    RtlUnwindEx called from a termination handler that an RtlUnwindEx is running: NEST_LIM nested unwinds
+//   S_CHLONG  a function whose unwind info is chained CHL_N times (chainlong.S)
+//   S_FRR     a search that needs FR_N+2 frames to reach the handler, which continues the execution (the raise's frame cap)
+//   S_FRU     the same, the handler unwinds to its frame (RtlUnwindEx's frame cap)
+//   S_CODES   frames with the 32-bit ALLOC_LARGE, SAVE_NONVOL_FAR, SAVE_XMM128_FAR and PUSH_MACHFRAME codes (sehasm.S)
 #include "hsml.h"
 
 typedef unsigned long long u64;
@@ -19,6 +27,7 @@ extern "C" {
 __declspec(dllimport) void RaiseException(u32, u32, u32, const u64*);
 __declspec(dllimport) void RtlUnwindEx(void*, void*, void*, void*, void*, void*);
 __declspec(dllimport) void RtlCaptureContext(void*);
+__declspec(dllimport) int VirtualProtect(void*, u64, unsigned long, unsigned long*);
 __declspec(dllimport) void* RtlLookupFunctionEntry(u64, u64*, void*);
 __declspec(dllimport) void* RtlVirtualUnwind(u32, u64, u64, void*, void*, void**, u64*, void*);
 }
@@ -33,7 +42,8 @@ void* g_land;     // where h_accept unwinds to
 void seh_log(const char* s) { g_api->Log("seh", s); }
 void top3(); void top_nh(); void mid2(); void chn(); void frameB(); void frameC(); void frameD();
 void raiser(); void recn(u32); void hz_raise();
-extern char top3_land[], frameB_land[];
+void nestt(); void topc(); void fxA(); void chl();
+extern char top3_land[], frameB_land[], nestt_land[], topc_land[];
 
 int h_accept(EXC* r, void* est, void*, DC* dc) {
     if (r->flags & 2) { seh_log("BUG: the accepting handler was called during an unwind"); return 1; }
@@ -63,6 +73,37 @@ int h_inner(EXC* r, void*, void*, DC*) {
     } else seh_log("inner: the second exception passes");
     return 1;
 }
+#ifndef NEST_LIM
+#define NEST_LIM 63
+#endif
+static u64 g_est;
+static unsigned g_n;
+// the bottom frame's handler of S_NEST: accepts, and starts the first unwind
+int h_acc2(EXC* r, void* est, void*, DC* dc) {
+    if (r->flags & 2) { seh_log("BUG: the accepting handler was called during an unwind"); return 1; }
+    seh_log("accept: search");
+    g_est = reinterpret_cast<u64>(est); g_n = 1;
+    RtlUnwindEx(est, g_land, r, nullptr, dc->Ctx, dc->Hist);
+    seh_log("BUG: RtlUnwindEx returned");
+    return 1;
+}
+// the termination handler of the frame above the raiser: every unwind that reaches it starts another one (to the same
+// target), NEST_LIM unwinds in all, each running inside the previous one's handler call
+int h_nest(EXC* r, void*, void*, DC* dc) {
+    if (!(r->flags & 2) || (r->flags & 0x20)) return 1;
+    if (g_n < NEST_LIM) {
+        g_n++;
+        RtlUnwindEx(reinterpret_cast<void*>(g_est), g_land, r, nullptr, dc->Ctx, dc->Hist);
+        seh_log("BUG: RtlUnwindEx returned");
+    } else if (g_n == NEST_LIM) { g_n++; seh_log("nest: the deepest unwind is running"); }
+    return 1;
+}
+// the handler of S_FRR: continues the execution after RaiseException
+int h_cont(EXC* r, void*, void*, DC*) {
+    if (r->flags & 2) return 1;
+    seh_log("continue: search");
+    return 0;
+}
 int h_always(EXC* r, void*, void*, DC*) {
     if (r->flags & 2) return 1;
     seh_log("deep: raise");
@@ -84,6 +125,31 @@ static void __attribute__((noinline)) probe() {
     seh_log(rip2 == reinterpret_cast<u64>(__builtin_return_address(0)) ? "vu: rip is the return address" : "vu: BUG: wrong rip");
     seh_log(sp2 > sp && sp2 - sp < 0x2000 ? "vu: rsp moved up by the frame" : "vu: BUG: wrong rsp");
     seh_log(RtlLookupFunctionEntry(0x10, &base, nullptr) == nullptr ? "vu: no entry for a bad address" : "vu: BUG: entry for 0x10");
+}
+#endif
+
+#ifdef S_VUPC
+static void __attribute__((noinline)) probe2() {
+    alignas(16) char c[0x4d0];
+    RtlCaptureContext(c);
+    u64 rip = *reinterpret_cast<u64*>(c + 0xf8), base = 0, est = 0;
+    void* rf = RtlLookupFunctionEntry(rip, &base, nullptr);
+    void* hd = nullptr;
+    // the entry of probe2, with a control address in another function of this DLL
+    RtlVirtualUnwind(0, base, reinterpret_cast<u64>(raiser), rf, c, &hd, &est, nullptr);
+    seh_log("BUG: RtlVirtualUnwind returned");
+}
+#endif
+
+#ifdef S_TAMPER
+static void __attribute__((noinline)) tamper() {
+    u64 base = 0;
+    u32* rf = static_cast<u32*>(RtlLookupFunctionEntry(reinterpret_cast<u64>(hz_raise), &base, nullptr));
+    if (!rf) { seh_log("BUG: no entry"); return; }
+    u64 pg = reinterpret_cast<u64>(rf) & ~0xFFFull; unsigned long old;
+    if (!VirtualProtect(reinterpret_cast<void*>(pg), 4096, 4 /* PAGE_READWRITE */, &old)) { seh_log("BUG: VirtualProtect"); return; }
+    rf[2] |= 1;   // the unwind data of hz_raise becomes "indirect", in the DLL's own (writable) function table
+    hz_raise();
 }
 #endif
 
@@ -109,6 +175,18 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char*) {
     hz_raise();
 #elif defined(S_VU)
     probe();
+#elif defined(S_VUPC)
+    probe2();
+#elif defined(S_TAMPER)
+    tamper();
+#elif defined(S_NEST)
+    g_land = nestt_land; nestt();
+#elif defined(S_CHLONG)
+    g_callee = reinterpret_cast<void*>(chl); g_land = top3_land; top3();
+#elif defined(S_FRR) || defined(S_FRU)
+    g_land = topc_land; topc();
+#elif defined(S_CODES)
+    g_callee = reinterpret_cast<void*>(fxA); g_land = top3_land; top3();
 #endif
     seh_log("returned");
     return 1;

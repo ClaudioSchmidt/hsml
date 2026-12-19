@@ -274,6 +274,180 @@ recn:
     ret
 .seh_endproc
 
+
+#if defined(S_NEST)
+/* ---- S_NEST: nestt (accepts) -> nestm (a termination handler that starts the next unwind) -> raiser ---- */
+.globl nestt
+.globl nestt_land
+.seh_proc nestt
+nestt:
+    .seh_handler h_acc2, @except
+    sub $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
+    call nestm
+    nop
+nestt_land:
+    lea m_landed(%rip), %rcx
+    call seh_log
+    add $40, %rsp
+    ret
+.seh_endproc
+
+.seh_proc nestm
+nestm:
+    .seh_handler h_nest, @unwind
+    sub $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
+    call raiser
+    nop
+    add $40, %rsp
+    ret
+.seh_endproc
+
+#endif
+
+#if defined(S_FRR) || defined(S_FRU)
+/* ---- S_FRR / S_FRU: topc -> FR_N+1 frames of recn -> raiser. The handler of topc continues (FRR) or unwinds to topc_land (FRU). ---- */
+.globl topc
+.globl topc_land
+.seh_proc topc
+topc:
+#if defined(S_FRR)
+    .seh_handler h_cont, @except
+#else
+    .seh_handler h_accept, @except
+#endif
+    sub $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
+    mov $FR_N, %ecx
+    call recn
+    nop
+topc_land:
+    lea m_landed(%rip), %rcx
+    call seh_log
+    add $40, %rsp
+    ret
+.seh_endproc
+
+#endif
+
+#if defined(S_CODES)
+#ifndef MACH
+#define MACH 0
+#endif
+/* ---- S_CODES: unwind data written by hand (.xdata/.pdata below) for the four codes the assembler's .seh_ directives do not
+   make here. Every frame changes registers that top3 checks after the landing; a wrongly decoded code gives "regs BAD". ----
+   fxA: push rdi; ALLOC_LARGE (info 1: a 32-bit size) 0x10040, rdi := junk */
+.globl fxA
+fxA:
+    push %rdi
+fxA_o1:
+    sub $0x10040, %rsp
+fxA_o2:
+    mov $0xbad3, %edi
+    call fxB
+    nop
+    add $0x10040, %rsp
+    pop %rdi
+    ret
+fxA_end:
+/* fxB: ALLOC_LARGE (16-bit form) 0x1028; SAVE_NONVOL_FAR r12 at 0x800(rsp); r12 := junk */
+fxB:
+    sub $0x1028, %rsp
+fxB_o1:
+    mov %r12, 0x800(%rsp)
+fxB_o2:
+    mov $0xbad4, %r12d
+    call fxC
+    nop
+    mov 0x800(%rsp), %r12
+    add $0x1028, %rsp
+    ret
+fxB_end:
+/* fxC: ALLOC_LARGE 0x1028; SAVE_XMM128_FAR xmm6 at 0x800(rsp); xmm6 := junk */
+fxC:
+    sub $0x1028, %rsp
+fxC_o1:
+    movups %xmm6, 0x800(%rsp)
+fxC_o2:
+    mov $0xbad06, %eax
+    movq %rax, %xmm6
+    call fxD
+    nop
+    movups 0x800(%rsp), %xmm6
+    add $0x1028, %rsp
+    ret
+fxC_end:
+/* fxD: builds a machine frame (SS, RSP, RFLAGS, CS, RIP; with MACH=1 an error code below it) whose RIP is its own return
+   address and whose RSP is the caller's rsp after the return, then PUSH_MACHFRAME; unwinding it must give both back. */
+fxD:
+    lea 8(%rsp), %rdx
+    mov (%rsp), %rax
+    push $0
+    push %rdx
+    push $0x202
+    push $0x33
+    push %rax
+#if MACH
+    push $0x77
+#endif
+fxD_o1:
+#if MACH
+    sub $0x28, %rsp
+#else
+    sub $0x20, %rsp
+#endif
+fxD_o2:
+    call raiser
+    nop
+#if MACH
+    add $0x28, %rsp
+    add $0x30, %rsp
+#else
+    add $0x20, %rsp
+    add $0x28, %rsp
+#endif
+    ret
+fxD_end:
+
+.section .xdata$fx, "dr"
+.balign 4
+fxA_x:
+    .byte 1, fxA_o2-fxA, 4, 0
+    .byte fxA_o2-fxA, 0x11 ; .long 0x10040       /* ALLOC_LARGE, info 1 */
+    .byte fxA_o1-fxA, 0x70                        /* PUSH_NONVOL rdi */
+fxB_x:
+    .byte 1, fxB_o2-fxB, 5, 0
+    .byte fxB_o2-fxB, 0x05 | (12 << 4) ; .long 0x800   /* SAVE_NONVOL_FAR r12 */
+    .byte fxB_o1-fxB, 0x01 ; .word 0x1028 / 8          /* ALLOC_LARGE, info 0 */
+    .word 0
+fxC_x:
+    .byte 1, fxC_o2-fxC, 5, 0
+    .byte fxC_o2-fxC, 0x09 | (6 << 4) ; .long 0x800    /* SAVE_XMM128_FAR xmm6 */
+    .byte fxC_o1-fxC, 0x01 ; .word 0x1028 / 8
+    .word 0
+fxD_x:
+    .byte 1, fxD_o2-fxD, 2, 0
+#if MACH
+    .byte fxD_o2-fxD, 0x02 | (4 << 4)             /* ALLOC_SMALL 0x28 */
+    .byte fxD_o1-fxD, 0x0a | (1 << 4)             /* PUSH_MACHFRAME with an error code */
+#else
+    .byte fxD_o2-fxD, 0x02 | (3 << 4)             /* ALLOC_SMALL 0x20 */
+    .byte fxD_o1-fxD, 0x0a                        /* PUSH_MACHFRAME */
+#endif
+
+.section .pdata, "dr"
+.balign 4
+    .rva fxA, fxA_end, fxA_x
+    .rva fxB, fxB_end, fxB_x
+    .rva fxC, fxC_end, fxC_x
+    .rva fxD, fxD_end, fxD_x
+.text
+#endif
+
 .section .rdata,"dr"
 m_back:    .asciz "BUG: the call returned"
 m_landed:  .asciz "landed"

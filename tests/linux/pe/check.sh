@@ -651,6 +651,46 @@ PY
         sehis "inner: raises another from the handler/inner: the second exception passes/accept: search/landed/regs ok/returned/" "sehinner: a raise from inside a handler is served by the frames above it"
         seh sehvu.dll
         sehis "vu: the entry of the probe is found/vu: rip is the return address/vu: rsp moved up by the frame/vu: no entry for a bad address/returned/" "sehvu: RtlLookupFunctionEntry and RtlVirtualUnwind on DLL code"
+        # RtlVirtualUnwind called by the DLL itself with an entry of its table and a control address outside that entry:
+        # refused by its own check (the shim ends it with exception code 0, not the raised one)
+        seh sehvupc.dll
+        [ $rc -eq 139 ] && ok "sehvupc: the process dies with SIGSEGV's status" || no "sehvupc: exit status $rc, not 139"
+        count "unhandled C++/SEH exception 0x00000000 raised at sh.dll+0x" 1 "sehvupc: one Behaviour 3 line"
+        has "on Linux it cannot pass into HSML or the game (the control address is outside its function entry)" "sehvupc: the reason is \"the control address is outside its function entry\""
+        # the DLL edits its own (writable) function table after the loader checked it: the unwind data of the raising function
+        # becomes indirect; the unwinder must refuse it by its own check, not follow it
+        b3 sehtamper.dll "indirect unwind data is not supported" "sehtamper (table edited after the load)"
+        # RtlUnwindEx started inside the termination handler of an unwind that is running: 63 nested are served, the 64th is not
+        seh sehnest63.dll
+        [ $rc -eq 0 ] && ok "sehnest63: the process lives" || no "sehnest63: exit status $rc"
+        sehis "accept: search/nest: the deepest unwind is running/landed/returned/" "sehnest63: 63 unwinds nested in each other's handlers (the most) are served"
+        seh sehnest64.dll
+        [ $rc -eq 139 ] && ok "sehnest64: dies with SIGSEGV's status" || no "sehnest64: exit status $rc"
+        has "(exceptions raised inside handlers are nested more than 64 deep)" "sehnest64: the 64th nested unwind is Behaviour 3 with the nesting reason"
+        # chained unwind info: 32 links are followed (the cap), 33 are refused
+        seh sehchl32.dll
+        [ $rc -eq 0 ] && ok "sehchl32: the process lives" || no "sehchl32: exit status $rc"
+        sehis "accept: search/landed/regs ok/returned/" "sehchl32: a chain of 32 unwind infos is followed"
+        b3 sehchl33.dll "chained unwind info is too long (a loop?)" "sehchl33 (33 links)"
+        # frame cap: the handler is FR_N+2 (raise) or FR_N+3 (unwind) frames away; the last count that fits and the first that does not
+        seh sehfrr9997.dll
+        [ $rc -eq 0 ] && ok "sehfrr9997: the process lives" || no "sehfrr9997: exit status $rc"
+        sehis "continue: search/landed/returned/" "sehfrr9997: a handler 9999 frames up is found by the search (the last that fits)"
+        b3 sehfrr9998.dll "frame cap (10000 frames) reached" "sehfrr9998 (the search needs one frame more than the cap)"
+        seh sehfru9996.dll
+        [ $rc -eq 0 ] && ok "sehfru9996: the process lives" || no "sehfru9996: exit status $rc"
+        sehis "accept: search/landed/returned/" "sehfru9996: an unwind over the most frames that fit reaches its target"
+        seh sehfru9997.dll
+        [ $rc -eq 139 ] && ok "sehfru9997: dies with SIGSEGV's status" || no "sehfru9997: exit status $rc"
+        has "frame cap (10000 frames) reached" "sehfru9997: the unwind one frame past the cap is Behaviour 3"
+        # the four unwind codes the assembler's directives do not make, hand-written: 32-bit ALLOC_LARGE, SAVE_NONVOL_FAR,
+        # SAVE_XMM128_FAR and PUSH_MACHFRAME (without and with an error code); every frame clobbers what the next restores, and a
+        # wrong decoding shows as "regs BAD" or a derailed walk (the machine frame carries the RIP and RSP of the walk itself)
+        for m in 0 1; do
+            seh sehcodes$m.dll
+            [ $rc -eq 0 ] && ok "sehcodes$m: the process lives" || no "sehcodes$m: exit status $rc"
+            sehis "accept: search/landed/regs ok/returned/" "sehcodes$m: ALLOC_LARGE(32-bit), SAVE_NONVOL_FAR, SAVE_XMM128_FAR and PUSH_MACHFRAME(info $m) give back rdi, r12, xmm6, rip and rsp"
+        done
         b3 sehnoh.dll "no handler accepted it: the call chain leaves the DLL images" "sehnoh (no handler)"
         b3 sehcap.dll "frame cap (10000 frames) reached" "sehcap (frame cap)"
         seh sehdeep.dll
@@ -664,6 +704,8 @@ PY
         while IFS='|' read -r v r; do b3 "hz$v.dll" "$r" "hz$v"; done <<'HZ'
 VER|unsupported unwind info version
 CNT|unwind code count runs past the end of its section
+HDRD|handler RVA points outside the image
+CHRD|chained function entry points outside the image
 OP|invalid unwind code
 RSP|unwind code pushes rsp
 SAVRSP|unwind code saves rsp
