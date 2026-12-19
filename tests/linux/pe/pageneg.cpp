@@ -27,6 +27,10 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char*) {
     g_api = api;
     int total = 0;   // (the table is one for the whole process: every accepted page counts)
     auto Reg = [&](const char* n, const HsmlMenuPage* p) { int r = api->MenuRegister(n, p); total += r != 0; return r; };
+    // the menu declines these: each must give its table slot back, or 256 of them would shut every later page out
+    { int accepted = 0; for (int i = 0; i < 300; i++) { HsmlMenuPage p = Good(); accepted += api->MenuRegister("pgneg-refuse", &p) != 0; }
+      Say("300 menu-refused registrations: accepted = %d", accepted);
+      HsmlMenuPage p = Good(); Say("a good page after them = %d", Reg("pgneg-afterrefuse", &p)); }
     Say("null page = %d", Reg("pgneg-null", nullptr));
     { HsmlMenuPage p = Good(); p.Draw = nullptr; Say("null Draw = %d", Reg("pgneg-nodraw", &p)); }
     { HsmlMenuPage p = Good(); p.size = offsetof(HsmlMenuPage, Overlay) - 4; Say("size below the old layout = %d", Reg("pgneg-small", &p)); }

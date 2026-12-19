@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
+
+#include <sys/mman.h>
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -21,6 +24,12 @@ static std::string g_clip;
 static bool g_inPage;
 static int g_allocs, g_frees;
 static int g_imeCalls;
+static const HsmlMenuPage* g_pg;
+static HsmlMenuFrame g_fr;
+static bool g_nestArm;      // pgnest: the next clipboard get calls the page's Overlay again, from inside the first Overlay
+static bool g_stale;        // pgstale: a context lives in pages that become unreadable when it is freed (a write into it is a SIGSEGV)
+static void* g_ctxMem;
+static size_t g_ctxLen;
 
 static void Say(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void Say(const char* fmt, ...) {
@@ -38,13 +47,33 @@ static int Foreign() {   // how many of the four pointers are not this file's ow
     return (p.Platform_GetClipboardTextFn != &UiGet) + (p.Platform_SetClipboardTextFn != &UiSet) +
            (p.Platform_OpenInShellFn != &UiOpen) + (p.Platform_SetImeDataFn != &UiIme);
 }
-static const char* UiGet(ImGuiContext*) { Say("clipboard get (%d of 4 platform pointers are swapped while this runs)", Foreign()); return g_clip.c_str(); }
+static const char* UiGet(ImGuiContext*) {
+    if (g_nestArm) {
+        g_nestArm = false;
+        Say("nested Overlay call from inside the clipboard getter");
+        g_pg->Overlay(g_pg->user, &g_fr);
+        Say("nested Overlay returned");
+    }
+    Say("clipboard get (%d of 4 platform pointers are swapped while this runs)", Foreign()); return g_clip.c_str();
+}
 static void UiSet(ImGuiContext*, const char* t) { g_clip = t ? t : ""; Say("clipboard set \"%s\" (%d of 4 swapped)", g_clip.c_str(), Foreign()); }
 static bool UiOpen(ImGuiContext*, const char* u) { Say("open-in-shell \"%s\" (%d of 4 swapped; nothing is opened)", u ? u : "(null)", Foreign()); return true; }
 static void UiIme(ImGuiContext*, ImGuiViewport*, ImGuiPlatformImeData*) { g_imeCalls++; }
 
-static void* CountAlloc(size_t n, void*) { if (g_inPage) g_allocs++; return ::operator new(n); }
-static void CountFree(void* p, void*) { if (g_inPage && p) g_frees++; ::operator delete(p); }
+static void* CountAlloc(size_t n, void*) {
+    if (g_inPage) g_allocs++;
+    if (g_stale && n == sizeof(ImGuiContext)) {   // the context itself: page-aligned, so that freeing it can make it unreadable
+        g_ctxLen = (n + 4095) & ~static_cast<size_t>(4095);
+        g_ctxMem = mmap(nullptr, g_ctxLen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return g_ctxMem == MAP_FAILED ? nullptr : g_ctxMem;
+    }
+    return ::operator new(n);
+}
+static void CountFree(void* p, void*) {
+    if (g_inPage && p) g_frees++;
+    if (g_stale && p && p == g_ctxMem) { mprotect(p, g_ctxLen, PROT_NONE); return; }   // (kept, unreadable: a stale use faults)
+    ::operator delete(p);
+}
 
 extern "C" __attribute__((visibility("default"))) void HsmlImAssert(const char* expr, const char* file, int line) {
     Say("imgui assert in the menu's copy: %s at %s:%d", expr, file, line);
@@ -55,8 +84,7 @@ static void SoPage() {
     Say("so page: the platform pointers are the menu's own: %s", Foreign() == 0 ? "yes" : "NO");
 }
 
-static void Drive(const HsmlMenuPage* pg) {
-    ImGui::SetAllocatorFunctions(CountAlloc, CountFree, nullptr);
+static void Setup() {   // a new context, current, with the menu's own platform functions
     g_ctx = ImGui::CreateContext();
     ImGui::SetCurrentContext(g_ctx);
     ImGuiIO& io = ImGui::GetIO();
@@ -67,9 +95,25 @@ static void Drive(const HsmlMenuPage* pg) {
     ImGuiPlatformIO& p = ImGui::GetPlatformIO();
     p.Platform_GetClipboardTextFn = &UiGet; p.Platform_SetClipboardTextFn = &UiSet;
     p.Platform_OpenInShellFn = &UiOpen; p.Platform_SetImeDataFn = &UiIme;
-    HsmlMenuFrame fr = {};
-    fr.size = sizeof fr; fr.imguiContext = g_ctx; fr.scale = 1.0f;
+    g_fr.imguiContext = g_ctx;
+}
+
+static void Drive(const HsmlMenuPage* pg, const char* folder) {
+    const bool nest = strstr(folder, "pgnest") != nullptr, small = strstr(folder, "pgsmall") != nullptr;
+    g_stale = strstr(folder, "pgstale") != nullptr;
+    g_pg = pg;
+    ImGui::SetAllocatorFunctions(CountAlloc, CountFree, nullptr);
+    Setup();
+    ImGuiIO& io = ImGui::GetIO();
+    ImGuiPlatformIO& p = ImGui::GetPlatformIO();
+    HsmlMenuFrame& fr = g_fr;
+    // (pgsmall: a menu frame whose size ends before imguiAllocUser: the page's copy must not carry the raw allocator pointers)
+    fr.size = small ? static_cast<uint32_t>(offsetof(HsmlMenuFrame, imguiAllocUser)) : sizeof fr;
+    fr.scale = 1.0f;
     ImGui::GetAllocatorFunctions(&fr.imguiAlloc, &fr.imguiFree, &fr.imguiAllocUser);
+    Say("own platform pointers get=%p set=%p open=%p ime=%p", reinterpret_cast<void*>(p.Platform_GetClipboardTextFn),
+        reinterpret_cast<void*>(p.Platform_SetClipboardTextFn), reinterpret_cast<void*>(p.Platform_OpenInShellFn),
+        reinterpret_cast<void*>(p.Platform_SetImeDataFn));
     Say("page: size %u, version \"%s\", sizes %u %u %u %u %u %u %u %u", pg->size, pg->imguiVersion ? pg->imguiVersion : "(null)",
         pg->imguiSizes[0], pg->imguiSizes[1], pg->imguiSizes[2], pg->imguiSizes[3], pg->imguiSizes[4], pg->imguiSizes[5],
         pg->imguiSizes[6], pg->imguiSizes[7]);
@@ -100,7 +144,23 @@ static void Drive(const HsmlMenuPage* pg) {
             g_inPage = true;
             if (pg->Dirty) Say("Dirty (after a Draw) = %d", pg->Dirty(pg->user));
             if (pg->Save) { pg->Save(pg->user); Say("Save returned; the platform pointers are the menu's own: %s", Foreign() == 0 ? "yes" : "NO"); }
+            if (pg->Dirty && pg->Save) {   // from another thread, and with a user value that is not this page's
+                int d = 0;
+                std::thread th([&] { d = pg->Dirty(pg->user); pg->Save(pg->user); });
+                th.join();
+                Say("from another thread: Dirty = %d, Save returned", d);
+                int d0 = pg->Dirty(nullptr), d1 = pg->Dirty(&g_inPage);
+                pg->Save(nullptr); pg->Save(&g_inPage);
+                pg->Draw(nullptr, &fr); pg->Draw(&g_inPage, &fr);
+                if (pg->Overlay) { pg->Overlay(nullptr, &fr); pg->Overlay(&g_inPage, &fr); }
+                int ow = pg->OverlayWanted ? pg->OverlayWanted(nullptr) + pg->OverlayWanted(&g_inPage) : 0;
+                int in = pg->Input ? pg->Input(nullptr, HSML_IN_KEY_DOWN, 65, 0) + pg->Input(&g_inPage, HSML_IN_KEY_DOWN, 65, 0) : 0;
+                Say("bad user: Dirty(NULL) = %d, Dirty(unknown) = %d", d0, d1);
+                Say("bad user: Save, Draw, Overlay with NULL or unknown user returned; OverlayWanted + Input = %d", ow + in);
+            }
+            g_nestArm = nest;
             if (pg->Overlay) pg->Overlay(pg->user, &fr);
+            g_nestArm = false;
             if (pg->OverlayWanted) Say("OverlayWanted = %d", pg->OverlayWanted(pg->user));
             if (pg->Input) Say("Input(KEY_DOWN, 65, 0) = %d, Input(KEY_UP, 65, 0) = %d", pg->Input(pg->user, HSML_IN_KEY_DOWN, 65, 0),
                                pg->Input(pg->user, HSML_IN_KEY_UP, 65, 0));
@@ -109,6 +169,28 @@ static void Drive(const HsmlMenuPage* pg) {
         }
         ImGui::End();
         ImGui::EndFrame();
+    }
+    if (g_stale) {
+        // the menu's context goes (the device is rebuilt) and a new one comes; the page's Dirty and Save come between, and after
+        ImGui::DestroyContext(g_ctx);
+        g_ctx = nullptr;
+        Say("stale: the menu's context is destroyed");
+        int d = pg->Dirty(pg->user);
+        pg->Save(pg->user);
+        Say("stale: Dirty = %d, Save returned (the destroyed context was not touched)", d);
+        Setup();
+        ImGui::GetIO().DeltaTime = 1.0f / 60;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(10, 10));
+        ImGui::SetNextWindowSize(ImVec2(400, 300));
+        ImGui::Begin("pageui2", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+        pg->Draw(pg->user, &fr);
+        ImGui::End();
+        ImGui::EndFrame();
+        d = pg->Dirty(pg->user);
+        pg->Save(pg->user);
+        Say("stale: after the new context, Dirty = %d, Save returned", d);
+        Say("stale: the new context's platform pointers are the menu's own: %s", Foreign() == 0 ? "yes" : "NO");
     }
     Say("allocator: %d allocations and %d frees by the DLL through the menu's allocator", g_allocs, g_frees);
     Say("ime calls: %d", g_imeCalls);
@@ -121,8 +203,9 @@ extern "C" {
 __attribute__((visibility("default"))) int HsmlUiStart(const HsmlApi* api) { g_api = api; return 1; }
 __attribute__((visibility("default"))) void HsmlUiMod(const char*, const char*, int) {}
 __attribute__((visibility("default"))) int HsmlUiRegister(const char* folder, const char* mod, const HsmlMenuPage* pg) {
+    if (!strncmp(mod, "pgneg-refuse", 12)) return 0;   // (the menu declines these: nothing to log, 300 of them come)
     Say("HsmlUiRegister called for %s/%s, page size %u, version %s", folder, mod, pg->size, pg->imguiVersion ? pg->imguiVersion : "(null)");
-    if (!strncmp(mod, "pgdll", 5)) Drive(pg);
+    if (!strncmp(mod, "pgdll", 5)) Drive(pg, folder);
     return 1;
 }
 __attribute__((visibility("default"))) void HsmlUiOpenPage(const char* mod) { Say("HsmlUiOpenPage called for %s", mod); }

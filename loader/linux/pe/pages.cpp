@@ -8,8 +8,6 @@
 #include <cstring>
 #include <mutex>
 
-#include <sys/syscall.h>
-#include <unistd.h>
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -35,16 +33,12 @@ struct PageCtx {
     char name[kMaxText] = {};
     char version[kMaxText] = {};
     AllocCtx alloc;
-    std::atomic<ImGuiContext*> ctx{nullptr};   // the menu's context as the last Draw or Overlay saw it (what Save and Dirty swap in)
-    std::atomic<long> renderTid{0};            // the thread that drew (the render thread): Save and Dirty swap only there
     HsmlMenuPage page;                         // what the menu got (it keeps its own copy)
 };
 
 PageCtx* g_pages[kMaxPages];
 std::atomic<size_t> g_npages{0};
 std::mutex g_mu;
-
-long Tid() { return static_cast<long>(syscall(SYS_gettid)); }
 
 // ---- the platform functions of ImGuiPlatformIO -----------------------------------------------------------------------
 // What the menu had in them while a DLL page runs: the Windows-callable entries below call these. One record per swap
@@ -91,7 +85,9 @@ struct Swap {
     ImGuiPlatformIO* pio = nullptr;
     Saved saved{};
     explicit Swap(ImGuiContext* ctx) {
-        if (!ctx || !g_thOk) return;
+        // (a swap already stands on this thread, a page called from inside a page's call: its thunks are not the menu's
+        // entries and must never be saved as such, so the inner call runs under the outer swap)
+        if (!ctx || !g_thOk || t_saved) return;
         pio = &ctx->PlatformIO;
         saved = {pio->Platform_GetClipboardTextFn, pio->Platform_SetClipboardTextFn, pio->Platform_OpenInShellFn,
                  pio->Platform_SetImeDataFn, t_saved};
@@ -126,6 +122,9 @@ bool MakeFrame(PageCtx* c, const HsmlMenuFrame* f, HsmlMenuFrame& out) {
         out.imguiAlloc = reinterpret_cast<decltype(out.imguiAlloc)>(g_th.alloc);
         out.imguiFree = reinterpret_cast<decltype(out.imguiFree)>(g_th.free);
         out.imguiAllocUser = &c->alloc;
+    } else {
+        // (a frame that ends before the allocator's user data: the raw System V entries are not handed on, the DLL's ImGui keeps its own)
+        out.imguiAlloc = nullptr; out.imguiFree = nullptr; out.imguiAllocUser = nullptr;
     }
     return true;
 }
@@ -141,7 +140,6 @@ void PgDraw(void* user, const HsmlMenuFrame* f) {
     HsmlMenuFrame fr;
     if (!c || !f || !MakeFrame(c, f, fr)) return;
     ImGuiContext* ctx = static_cast<ImGuiContext*>(fr.imguiContext);
-    c->ctx.store(ctx); c->renderTid.store(Tid());
     Swap sw(ctx);
     win_callv(c->draw, c->dllUser, &fr);
 }
@@ -150,23 +148,21 @@ void PgOverlay(void* user, const HsmlMenuFrame* f) {
     HsmlMenuFrame fr;
     if (!c || !c->overlay || !f || !MakeFrame(c, f, fr)) return;
     ImGuiContext* ctx = static_cast<ImGuiContext*>(fr.imguiContext);
-    c->ctx.store(ctx); c->renderTid.store(Tid());
     Swap sw(ctx);
     win_callv(c->overlay, c->dllUser, &fr);
 }
-// Save and Dirty run inside the menu's frame on the render thread: swapped there, and only there (the context is the one a
-// Draw or Overlay of this page saw on this thread; before the first of those there is nothing to swap)
-ImGuiContext* FrameCtx(PageCtx* c) { return c->renderTid.load() == Tid() ? c->ctx.load() : nullptr; }
+// Save and Dirty are called by the menu inside its frame but without the context (the frame carries it to Draw and Overlay
+// only), and a context kept from an earlier Draw can be gone by then (the menu makes a new one when its device is made
+// again): nothing here may write into it. So they run unswapped, except inside a Draw or Overlay of this thread, where the
+// outer swap stands. A DLL's Save or Dirty must not use the platform functions (clipboard, shell open) of ImGui.
 int PgDirty(void* user) {
     PageCtx* c = Ctx(user);
     if (!c || !c->dirty) return 0;
-    Swap sw(FrameCtx(c));
     return static_cast<int>(win_callv(c->dirty, c->dllUser));
 }
 void PgSave(void* user) {
     PageCtx* c = Ctx(user);
     if (!c || !c->save) return;
-    Swap sw(FrameCtx(c));
     win_callv(c->save, c->dllUser);
 }
 int PgOverlayWanted(void* user) {
@@ -232,7 +228,17 @@ int PageRegister(const HsmlApi* core, const char* mod, const HsmlMenuPage* wp) {
         g_pages[g_npages.load()] = c;   // (kept for the life of the process: the menu holds its pointer)
         g_npages.store(g_npages.load() + 1);
     }
-    return core->MenuRegister(c->name, &p);
+    int r = core->MenuRegister(c->name, &p);
+    if (!r) {   // refused by the menu: it keeps nothing of it, so the block and its slot go (they must not count toward the bound)
+        {
+            std::lock_guard<std::mutex> g(g_mu);
+            size_t cnt = g_npages.load();
+            for (size_t i = 0; i < cnt; i++)
+                if (g_pages[i] == c) { g_pages[i] = g_pages[cnt - 1]; g_pages[cnt - 1] = nullptr; g_npages.store(cnt - 1); break; }
+        }
+        delete c;
+    }
+    return r;
 }
 
 void PageOpen(const HsmlApi* core, const char* mod) {

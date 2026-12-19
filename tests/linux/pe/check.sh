@@ -1010,8 +1010,22 @@ DIR
             has "[pageui] so page: the platform pointers are the menu's own: yes" "$n: a .so page drawn in the same frame sees the originals"
             has "[pageui] Dirty (outside a frame call) = 7" "$n: Dirty's result comes back (outside the frame, no swap)"
             has "[pageui] Dirty (after a Draw) = 1" "$n: Dirty's result comes back (second call)"
-            has "[pg] Save: 1, clipboard set from it" "$n: Save ran in the DLL and set the clipboard through the swap"
-            has "[pageui] clipboard set \"pg saved\" (4 of 4 swapped)" "$n: Save's clipboard write reached the menu's setter under the swap"
+            has "[pg] Save: 1" "$n: Save ran in the DLL"
+            has "[pg] Draw: allocator functions handed over: some" "$n: a full menu frame hands the DLL an allocator"
+            # Dirty and Save are not frame calls: no swap, so the DLL sees the menu's own pointers, on this thread and on another
+            # %p prints 0x7f.. on glibc and 00007F.. on the mingw runtimes: compare the digits only
+            norm() { sed 's/0x//g; s/=0*/=/g' | tr 'A-F' 'a-f'; }
+            own=$(grep -a '\[pageui\] own platform pointers ' hsml.log | tail -1 | sed 's/^.*own platform pointers //' | norm)
+            for w in Dirty Save; do
+                none=$(grep -acF "[pg] $w sees no context" hsml.log)
+                all=$(( $(grep -acF "[pg] $w sees get=" hsml.log) + none )); mine=$none
+                seen=$(grep -a "\[pg\] $w sees get=" hsml.log | sed 's/^.*sees //' | norm)
+                [ -n "$own" ] && mine=$(( none + $(printf '%s\n' "$seen" | grep -cxF "$own") ))
+                [ "$all" -ge 2 ] && [ "$all" = "$mine" ] && ok "$n: $w sees no swapped context, or only the menu's own platform pointers ($mine of $all calls: after a Draw, from another thread)" || no "$n: $w saw foreign platform pointers ($mine of $all calls with the menu's own; own = $own; saw: $(grep -a "\[pg\] $w sees" hsml.log | sed 's/^.*sees //' | tr '\n' '/'))"
+            done
+            has "[pageui] from another thread: Dirty = 1, Save returned" "$n: Dirty and Save called from another thread return"
+            has "[pageui] bad user: Dirty(NULL) = 0, Dirty(unknown) = 0" "$n: Dirty with a NULL or unknown user value is 0"
+            has "[pageui] bad user: Save, Draw, Overlay with NULL or unknown user returned; OverlayWanted + Input = 0" "$n: Save, Draw, Overlay, OverlayWanted and Input with a NULL or unknown user value do nothing"
             has "[pageui] Save returned; the platform pointers are the menu's own: yes" "$n: after Save the originals are back"
             has "[pg] Overlay: ran with a current context: 1" "$n: Overlay ran with the menu's context current"
             has "[pageui] OverlayWanted = 1" "$n: OverlayWanted's result comes back"
@@ -1034,10 +1048,33 @@ DIR
             [ $rc -eq 139 ] && ok "$n: a throw out of a DLL's Draw ends the process with SIGSEGV's status" || no "$n: Draw throw: exit status $rc, not 139"
             has "unhandled C++/SEH exception 0x20474343 raised at sh.dll+0x" "$n: a throw out of Draw: the crash guard's line"
             hasnt "[pageui] done" "$n: a throw out of Draw: the menu's frames did not go on"
+            # the folder name picks the scenario (the stand-in and the DLL both read it)
+            rm -rf mods marker-*; dll pgnest pagedll$t.dll sh.dll
+            ( host ) 2> /dev/null; rc=$?
+            [ $rc -eq 0 ] && ok "$n: nested Overlay: the process lives" || no "$n: nested Overlay: exit status $rc"
+            has "[pageui] nested Overlay returned" "$n: an Overlay called from inside the Overlay's clipboard getter returns"
+            has "[pageui] after Save and Overlay the platform pointers are the menu's own: yes" "$n: nested Overlay: the originals are back (the inner swap did not save the thunks)"
+            hasnt "NOT the menu's own" "$n: nested Overlay: no swap stayed behind in a later frame"
+            has "[pageui] done" "$n: nested Overlay: the frames all ran"
+            rm -rf mods marker-*; dll pgsmall pagedll$t.dll sh.dll
+            ( host ) 2> /dev/null; rc=$?
+            [ $rc -eq 0 ] && ok "$n: a small menu frame: the process lives" || no "$n: small menu frame: exit status $rc"
+            has "[pg] Draw: allocator functions handed over: none" "$n: a menu frame that ends before imguiAllocUser hands the DLL no allocator (not the raw System V pointers)"
+            has "[pageui] done" "$n: small menu frame: the frames all ran"
+            rm -rf mods marker-*; dll pgstale pagedll$t.dll sh.dll
+            ( host ) 2> /dev/null; rc=$?
+            [ $rc -eq 0 ] && ok "$n: Dirty and Save around a destroyed and recreated menu context: the process lives" || no "$n: stale context: exit status $rc (139: a write into the freed context)"
+            has "[pageui] stale: Dirty = 1, Save returned (the destroyed context was not touched)" "$n: Dirty and Save after the menu's context was destroyed touch nothing of it"
+            has "[pageui] stale: after the new context, Dirty = 1, Save returned" "$n: ... and again once a new context exists"
+            has "[pageui] stale: the new context's platform pointers are the menu's own: yes" "$n: the new context's platform pointers were not changed"
+            hasnt "NOT the menu's own" "$n: stale context: no swap stayed behind"
+            has "[pageui] done" "$n: stale context: the frames all ran"
             # untrusted pages (pageneg.cpp): each guard has its own case
             rm -rf mods marker-*; dll sh pageneg$t.dll sh.dll
             ( host ) 2> /dev/null; rc=$?
             [ $rc -eq 0 ] && ok "$n: the hostile pages leave the process alive" || no "$n: hostile pages: exit status $rc"
+            has "[pgneg] 300 menu-refused registrations: accepted = 0" "$n: pages the menu declines are not registered"
+            has "[pgneg] a good page after them = 1" "$n: ... and they do not use up the page table (a good page after 300 of them still registers)"
             has "[pgneg] null page = 0" "$n: a NULL page is refused"
             has "[pgneg] null Draw = 0" "$n: a page without Draw is refused"
             has "[pgneg] size below the old layout = 0" "$n: a size below the old layout is refused"
