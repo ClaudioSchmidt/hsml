@@ -19,6 +19,10 @@
 //   S_FRU     the same, the handler unwinds to its frame (RtlUnwindEx's frame cap)
 //   S_LJ      a handler leaves by longjmp (no RtlUnwindEx, no RtlRestoreContext), 70 times; then a handled raise and an
 //             unhandled one: the records the escapes left are not counted as nesting
+//   S_XSTALE  one escape by longjmp, then a handled raise from frames below it, with big locals filled with 0x41 over
+//             the stack the escaped dispatch used (S_XSTALE0: the same without the pattern)
+//   S_XGROW   70 escapes by longjmp, each from deeper frames than the one before, then a handled and an unhandled raise
+//   S_POISON  like S_XSTALE, the stack below the escape filled with groups shaped like a record (PH: their phase)
 //   S_MXCSR   RtlRestoreContext with a CONTEXT whose MxCsr has reserved bits set
 //   S_CODES   frames with the 32-bit ALLOC_LARGE, SAVE_NONVOL_FAR, SAVE_XMM128_FAR and PUSH_MACHFRAME codes (sehasm.S)
 #include "hsml.h"
@@ -128,6 +132,33 @@ static void __attribute__((noinline)) lj_once() {
     if (__builtin_setjmp(g_jb) == 0) { g_callee = reinterpret_cast<void*>(frameL); top_nh(); seh_log("BUG: returned"); }
 }
 #endif
+#ifndef PH
+#define PH 0
+#endif
+#if defined(S_XSTALE) || defined(S_XSTALE0) || defined(S_XGROW) || defined(S_POISON)
+static void __attribute__((noinline)) lj_once() {
+    if (__builtin_setjmp(g_jb) == 0) { g_callee = reinterpret_cast<void*>(frameL); top_nh(); seh_log("BUG: returned"); }
+}
+static void do_handled() { g_callee = reinterpret_cast<void*>(raiser); g_land = top3_land; top3(); }
+__attribute__((unused)) static void do_unhandled() { g_callee = reinterpret_cast<void*>(raiser); top_nh(); }
+// k frames of locals (3000 bytes each, filled), then f
+static void __attribute__((noinline)) fat(int k, void (*f)()) {
+    volatile u64 b[375];
+    for (int i = 0; i < 375; i++) {
+#if defined(S_POISON)
+        // 4-word groups shaped like a record {up, resume, depth, anchor}: pointers into this very buffer and a depth of
+        // 0, at the phase PH (a record's place in the buffer is not known)
+        b[i] = ((i + PH) % 4 == 2) ? 0ull : reinterpret_cast<u64>(&b[(i / 4) * 4]);
+#elif defined(S_XSTALE0) || defined(S_XGROW)
+        b[i] = 0;
+#else
+        b[i] = 0x4141414141414141ull;
+#endif
+    }
+    if (k) fat(k - 1, f); else f();
+    __asm__ volatile("" :: "r"(&b[0]) : "memory");
+}
+#endif
 #ifdef S_MXCSR
 static void __attribute__((noinline)) mx_probe() {
     alignas(16) char c[0x4d0];
@@ -204,6 +235,14 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char*) {
     seh_log("lj: 70 escapes");
     g_callee = reinterpret_cast<void*>(raiser); g_land = top3_land; top3();
     g_callee = reinterpret_cast<void*>(raiser); top_nh();
+#elif defined(S_XSTALE) || defined(S_XSTALE0) || defined(S_POISON)
+    lj_once();
+    fat(3, do_handled);
+#elif defined(S_XGROW)
+    for (int i = 0; i < 70; i++) fat(i, lj_once);
+    seh_log("lj: 70 escapes");
+    fat(70, do_handled);
+    fat(70, do_unhandled);
 #elif defined(S_MXCSR)
     mx_probe();
 #elif defined(S_NOH)

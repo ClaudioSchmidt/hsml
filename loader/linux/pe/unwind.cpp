@@ -367,21 +367,34 @@ const uint8_t* find_rf(const Img& im, uint64_t rva) {
     _exit(139);
 }
 
-// The dispatches running on this thread, innermost first. A record lives in the stack frame of hsml_raise_c or
-// hsml_unwind_c, and resume is the context their walk continues from when a nested walk (one started by a handler they
-// call) reaches the end of its own frames: the original raise context while searching, the context of the frame whose
-// handler is being called while unwinding. That is what Windows does with the stack beyond a handler's dispatcher.
-// A jump out of dispatches (RtlRestoreContext, or the end of RtlUnwindEx) takes out every record below the new stack
-// pointer (trim). A handler may also leave by any other jump (longjmp): that leaves its records behind, so every fresh
-// raise and unwind trims the records below its caller's stack pointer first (they are dead stack, as on Windows, where
-// the dispatcher's state lives there), and a walk that leaves the DLL images continues only at a record whose handler
-// call it really came out of (anchor): a stale record above the caller's stack pointer is never resumed.
-struct Disp { Disp* up; const Ctx* resume; unsigned depth; uint64_t anchor; };
-constexpr uint64_t kAnchorWindow = 0x2000;   // the loader's frames between a handler call's anchor and the handler's return address
-thread_local Disp* t_top = nullptr;
+// The handler calls running on this thread, in thread-local memory (never on the C stack: a stack frame that a longjmp
+// left behind is overwritten by later calls, and what it held must never be read). One record per handler call:
+//   anchor  the stack pointer of the call into the handler (rsp just before the call), and
+//   ret     the address the call returns to, both measured by hsml_call_handler's own call instruction,
+//   resume  the context the dispatch's walk goes on from when a nested walk (one started by the handler, through
+//           RaiseException or RtlUnwindEx) reaches the end of its own frames: the context the dispatch was entered with (the
+//           raise context, or the context of the RtlUnwindEx call). That is the real call chain beyond the handler's
+//           dispatcher, as on Windows, so frames already unwound are still on it.
+// The records are in order of strictly falling anchor (index 0 is the outermost). A record is live only when a frame walk
+// reaches it: a walk that leaves the DLL images at stack pointer sp, address ip, goes on at the record with anchor == sp
+// and ret == ip, which only a handler call that is really on the chain can have produced (see frame_walk). The nesting
+// depth is the number of records a walk crosses, not a counter.
+// A handler may leave by a jump (longjmp, RtlRestoreContext): that leaves records behind. They are dropped by every
+// later push (all records at or below the new anchor are dead stack), by the end of a handler call, by RtlRestoreContext
+// and by every fresh raise and unwind (records at or below the caller's stack pointer). A record left above all of those
+// cannot be matched: a live handler call at its anchor would have dropped it. When the array is full the oldest (outermost)
+// record is dropped: a walk through more than kRecs nested calls then ends at the ordinary "leaves the DLL images" reason,
+// never in a wrong resume, and a raise never fails because the array holds old records.
 constexpr unsigned kMaxNest = 64;   // dispatches inside handlers of dispatches
+constexpr unsigned kRecs = 72;      // a few above kMaxNest
+struct Rec { uint64_t anchor, ret; Ctx resume; };
+struct Anchor { uint64_t sp, ret; };
+struct Fill { Rec* slot; Anchor* loc; };
+thread_local Rec t_rec[kRecs];
+thread_local unsigned t_nrec = 0;
+const char* const kNested = "exceptions raised inside handlers are nested more than 64 deep";
 
-void trim(uint64_t sp) { while (t_top && (uint64_t)t_top < sp) t_top = t_top->up; }
+void prune(uint64_t sp) { while (t_nrec && t_rec[t_nrec - 1].anchor <= sp) t_nrec--; }
 
 extern "C" {
 __attribute__((visibility("hidden"))) void hsml_RtlCaptureContext();
@@ -389,6 +402,9 @@ __attribute__((visibility("hidden"))) void hsml_RtlRestoreContext();
 __attribute__((visibility("hidden"))) void hsml_RaiseException();
 __attribute__((visibility("hidden"))) void hsml_RtlUnwindEx();
 __attribute__((visibility("hidden"))) [[noreturn]] void hsml_restore_ctx(const Ctx* c);
+// Calls the Windows-ABI handler fn(rec, est, ctx, dc) and, right before the call, writes the call's rsp and return address
+// to f->slot and f->loc. Returns eax.
+__attribute__((visibility("hidden"))) uint32_t hsml_call_handler(const void* fn, void* rec, uint64_t est, void* ctx, void* dc, Fill* f);
 __attribute__((visibility("hidden"), used)) [[noreturn]] void hsml_restore_c(const Ctx* c);
 __attribute__((visibility("hidden"), used)) [[noreturn]] void hsml_raise_c(const Ctx* ctx, uint64_t code, uint64_t flags, uint64_t nargs, const uint64_t* args);
 __attribute__((visibility("hidden"), used)) [[noreturn]] void hsml_unwind_c(const Ctx* ctx, uint64_t target, uint64_t ip, Exc* rec, uint64_t ret);
@@ -495,23 +511,63 @@ const char* frame_step(Ctx& cur, uint32_t htype, Step& st, uint64_t& rf, const I
     return virt_unwind(cur, im, e, pc, htype, st);
 }
 
-// frame_step, but a walk that leaves the DLL images continues at the enclosing dispatch (see Disp) when there is one.
-const char* frame_walk(Ctx& cur, uint32_t htype, Step& st, uint64_t& rf, const Img*& im, Disp*& lvl) {
+struct Walk { Ctx cur; size_t lvl; unsigned nest; Ctx at; };   // at: the context of the frame the last step returned
+
+// frame_step, but a walk that leaves the DLL images continues at the enclosing dispatch (see Rec) when it left through a
+// handler call that is on the chain: the walk stands where that handler's frame was unwound to, which is exactly the
+// call's anchor and return address. Records are searched from w.lvl downwards (the outer ones; anchors rise); the walk's
+// own stack pointer only rises, so a record below it can never match again.
+const char* frame_walk(Walk& w, uint32_t htype, Step& st, uint64_t& rf, const Img*& im) {
     for (;;) {
-        const char* w = frame_step(cur, htype, st, rf, im);
-        if (w != kOutside || !lvl) return w;
-        const uint64_t sp = cur.gpr[4];
-        while (lvl && !(lvl->anchor >= sp && lvl->anchor - sp < kAnchorWindow)) lvl = lvl->up;   // a left-behind record
-        if (!lvl) return w;
-        cur = *lvl->resume;
-        lvl = lvl->up;
+        w.at = w.cur;
+        const char* r = frame_step(w.cur, htype, st, rf, im);
+        if (r != kOutside) return r;
+        const uint64_t sp = w.cur.gpr[4], ip = w.cur.rip;
+        size_t i = w.lvl, hit = (size_t)-1;
+        while (i) {
+            const Rec& e = t_rec[i - 1];
+            if (e.anchor > sp) break;
+            if (e.anchor == sp && e.ret == ip) { hit = i - 1; break; }
+            i--;
+        }
+        if (hit == (size_t)-1) return r;
+        if (++w.nest >= kMaxNest) return kNested;
+        w.cur = t_rec[hit].resume;
+        w.lvl = hit;
     }
 }
 
-uint32_t call_handler(Disp* d, const Step& s, const Img* im, uint64_t rf, Exc* rec, Ctx* before, uint64_t target) {
-    d->anchor = (uint64_t)__builtin_frame_address(0);
+// The depth check of a fresh dispatch: how many dispatches the chain from ctx runs through (a walk without handlers).
+void check_nesting(const Ctx& start, uint32_t htype, uint32_t code, uint64_t raddr) {
+    if (!t_nrec) return;
+    Walk w{start, t_nrec, 0, start};
+    for (unsigned n = 0; n < kMaxFrames; n++) {
+        Step st;
+        uint64_t rf;
+        const Img* im;
+        const char* r = frame_walk(w, htype, st, rf, im);
+        if (r == kNested) fatal(code, raddr, r);
+        if (r) return;
+    }
+}
+
+uint32_t call_handler(const Ctx* resume, const Step& s, const Img* im, uint64_t rf, Exc* rec, Ctx* before, uint64_t target) {
     DC dc = {before->rip, (uint64_t)im->base, rf, s.establisher, target, (uint64_t)before, s.handler, s.handlerData, 0, 0, 0};
-    return (uint32_t)win_callv(reinterpret_cast<const void*>(s.handler), rec, s.establisher, before, &dc);
+    if (!teb_ensure()) return 0;
+    // (this frame is live: records at or below its address are dead, and the new anchor is below it, so the order holds)
+    prune((uint64_t)__builtin_frame_address(0));
+    if (t_nrec == kRecs) {   // full of live or left-behind records: the outermost goes (see Rec)
+        memmove(&t_rec[0], &t_rec[1], sizeof(Rec) * (kRecs - 1));
+        t_nrec--;
+    }
+    Rec& slot = t_rec[t_nrec++];
+    slot.anchor = 0; slot.ret = 0;   // (filled in by the call's own instruction below; no walk runs before that)
+    slot.resume = *resume;
+    Anchor loc;
+    Fill f{&slot, &loc};
+    uint32_t d = hsml_call_handler(reinterpret_cast<const void*>(s.handler), rec, s.establisher, before, &dc, &f);
+    prune(loc.sp);   // the call returned: it and every record below it are over
+    return d;
 }
 
 }  // namespace
@@ -519,7 +575,7 @@ uint32_t call_handler(Disp* d, const Step& s, const Img* im, uint64_t rf, Exc* r
 extern "C" {
 
 void hsml_restore_c(const Ctx* c) {
-    trim(c->gpr[4]);   // the dispatches below the new stack pointer are over
+    prune(c->gpr[4]);   // the handler calls below the new stack pointer are over
     hsml_restore_ctx(c);
 }
 
@@ -527,11 +583,8 @@ void hsml_raise_c(const Ctx* ctx, uint64_t code, uint64_t flags, uint64_t nargs,
     const uint64_t raddr = ctx->rip;
     // A raise from inside a handler (a cleanup that throws, a catch handler rethrowing) is a fresh dispatch: its walk
     // goes through the handler's frames and then on through the enclosing dispatches' frames, as on Windows.
-    trim(ctx->gpr[4]);
-    Disp* outer = t_top;
-    Disp me{outer, ctx, outer ? outer->depth + 1 : 0, 0};
-    if (me.depth >= kMaxNest) fatal((uint32_t)code, raddr, "exceptions raised inside handlers are nested more than 64 deep");
-    t_top = &me;
+    prune(ctx->gpr[4]);
+    check_nesting(*ctx, 1, (uint32_t)code, raddr);
     Exc rec, rec2;
     memset(&rec, 0, sizeof rec);
     rec.code = (uint32_t)code; rec.flags = (uint32_t)flags & kNoncontinuable; rec.addr = raddr;
@@ -539,17 +592,17 @@ void hsml_raise_c(const Ctx* ctx, uint64_t code, uint64_t flags, uint64_t nargs,
     if (rec.nparams && args) memcpy(rec.info, args, 8ull * rec.nparams);
     Exc* r = &rec;
     for (int attempt = 0; attempt < 2; attempt++) {
-        Ctx cur = *ctx;
-        Disp* lvl = outer;
+        Walk wk{*ctx, t_nrec, 0, *ctx};
         for (unsigned n = 0;; n++) {
             if (n >= kMaxFrames) fatal(r->code, raddr, "frame cap (10000 frames) reached");
-            Ctx before = cur;
+            Ctx before;
             Step s;
             uint64_t rf;
             const Img* im;
-            if (const char* w = frame_walk(cur, 1, s, rf, im, lvl)) fatal(r->code, raddr, w);
+            if (const char* w = frame_walk(wk, 1, s, rf, im)) fatal(r->code, raddr, w);
+            before = wk.at;
             if (!s.handler) continue;
-            uint32_t d = call_handler(&me, s, im, rf, r, &before, 0);
+            uint32_t d = call_handler(ctx, s, im, rf, r, &before, 0);
             if (d == 1 || d == 2 || d == 3) continue;
             if (d != 0) fatal(r->code, raddr, "a handler returned an invalid disposition");
             if (!(r->flags & kNoncontinuable)) hsml_restore_c(ctx);
@@ -574,33 +627,29 @@ void hsml_unwind_c(const Ctx* ctx, uint64_t target, uint64_t ip, Exc* rec, uint6
         rec = &local;
     }
     // Called from a handler during a search (the usual catch) or during an unwind (a cleanup landing pad): the walk
-    // starts at the handler's own frames and goes on through the enclosing dispatches' (see Disp).
-    trim(ctx->gpr[4]);
-    Disp* outer = t_top;
-    Ctx cur = *ctx;
-    Ctx before = cur;
-    Disp me{outer, &before, outer ? outer->depth + 1 : 0, 0};
-    if (me.depth >= kMaxNest) fatal(rec->code, raddr, "exceptions raised inside handlers are nested more than 64 deep");
+    // starts at the handler's own frames and goes on through the enclosing dispatches' (see Rec).
+    prune(ctx->gpr[4]);
+    check_nesting(*ctx, 2, rec->code, raddr);
+    Walk wk{*ctx, t_nrec, 0, *ctx};
+    Ctx before;
     rec->flags |= kUnwinding;
     if (!target) fatal(rec->code, raddr, "RtlUnwindEx: an exit unwind (no target frame) is not supported");
     {
         const Img* ti = find_img(ip);
         if (!ti || !in_code(*ti, ip - (uint64_t)ti->base)) fatal(rec->code, raddr, "RtlUnwindEx: the target address is not in the DLL images' code");
     }
-    t_top = &me;
-    Disp* lvl = outer;
     for (unsigned n = 0;; n++) {
         if (n >= kMaxFrames) fatal(rec->code, raddr, "frame cap (10000 frames) reached");
-        before = cur;
         Step s;
         uint64_t rf;
         const Img* im;
-        if (const char* w = frame_walk(cur, 2, s, rf, im, lvl)) fatal(rec->code, raddr, w == kOutside ? "RtlUnwindEx: the target frame was not found in the DLL images" : w);
+        if (const char* w = frame_walk(wk, 2, s, rf, im)) fatal(rec->code, raddr, w == kOutside ? "RtlUnwindEx: the target frame was not found in the DLL images" : w);
+        before = wk.at;
         const bool isTarget = s.establisher == target;
         if (s.handler) {
             uint32_t saved = rec->flags;
             if (isTarget) rec->flags |= kTargetUnwind;
-            uint32_t d = call_handler(&me, s, im, rf, rec, &before, ip);
+            uint32_t d = call_handler(ctx, s, im, rf, rec, &before, ip);
             rec->flags = saved;
             if (d != 1 && d != 2 && d != 3 && d != 0) fatal(rec->code, raddr, "a handler returned an invalid disposition");
         }
@@ -616,6 +665,17 @@ void hsml_unwind_c(const Ctx* ctx, uint64_t target, uint64_t ip, Exc* rec, uint6
 
 // CAP stores every register a CONTEXT holds (except rsp and rip, which each stub knows) relative to a base register;
 // rax is the scratch, after it was stored. RtlRestoreContext does not restore EFlags (documented).
+extern "C" {
+// The MXCSR bits this CPU accepts (fxsave's MXCSR_MASK, 0 meaning the architectural default 0xffbf).
+__attribute__((visibility("hidden"), used)) uint32_t hsml_mxcsr_mask = [] {
+    alignas(16) uint8_t b[512] = {0};
+    __asm__ volatile("fxsave %0" : "=m"(b));
+    uint32_t v;
+    memcpy(&v, b + 28, 4);
+    return v ? v : 0xffbfu;
+}();
+}
+
 __asm__(R"(
 .text
 .intel_syntax noprefix
@@ -728,6 +788,34 @@ hsml_RtlRestoreContext:
   ud2
 .size hsml_RtlRestoreContext, .-hsml_RtlRestoreContext
 
+.globl hsml_call_handler
+.hidden hsml_call_handler
+.type hsml_call_handler,@function
+hsml_call_handler:
+  push rbp
+  mov rbp, rsp
+  sub rsp, 32
+  mov r10, rdi
+  mov r11, r9
+  mov rax, rcx
+  mov rcx, rsi
+  mov r9, r8
+  mov r8, rax
+  mov rax, [r11]
+  mov [rax], rsp
+  lea rdi, [rip+1f]
+  mov [rax+8], rdi
+  mov rax, [r11+8]
+  mov [rax], rsp
+  mov [rax+8], rdi
+  cld
+  xor eax, eax
+  call r10
+1:
+  leave
+  ret
+.size hsml_call_handler, .-hsml_call_handler
+
 .globl hsml_restore_ctx
 .hidden hsml_restore_ctx
 .type hsml_restore_ctx,@function
@@ -735,7 +823,8 @@ hsml_restore_ctx:
   mov rax, rdi
 1:
   mov ecx, [rax+0x34]
-  and ecx, 0xffff
+  mov edx, [rip+hsml_mxcsr_mask]
+  and ecx, edx
   mov [rsp-8], ecx
   ldmxcsr [rsp-8]
   movups xmm0, [rax+0x1a0]

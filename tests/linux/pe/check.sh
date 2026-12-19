@@ -645,7 +645,7 @@ PY
         seh sehchain.dll
         sehis "accept: search/landed/regs ok/returned/" "sehchain: a frame whose unwind data is chained is walked"
         seh sehresume.dll
-        sehis "accept: search/cleanup: to its landing pad/cleanup: passes/landing pad B/accept: search/cleanup: passes/cleanup: passes/landed/regs ok/returned/" "sehresume: a cleanup landing pad resumes with a fresh raise; a second dispatch after RtlRestoreContext is not blocked"
+        sehis "accept: search/cleanup: to its landing pad/cleanup: passes/landing pad B/accept: search/cleanup: passes/landed/regs ok/returned/" "sehresume: a cleanup landing pad resumes with a fresh raise; the second dispatch after RtlRestoreContext walks only the live frames (frameB's cleanup once)"
         seh sehinner.dll
         [ $rc -eq 0 ] && ok "sehinner: the process lives" || no "sehinner: exit status $rc"
         sehis "inner: raises another from the handler/inner: the second exception passes/accept: search/landed/regs ok/returned/" "sehinner: a raise from inside a handler is served by the frames above it"
@@ -704,10 +704,27 @@ PY
         count "unhandled C++/SEH exception 0xe0000001 raised at sh.dll+0x" 1 "sehlj: exactly one Behaviour 3 line"
         has "(no handler accepted it: the call chain leaves the DLL images)" "sehlj: the unhandled raise ends with the ordinary reason, not the nesting one"
         hasnt "nested more than 64 deep" "sehlj: no spurious nesting fatal"
+        # a record of an escaped dispatch must never be read back: nothing of it lives on the stack
+        seh sehxstale0.dll
+        sehis "accept: search/landed/regs ok/returned/" "sehxstale0: one escape, then a handled raise three frames deeper"
+        seh sehxstale.dll
+        sehis "accept: search/landed/regs ok/returned/" "sehxstale: the same with the stack of the escaped dispatch overwritten by 0x41"
+        hasnt "nested more than 64 deep" "sehxstale: no spurious nesting fatal"
+        for ph in 0 1 2 3; do
+            seh sehpoison$ph.dll
+            sehis "accept: search/landed/regs ok/returned/" "sehpoison$ph: a stack shaped like records is not resumed into"
+            hasnt "nested more than 64 deep" "sehpoison$ph: no spurious nesting fatal"
+        done
+        seh sehxgrow.dll
+        [ $rc -eq 139 ] && ok "sehxgrow: dies with SIGSEGV's status" || no "sehxgrow: exit status $rc"
+        sehis "lj: 70 escapes/accept: search/landed/regs ok/" "sehxgrow: 70 escapes, each deeper, then a handled raise is accepted"
+        count "unhandled C++/SEH exception 0xe0000001 raised at sh.dll+0x" 1 "sehxgrow: exactly one Behaviour 3 line"
+        has "(no handler accepted it: the call chain leaves the DLL images)" "sehxgrow: the unhandled raise ends with the ordinary reason"
+        hasnt "nested more than 64 deep" "sehxgrow: no spurious nesting fatal"
         # an MxCsr with reserved bits in a CONTEXT is masked, not a fault of the loader
         seh sehmxcsr.dll
         sehis "mxcsr: restored/mxcsr: reserved bits clear/returned/" "sehmxcsr: RtlRestoreContext masks the reserved MxCsr bits"
-        # (the per-thread side of the records: t_top is thread_local; CreateThread is not in the loader before slice 03)
+        # (the per-thread side of the records: t_rec is a thread_local array; CreateThread is not in the loader before slice 03)
         echo "not run (needs slice 03: no CreateThread shim, so two dispatching threads cannot be made by a DLL): per-thread dispatch records"
         seh cxxthrow.dll
         has "sh/hsml/sh.dll: load failed (import VCRUNTIME140.dll!_CxxThrowException is not supported)" "cxxthrow: an imported _CxxThrowException is refused by name"

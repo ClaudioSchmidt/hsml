@@ -268,6 +268,10 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         sehdll sehnoh NOH ""
         sehdll sehlj LJ ""
         sehdll sehmxcsr MXCSR ""
+        sehdll sehxstale XSTALE ""
+        sehdll sehxstale0 XSTALE0 ""
+        sehdll sehxgrow XGROW ""
+        for ph in 0 1 2 3; do sehdll sehpoison$ph POISON "" -DPH=$ph; done
         sehdll sehcap CAP ""
         sehdll sehvu VU ""
         sehdll sehvupc VUPC ""
