@@ -29,4 +29,7 @@ uint64_t sh_rtl_virtual_unwind(uint64_t handlerType, uint64_t imageBase, uint64_
                                uint64_t context, uint64_t handlerData, uint64_t establisher, uint64_t contextPointers);
 uint64_t sh_rtl_pc_to_file_header(uint64_t pc, uint64_t* baseOfImage);
 
+// Gives back the calling thread's SEH dispatch records (made at its first handler call). Part of the thread-exit sequence.
+void unwind_thread_exit();
+
 }  // namespace pe

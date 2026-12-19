@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "shims.hpp"
@@ -390,8 +391,12 @@ constexpr unsigned kRecs = 72;      // a few above kMaxNest
 struct Rec { uint64_t anchor, ret; Ctx resume; };
 struct Anchor { uint64_t sp, ret; };
 struct Fill { Rec* slot; Anchor* loc; };
-thread_local Rec t_rec[kRecs];
+// The records are made at the thread's first push (about 90 KB: most threads never dispatch an exception) and given back by
+// unwind_thread_exit() when a thread started by DLL code ends; the guard frees them for any other thread.
+thread_local Rec* t_rec = nullptr;
 thread_local unsigned t_nrec = 0;
+struct RecGuard { ~RecGuard() { free(t_rec); t_rec = nullptr; t_nrec = 0; } };
+thread_local RecGuard t_recGuard;
 const char* const kNested = "exceptions raised inside handlers are nested more than 64 deep";
 
 void prune(uint64_t sp) { while (t_nrec && t_rec[t_nrec - 1].anchor <= sp) t_nrec--; }
@@ -556,6 +561,12 @@ uint32_t call_handler(const Ctx* resume, const Step& s, const Img* im, uint64_t 
     if (!teb_ensure()) return 0;
     // (this frame is live: records at or below its address are dead, and the new anchor is below it, so the order holds)
     prune((uint64_t)__builtin_frame_address(0));
+    if (!t_rec) {
+        t_rec = static_cast<Rec*>(aligned_alloc(16, sizeof(Rec) * kRecs));
+        if (!t_rec) return 0;   // (no memory: the handler is not run, as when the TEB cannot be made)
+        t_nrec = 0;
+        (void)&t_recGuard;   // (constructs the guard, so the array is freed with the thread)
+    }
     if (t_nrec == kRecs) {   // full of live or left-behind records: the outermost goes (see Rec)
         memmove(&t_rec[0], &t_rec[1], sizeof(Rec) * (kRecs - 1));
         t_nrec--;
@@ -864,5 +875,11 @@ hsml_restore_ctx:
 .size hsml_restore_ctx, .-hsml_restore_ctx
 .att_syntax prefix
 )");
+
+void unwind_thread_exit() {
+    free(t_rec);
+    t_rec = nullptr;
+    t_nrec = 0;
+}
 
 }  // namespace pe

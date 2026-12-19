@@ -156,4 +156,21 @@ void tls_sync_thread(uint8_t* arr) {
     t_tls.syncing = false;
 }
 
+void tls_thread_detach() {
+    if (t_dead || t_tls.syncing) return;
+    struct Call { uint64_t cb, base; };
+    std::vector<Call> calls;
+    {
+        std::lock_guard<std::mutex> g(g_mu);
+        for (unsigned i = 0; i < kTlsMaxSlots; i++) {
+            Slot& s = g_slots[i];
+            // only a DLL this thread was attached to (it got its DLL_THREAD_ATTACH or DLL_PROCESS_ATTACH) is detached from it
+            if (!s.used || !s.active || t_tls.serial[i] != s.serial || !t_tls.attached[i] || !t_tls.block[i]) continue;
+            t_tls.attached[i] = false;
+            for (uint64_t cb : s.callbacks) calls.push_back({cb, s.imageBase});
+        }
+    }
+    for (auto& c : calls) win_callv(reinterpret_cast<const void*>(c.cb), c.base, 3ull, 0ull);
+}
+
 }  // namespace pe

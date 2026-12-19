@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <mutex>
 #include <set>
+#include <vector>
 
 #include "shims.hpp"
 #include "winabi.hpp"
@@ -95,14 +96,25 @@ std::u16string to16(const char* s, size_t n, bool* bad) {
 
 // ---- FLS ---------------------------------------------------------------------------------------------------------------
 // 128 process-wide slots. A thread's value belongs to the slot generation it was set under, so a freed and re-allocated index
-// starts at 0 on every thread. FlsFree runs the callback on the calling thread's value only (other threads' values are not
-// reachable from here); slice 03 runs it at thread exit.
+// starts at 0 on every thread. Every thread that set a value is in g_flsThreads (under g_flsMu), so FlsFree reaches all of
+// their values: it runs the callback for each non-null one, as Windows does. A thread started by DLL code runs the callbacks
+// of its own values as it ends (fls_thread_exit).
 constexpr u32 kFls = 128;
 struct FlsSlot { bool used; void* cb; u32 gen; };
 FlsSlot g_fls[kFls];
 std::mutex g_flsMu;
 struct FlsVal { u32 gen; void* v; };
-thread_local FlsVal t_fls[kFls];
+struct FlsTls {
+  FlsVal v[kFls] = {};
+  bool reg = false;
+  ~FlsTls();
+};
+std::set<FlsTls*> g_flsThreads;
+FlsTls::~FlsTls() {
+  std::lock_guard<std::mutex> g(g_flsMu);
+  if (reg) g_flsThreads.erase(this);
+}
+thread_local FlsTls t_fls;
 
 u32 sh_fls_alloc(void* cb) {
   std::lock_guard<std::mutex> g(g_flsMu);
@@ -115,24 +127,28 @@ void* sh_fls_get(u32 i) {
   std::lock_guard<std::mutex> g(g_flsMu);
   if (i >= kFls || !g_fls[i].used) { err(ERR_INVALID_PARAMETER); return nullptr; }
   err(0);
-  return t_fls[i].gen == g_fls[i].gen ? t_fls[i].v : nullptr;
+  return t_fls.v[i].gen == g_fls[i].gen ? t_fls.v[i].v : nullptr;
 }
 int sh_fls_set(u32 i, void* v) {
   std::lock_guard<std::mutex> g(g_flsMu);
   if (i >= kFls || !g_fls[i].used) { err(ERR_INVALID_PARAMETER); return 0; }
-  t_fls[i].gen = g_fls[i].gen; t_fls[i].v = v; err(0); return 1;
+  if (!t_fls.reg) { g_flsThreads.insert(&t_fls); t_fls.reg = true; }
+  t_fls.v[i].gen = g_fls[i].gen; t_fls.v[i].v = v; err(0); return 1;
 }
 int sh_fls_free(u32 i) {
-  void* cb; void* val = nullptr;
+  void* cb;
+  std::vector<void*> vals;
   {
     std::lock_guard<std::mutex> g(g_flsMu);
     if (i >= kFls || !g_fls[i].used) { err(ERR_INVALID_PARAMETER); return 0; }
     cb = g_fls[i].cb;
-    if (t_fls[i].gen == g_fls[i].gen) val = t_fls[i].v;
-    t_fls[i].v = nullptr;
+    for (FlsTls* t : g_flsThreads) {
+      if (t->v[i].gen == g_fls[i].gen && t->v[i].v) vals.push_back(t->v[i].v);
+      t->v[i].v = nullptr;
+    }
     g_fls[i].used = false; g_fls[i].cb = nullptr;
   }
-  if (cb && val) win_callv(cb, (u64)val);
+  if (cb) for (void* v : vals) win_callv(cb, (u64)v);
   err(0); return 1;
 }
 
@@ -517,6 +533,23 @@ RtEntry g_rt[] = {
 };
 
 }  // namespace
+
+void fls_thread_exit() {
+  // The callbacks may set values again: a few rounds, as Windows does (it gives up after 4).
+  for (int round = 0; round < 4; round++) {
+    struct Call { void* cb; void* v; };
+    std::vector<Call> calls;
+    {
+      std::lock_guard<std::mutex> g(g_flsMu);
+      for (u32 i = 0; i < kFls; i++) {
+        if (t_fls.v[i].gen == g_fls[i].gen && g_fls[i].used && t_fls.v[i].v && g_fls[i].cb) calls.push_back({g_fls[i].cb, t_fls.v[i].v});
+        t_fls.v[i].v = nullptr;
+      }
+    }
+    if (calls.empty()) break;
+    for (auto& c : calls) win_callv(c.cb, (u64)c.v);
+  }
+}
 
 RtEntry* rt_table(size_t& n) { n = sizeof g_rt / sizeof g_rt[0]; return g_rt; }
 std::string utf16_to_utf8(const u16* s, size_t n) { return to8(s, n, nullptr); }

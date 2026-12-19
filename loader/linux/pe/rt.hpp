@@ -12,6 +12,10 @@ enum Cls { CRT, K32, BCR };
 struct RtEntry { const char* name; const void* fn; Cls cls; void* thunk; };
 RtEntry* rt_table(size_t& n);
 
+// Runs the Fls callbacks of the calling thread's own non-null values (a callback may set new ones: up to 4 rounds). Part of
+// the thread-exit sequence of a thread started by DLL code.
+void fls_thread_exit();
+
 // UTF-16 to UTF-8; a lone surrogate (either half) becomes U+FFFD (EF BF BD), deterministically. Never throws beyond bad_alloc.
 std::string utf16_to_utf8(const uint16_t* s, size_t n);
 // UTF-8 to UTF-16; an invalid sequence becomes one U+FFFD per bad byte (overlongs, surrogates and > U+10FFFF included).

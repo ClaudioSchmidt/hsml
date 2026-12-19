@@ -24,12 +24,24 @@
 //   S_XGROW   70 escapes by longjmp, each from deeper frames than the one before, then a handled and an unhandled raise
 //   S_POISON  like S_XSTALE, the stack below the escape filled with groups shaped like a record (PH: their phase)
 //   S_MXCSR   RtlRestoreContext with a CONTEXT whose MxCsr has reserved bits set
+//   S_TWO     two threads (CreateThread) each raise and catch, the first 2 rounds with both inside the dispatch at once (a barrier
+//             in the accepting handler); in round 1 the second thread leaves its dispatch by longjmp while the first is
+//             mid-dispatch; then 200 rounds without a barrier. The dispatch records are per thread: every raise is caught
 //   S_CODES   frames with the 32-bit ALLOC_LARGE, SAVE_NONVOL_FAR, SAVE_XMM128_FAR and PUSH_MACHFRAME codes (sehasm.S)
 #include "hsml.h"
 
 typedef unsigned long long u64;
 typedef unsigned u32;
 
+#ifdef S_TWO
+extern "C" {
+__declspec(dllimport) void* CreateThread(void*, u64, unsigned long (__stdcall*)(void*), void*, u32, u32*);
+__declspec(dllimport) u32 WaitForSingleObject(void*, u32);
+__declspec(dllimport) void* CreateEventA(void*, int, int, const char*);
+__declspec(dllimport) int SetEvent(void*);
+__declspec(dllimport) u32 GetCurrentThreadId(void);
+}
+#endif
 extern "C" {
 __declspec(dllimport) void RaiseException(u32, u32, u32, const u64*);
 __declspec(dllimport) void RtlUnwindEx(void*, void*, void*, void*, void*, void*);
@@ -47,16 +59,23 @@ static const HsmlApi* g_api;
 extern "C" {
 void* g_callee;   // what top3 / top_nh call
 void* g_land;     // where h_accept unwinds to
-void seh_log(const char* s) { g_api->Log("seh", s); }
+int g_quiet;      // S_TWO: the threads do not log (the order of their lines would not be fixed)
+void seh_log(const char* s) { if (!g_quiet) g_api->Log("seh", s); }
 void frameL();
 void top3(); void top_nh(); void mid2(); void chn(); void frameB(); void frameC(); void frameD();
 void raiser(); void recn(u32); void hz_raise();
 void nestt(); void topc(); void fxA(); void chl();
 extern char top3_land[], frameB_land[], nestt_land[], topc_land[];
 
+#ifdef S_TWO
+static void two_mid_dispatch();
+#endif
 int h_accept(EXC* r, void* est, void*, DC* dc) {
     if (r->flags & 2) { seh_log("BUG: the accepting handler was called during an unwind"); return 1; }
     seh_log("accept: search");
+#ifdef S_TWO
+    two_mid_dispatch();
+#endif
     RtlUnwindEx(est, g_land, r, nullptr, dc->Ctx, dc->Hist);
     seh_log("BUG: RtlUnwindEx returned");
     return 1;
@@ -126,6 +145,50 @@ int h_always(EXC* r, void*, void*, DC*) {
     return 1;
 }
 }
+
+#ifdef S_TWO
+static void* g_start; static void* g_rdy[2]; static void* g_bar[2][2];
+static u32 g_tid[2];
+static volatile int g_round[2], g_ok[2], g_esc, g_bug;
+static void* g_jb2[5];
+// the accepting handler: in rounds 0 and 1 each thread says it is inside its dispatch and waits for the other to be
+// inside its own; in round 1 the second thread then leaves by longjmp (its record stays behind)
+static void two_mid_dispatch() {
+    int role = GetCurrentThreadId() == g_tid[0] ? 0 : 1;
+    int r = g_round[role];
+    if (r > 1) return;
+    SetEvent(g_bar[r][role]);
+    if (WaitForSingleObject(g_bar[r][1 - role], 10000) != 0) g_bug++;
+    if (role == 1 && r == 1) __builtin_longjmp(g_jb2, 1);
+}
+static unsigned long __stdcall two_thread(void* a) {
+    int role = static_cast<int>(reinterpret_cast<long long>(a));
+    g_tid[role] = GetCurrentThreadId();
+    SetEvent(g_rdy[role]);
+    WaitForSingleObject(g_start, 10000);
+    for (int r = 0; r < 202; r++) {
+        g_round[role] = r;
+        if (role == 1 && r == 1) {
+            if (__builtin_setjmp(g_jb2) == 0) { top3(); g_bug++; } else g_esc++;
+        } else { top3(); g_ok[role]++; }
+    }
+    return 0;
+}
+static void two() {
+    g_callee = reinterpret_cast<void*>(raiser); g_land = top3_land;
+    g_start = CreateEventA(nullptr, 1, 0, nullptr);
+    for (int i = 0; i < 2; i++) { g_rdy[i] = CreateEventA(nullptr, 1, 0, nullptr); g_bar[0][i] = CreateEventA(nullptr, 1, 0, nullptr); g_bar[1][i] = CreateEventA(nullptr, 1, 0, nullptr); }
+    void* t[2];
+    for (int i = 0; i < 2; i++) t[i] = CreateThread(nullptr, 0, two_thread, reinterpret_cast<void*>(static_cast<long long>(i)), 0, nullptr);
+    WaitForSingleObject(g_rdy[0], 10000); WaitForSingleObject(g_rdy[1], 10000);
+    g_quiet = 1;
+    SetEvent(g_start);
+    WaitForSingleObject(t[0], 20000); WaitForSingleObject(t[1], 20000);
+    g_quiet = 0;
+    if (g_ok[0] == 202 && g_ok[1] == 201 && g_esc == 1 && g_bug == 0) seh_log("two: both threads caught every raise, one escaped by longjmp");
+    else { char b[80] = "two: BUG ok0 "; char* o = b + 13; *o++ = '0' + g_ok[0] / 100; *o++ = '0' + g_ok[0] / 10 % 10; *o++ = '0' + g_ok[0] % 10; *o++ = ' '; *o++ = '0' + g_ok[1] / 100; *o++ = '0' + g_ok[1] / 10 % 10; *o++ = '0' + g_ok[1] % 10; *o++ = ' '; *o++ = '0' + g_esc % 10; *o++ = ' '; *o++ = '0' + g_bug % 10; *o = 0; seh_log(b); }
+}
+#endif
 
 #ifdef S_LJ
 static void __attribute__((noinline)) lj_once() {
@@ -245,6 +308,8 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char*) {
     fat(70, do_unhandled);
 #elif defined(S_MXCSR)
     mx_probe();
+#elif defined(S_TWO)
+    two();
 #elif defined(S_NOH)
     g_callee = reinterpret_cast<void*>(raiser); top_nh();
 #elif defined(S_CAP)

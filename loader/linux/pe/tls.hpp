@@ -4,9 +4,10 @@
 // Load registers a slot (tls_register), runs the DLL_PROCESS_ATTACH callbacks on the loading thread (tls_process_attach),
 // activates the slot once DllMain accepted (tls_activate) and releases it when the load is refused (tls_release). Every
 // thread syncs from teb_ensure(): it gets a block for each registered slot and, for each active slot, its
-// DLL_THREAD_ATTACH callbacks, once, at the thread's first entry into DLL code. Detach callbacks are not run (calling
-// DLL code while a thread or the process winds down is riskier than leaking the block). Dynamic TLS (TlsAlloc) is not
-// part of this.
+// DLL_THREAD_ATTACH callbacks, once, at the thread's first entry into DLL code. A thread started by DLL code runs
+// tls_thread_detach() as it ends (DLL_THREAD_DETACH callbacks, threads.cpp); other threads and the process end without
+// detach callbacks (calling DLL code while the process winds down is riskier than leaking). Dynamic TLS (TlsAlloc) is
+// not part of this.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -38,5 +39,9 @@ void tls_release(int slot);
 bool tls_thread_current();
 // Brings this thread up to date: its blocks into tebTlsArray, DLL_THREAD_ATTACH callbacks.
 void tls_sync_thread(uint8_t* tebTlsArray);
+
+// Runs the DLL_THREAD_DETACH (reason 3) callbacks of every active DLL this thread was attached to, on this thread, once.
+// Called by the thread-exit sequence of a thread started by DLL code, after the Fls destructors and before the TEB goes.
+void tls_thread_detach();
 
 }  // namespace pe

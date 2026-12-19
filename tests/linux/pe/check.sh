@@ -34,6 +34,8 @@ poke() { printf "$3" | dd of="$1" bs=1 seek="$2" conv=notrunc 2> /dev/null; }   
 lfanew() { od -An -tu4 -j60 -N4 "$1" | tr -d ' '; }
 gone() { if [ -e "$1" ]; then no "$2 ($1 exists)"; else ok "$2"; fi; }
 here() { if [ -e "$1" ]; then ok "$2"; else no "$2 ($1 is missing)"; fi; }
+sehlines() { grep -a -F '[seh] ' hsml.log | sed 's/^.*\[seh\] //' | tr '\n' '/'; }
+thost() { LD_PRELOAD=./hsml/libhsml_preload.so timeout 30 ./bin/standin > /dev/null; }   # (the thread cases: a deadlock ends as exit 124)
 cp bin/libhsml.so hsml/libhsml.so; cp bin/stubui.so hsml/libhsml-ui.so
 
 mod a hsml/a.so hsml/a.dll                 # both in one folder: the .so only
@@ -665,11 +667,55 @@ PY
         echo "not run   the C runtime and KERNEL32 load shims (mingw g++ missing, so no cxxrt.dll)"
     fi
 
+    # ---- threads (loader/linux/pe/threads.cpp): threaddll.dll starts threads, waits, uses events and a semaphore ----
+    if [ -f dll/threaddll.dll ]; then
+        rm -rf mods marker-* thr-events; dll thr threaddll.dll thr.dll; dll thsus threadsus.dll sus.dll
+        thost; rc=$?
+        [ $rc -eq 0 ] && ok "threads: the process lives (exit $rc; 124 would be a deadlock)" || no "threads: exit status $rc"
+        has "thr/hsml/thr.dll: loaded through the PE loader" "threads: the DLL loads (every thread import is in the loader)"
+        tl() { grep -a -F '[thr] ' hsml.log | grep -a -v -F '[thr] hook ' | sed 's/^.*\[thr\] //' | tr '\n' '/'; }
+        want="suspend1 -1/suspend2 -1/begin ok 1/create ok 1/tids differ and are set 1/GetThreadId matches 1/wait-all threads 0/exit codes 4142/main thread's counter untouched 7/wait ExitThread 0/wait _endthreadex 0/ExitThread code 77/_endthreadex code 88/wait-all not yet (timeout) 258/wait-all events 0/wait-any on a set manual event 0/wait-any after reset of 0 gives index 1/wait-any none set 258/auto-reset first wait 0/auto-reset second wait 258/wait on a bad handle 4294967295/... its error 6/release 2 1/... previous count 0/sem wait 1 0/sem wait 2 0/sem wait 3 258/release 0 0/... its error 87/release past the max 0/... its error 298/duplicate 1/handles differ 1/GetHandleInformation 1/... flags 0/the thread is still running (wait 10 ms) 258/the duplicate waits after the other was closed (still running) 258/the duplicate waits for the end 0/... exit code 5/close the duplicate 1/close it again 0/... its error 6/SuspendThread -1/... its error 5/SuspendThread again -1/ResumeThread -1/GetThreadContext 0/... its error 5/SetThreadPriority 1/GetThreadPriority 2/OpenProcess(own) 1/OpenProcess(other) 0/... its error 5/GetProcessAffinityMask 1/... a process mask is set and inside the system mask 1/SetProcessAffinityMask(same) 1/SetProcessAffinityMask(0) 0/FlsFree 1/done 1/"
+        got=$(tl)
+        if [ "$got" = "$want" ]; then ok "threads: every result of the DLL's calls is the Windows one (start, wait-all, wait-any, timeout, events, semaphore, DuplicateHandle, exit codes, refused calls, affinity)"; else no "threads: results differ: got [$got] want [$want]"; fi
+        # the order of the thread's end: attach callback first (the counter reads 1007), then the body, then the FLS destructor, then the detach callback (reason 3), then the wait returns
+        ln() { grep -n -x -F -- "$1" thr-events | head -1 | cut -d: -f1; }
+        for t in 1 2 3 4; do
+            a=$(ln "thread-start $t 1007"); b=$(ln "thread-body $t 10$t"); c=$(ln "fls-dtor $t 0"); d=$(ln "tls-callback 3 10$t")
+            [ -n "$a" ] && [ -n "$d" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] && [ "$c" -lt "$d" ] && ok "threads: tag $t: attach callback (1007), body, Fls destructor, detach callback (reason 3), in that order" || no "threads: tag $t order: $a $b $c $d (events: $(tr '\n' '|' < thr-events))"
+        done
+        w=$(ln "wait-returned 0 0")
+        [ -n "$w" ] && [ "$(ln "tls-callback 3 101")" -lt "$w" ] && [ "$(ln "tls-callback 3 102")" -lt "$w" ] && ok "threads: both detach callbacks ran before the creator's wait returned" || no "threads: a detach callback after the wait returned"
+        e=$(ln "exit-calls-done 0 0")
+        [ "$(ln "tls-callback 3 103")" -lt "$e" ] && [ "$(ln "tls-callback 3 104")" -lt "$e" ] && [ "$(ln "fls-dtor 3 0")" -lt "$(ln "tls-callback 3 103")" ] && [ "$(ln "fls-dtor 4 0")" -lt "$(ln "tls-callback 3 104")" ] && ok "threads: ExitThread and _endthreadex run the Fls destructors, then the detach callbacks, before the wait returns" || no "threads: the exit calls skip the end-of-thread work"
+        n=$(grep -c -x 'tls-callback 2 7' thr-events); [ "$n" = 7 ] && ok "threads: the attach callback ran once for each of the 7 threads (not for the main thread), each from the template's 7" || no "threads: $n attach callbacks, not 7"
+        n=$(grep -c -x 'tls-callback 3 .*' thr-events); [ "$n" = 7 ] && ok "threads: 7 detach callbacks for 7 threads" || no "threads: $n detach callbacks, not 7"
+        f=$(ln "flsfree-returned 0 0")
+        [ "$(ln "fls2-dtor 9 0")" -lt "$f" ] && [ "$(ln "fls2-dtor 5 0")" -lt "$f" ] && [ "$(grep -c -x 'fls2-dtor .*' thr-events)" = 2 ] && ok "threads: FlsFree ran the destructor for this thread's value and the other thread's, once each, before it returned" || no "threads: FlsFree's destructors: $(tr '\n' '|' < thr-events)"
+        count "thr.dll: SuspendThread is not supported (refused with ERROR_ACCESS_DENIED)" 1 "threads: the refusal is logged once for thr.dll over four refused calls"
+        count "sus.dll: SuspendThread is not supported (refused with ERROR_ACCESS_DENIED)" 1 "threads: and once for sus.dll (one line per mod)"
+        hasnt "ResumeThread is not supported" "threads: the line names the first call only"
+        # 20 more runs: a race or a deadlock shows as a changed result or exit 124
+        bad=0; i=0
+        while [ $i -lt 20 ]; do
+            i=$((i + 1)); rm -rf thr-events marker-*; thost; rc=$?
+            [ $rc -eq 0 ] && [ "$(tl)" = "$want" ] && [ "$(wc -l < thr-events)" -eq 32 ] || { bad=$((bad + 1)); echo "  run $i: exit $rc, $(wc -l < thr-events) event lines, results: $(tl)"; }
+        done
+        [ $bad -eq 0 ] && ok "threads: 20 more runs, the same results every time" || no "threads: $bad of 20 runs differed"
+        i=0; bad=0
+        while [ $i -lt 20 ]; do
+            i=$((i + 1)); rm -rf mods marker-*; dll sh sehtwo.dll sh.dll; thost; rc=$?
+            [ $rc -eq 0 ] && [ "$(sehlines)" = "two: both threads caught every raise, one escaped by longjmp/returned/" ] || { bad=$((bad + 1)); echo "  sehtwo run $i: exit $rc"; }
+        done
+        [ $bad -eq 0 ] && ok "sehtwo: 20 more runs, the same every time" || no "sehtwo: $bad of 20 runs differed"
+        rm -rf mods marker-* thr-events
+    else
+        echo "not run   thread cases (mingw g++ missing, so no thread DLLs)"
+    fi
+
     # ---- exception dispatch (loader/linux/pe/unwind.cpp): hand-made frames, every unwind-code kind, hostile unwind data ----
     if [ -f dll/sehthree.dll ]; then
         # seh <built dll>: the DLL alone in mods/, run once in its own process; $rc is the process's exit status
         seh() { rm -rf mods marker-*; dll sh "$1" sh.dll; ( host ) 2> /dev/null; rc=$?; }
-        sehlines() { grep -a -F '[seh] ' hsml.log | sed 's/^.*\[seh\] //' | tr '\n' '/'; }
         sehis() { got=$(sehlines); if [ "$got" = "$1" ]; then ok "$2"; else no "$2 (log: $got)"; fi; }
         b3() {   # b3 <built dll> <reason> <what>: Behaviour 3: one line naming the DLL offset and the reason, then SIGSEGV's death
             seh "$1"
@@ -762,8 +808,10 @@ PY
         # an MxCsr with reserved bits in a CONTEXT is masked, not a fault of the loader
         seh sehmxcsr.dll
         sehis "mxcsr: restored/mxcsr: reserved bits clear/returned/" "sehmxcsr: RtlRestoreContext masks the reserved MxCsr bits"
-        # (the per-thread side of the records: t_rec is a thread_local array; CreateThread is not in the loader before slice 03)
-        echo "not run (needs slice 03: no CreateThread shim, so two dispatching threads cannot be made by a DLL): per-thread dispatch records"
+        # the per-thread side of the records (t_rec is per thread, made on a thread's first dispatch): two threads dispatch at once
+        rm -rf mods marker-*; dll sh sehtwo.dll sh.dll; thost; rc=$?
+        [ $rc -eq 0 ] && ok "sehtwo: the process lives (no hang, no crash: exit $rc)" || no "sehtwo: exit status $rc"
+        sehis "two: both threads caught every raise, one escaped by longjmp/returned/" "sehtwo: two threads each raise and catch while the other is inside its dispatch; one leaves its dispatch by longjmp meanwhile; 200 more rounds each"
         seh cxxthrow.dll
         has "sh/hsml/sh.dll: load failed (import VCRUNTIME140.dll!_CxxThrowException is not supported)" "cxxthrow: an imported _CxxThrowException is refused by name"
         # hostile unwind data: each ends as Behaviour 3 with its own reason, never a crash of the loader

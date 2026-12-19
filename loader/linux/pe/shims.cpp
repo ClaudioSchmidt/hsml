@@ -39,6 +39,7 @@
 #include "pe.hpp"
 #include "rt.hpp"
 #include "sha256.hpp"
+#include "threads.hpp"
 #include "unwind.hpp"
 #include "winabi.hpp"
 
@@ -739,6 +740,7 @@ u32 sh_close_handle(void* h) {
   u64 caller = take_caller();   // (first)
   teb_ensure();
   { u32 ok; if (file_close_handle(h, ok, caller)) return ok; }   // a file of files.cpp
+  { u32 ok; if (thr_close_handle(h, ok)) return ok; }            // a thread, event, semaphore or process of threads.cpp
   std::lock_guard<std::mutex> g(g_fmu);
   auto it = g_handles.find(h);
   if (it == g_handles.end()) { set_last_error(ERR_INVALID_HANDLE); return 0; }
@@ -1134,6 +1136,11 @@ void* resolve_named(Cls cls, const std::string& name, bool& bridgeFail) {
     if (e.cls == cls && name == e.name) { r = thunk_of(e.fn, e.thunk); found = true; break; }
   if (!found) {
     size_t n; RtEntry* t = rt_table(n);
+    for (size_t i = 0; i < n; i++)
+      if (t[i].cls == cls && name == t[i].name) { r = thunk_of(t[i].fn, t[i].thunk); found = true; break; }
+  }
+  if (!found) {
+    size_t n; RtEntry* t = thr_table(n);
     for (size_t i = 0; i < n; i++)
       if (t[i].cls == cls && name == t[i].name) { r = thunk_of(t[i].fn, t[i].thunk); found = true; break; }
   }
