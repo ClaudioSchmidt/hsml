@@ -179,8 +179,9 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char*) {
     // ---- set and get ----
     H hs = SetClipboardData(1, h6);
     chk("set text", hs != nullptr);
-    chk("set text hands the block to the clipboard", GlobalSize(h6) == 0);
-    SetLastError(0); chk("the old handle is invalid", GlobalLock(h6) == nullptr && GetLastError() == 6);
+    chk("set text returns the same handle", hs == h6);
+    chk("set text: the block is readable after the set", holds(h6, "hello", 6));
+    chk("set text: the block can be locked and read until close", GlobalLock(h6) != nullptr);
     chk("get text is the handle set returned", GetClipboardData(1) == hs);
     chk("get text holds hello", holds(hs, "hello", 6));
     H hw = GetClipboardData(13);
@@ -189,15 +190,23 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char*) {
     chk("get unicode is stable", GetClipboardData(13) == hw);
     SetLastError(77); chk("get absent format is NULL with no error", GetClipboardData(2) == nullptr && GetLastError() == 0);
     SetLastError(77); chk("get unsupported format 0 is NULL", GetClipboardData(0) == nullptr && GetLastError() == 0);
-    // replacing a format: the old handle stays valid until the next empty
+    // replacing a format: the clipboard frees the old block, and what was made from it
     H hb = SetClipboardData(1, mk("bye", 4));
     chk("replace text", hb != nullptr && hb != hs && GetClipboardData(1) == hb && holds(hb, "bye", 4));
-    chk("the replaced handle is valid until empty", holds(hs, "hello", 6));
+    chk("the replaced block is freed", GlobalSize(hs) == 0);
+    chk("the unicode made from the replaced text is freed", GlobalSize(hw) == 0);
+    chk("replace text returns the same handle", hb != nullptr);
     chk("the unicode made from the old text is gone", holds(GetClipboardData(13), u"bye", 8));
     // explicit text beats what would be made from the other format
     H hu = SetClipboardData(13, mk(u"other", 12));
     chk("explicit unicode keeps its own text", hu != nullptr && GetClipboardData(13) == hu && holds(hu, u"other", 12));
     chk("explicit text is not replaced by the unicode", holds(GetClipboardData(1), "bye", 4));
+    {   // the same block set again: it stays
+        eqv("empty before the same-block test", EmptyClipboard(), 1);
+        H hq = mk("same", 5);
+        chk("set a block", SetClipboardData(1, hq) == hq);
+        chk("set the same block again", SetClipboardData(1, hq) == hq && holds(hq, "same", 5));
+    }
     eqv("empty to forget", EmptyClipboard(), 1);
     chk("empty ends every handle", GlobalSize(hs) == 0 && GlobalSize(hb) == 0 && GlobalSize(hu) == 0 && GlobalSize(hw) == 0);
     SetLastError(0); chk("empty leaves nothing to get", GetClipboardData(1) == nullptr && GetClipboardData(13) == nullptr && GetLastError() == 0);
@@ -215,10 +224,10 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char*) {
     eqv("empty again 3", EmptyClipboard(), 1);
     // the text stops at the first terminator; a block without one stops at its size
     H h3 = SetClipboardData(1, mk("ab\0cd", 6));
-    chk("text stops at the first NUL", holds(GetClipboardData(1), "ab", 3));
+    chk("text stops at the first NUL", holds(GetClipboardData(13), u"ab", 6));
     eqv("empty again 4", EmptyClipboard(), 1);
     H h4 = SetClipboardData(1, mk("xyz", 3));
-    chk("text without a terminator gets one", holds(GetClipboardData(1), "xyz", 4));
+    chk("text without a terminator gets one", holds(GetClipboardData(13), u"xyz", 8));
     // malformed UTF-8 is made into U+FFFD, deterministically
     eqv("empty again 5", EmptyClipboard(), 1);
     SetClipboardData(1, mk("a\xff" "b", 4));

@@ -1,5 +1,7 @@
-// HSML core, Linux: the clipboard and ShellExecuteW (clip.hpp). The store is two text slots (CF_TEXT and CF_UNICODETEXT) of
-// handles this file owns; the other slot is made from the first on demand, so a mod that sets one and reads the other works.
+// HSML core, Linux: the clipboard and ShellExecuteW (clip.hpp). The store is two text slots (CF_TEXT and CF_UNICODETEXT). A
+// block a mod sets becomes the store's, as on Windows: the same handle comes back, the mod may still lock and read it, and the
+// store frees it when it is replaced or the clipboard is emptied. The other slot is made from the first on demand (a block the
+// store makes and frees itself), so a mod that sets one and reads the other works.
 #include "clip.hpp"
 
 #include <string.h>
@@ -9,7 +11,6 @@
 #include <mutex>
 #include <set>
 #include <string>
-#include <vector>
 
 #include "pe.hpp"
 #include "shims.hpp"
@@ -32,7 +33,7 @@ void err(u32 e) { teb_ensure(); set_last_error(e); }
 u32 self_tid() { return (u32)syscall(SYS_gettid); }
 
 struct Slot {
-  void* h = nullptr;    // the store's handle (a block global_new made); nullptr: nothing in this format
+  void* h = nullptr;    // the slot's handle (a tracked block: the mod's, or one the store made); nullptr: nothing in this format
   u64 len = 0;          // the text in the block, in bytes, without the terminator
   bool derived = false; // made from the other format, not set by a mod
 };
@@ -41,7 +42,6 @@ std::mutex g_mu;
 u32 g_owner = 0;             // the thread that has the clipboard open (0: nobody)
 bool g_emptied = false;      // that opener has called EmptyClipboard
 Slot g_text, g_uni;
-std::vector<void*> g_retired;   // handles of replaced data: still valid until the next EmptyClipboard
 
 bool owner_alive_locked() {
   if (!g_owner) return false;
@@ -51,17 +51,13 @@ bool owner_alive_locked() {
 }
 bool mine_locked() { return g_owner != 0 && g_owner == self_tid(); }
 
-void retire_locked(Slot& s) {
-  if (!s.h) return;
-  try { g_retired.push_back(s.h); } catch (...) { global_release(s.h); }
+void drop_locked(Slot& s) {
+  if (s.h) global_release(s.h);
   s = Slot();
 }
 void forget_all_locked() {
-  for (void* h : g_retired) global_release(h);
-  g_retired.clear();
-  if (g_text.h) global_release(g_text.h);
-  if (g_uni.h) global_release(g_uni.h);
-  g_text = Slot(); g_uni = Slot();
+  if (g_text.h && g_text.h == g_uni.h) g_uni = Slot();   // (one block set in both formats is freed once)
+  drop_locked(g_text); drop_locked(g_uni);
 }
 
 // A store block holding n bytes and a terminator of tw bytes (1 or 2).
@@ -97,9 +93,9 @@ int sh_empty_clipboard() {
   return 1;
 }
 
-// SetClipboardData: the text in the caller's block is copied (up to its first terminator, or the block's size), the caller's
-// block is freed (the system owns the data from here, as on Windows), and the handle returned is the store's own, valid until
-// the next EmptyClipboard. Any refusal leaves the caller's block alone, still the caller's.
+// SetClipboardData: the caller's block becomes the store's (as on Windows): no copy, the same handle is returned, and the mod
+// may still lock and read it until CloseClipboard. The store frees it when the format is set again or at the next
+// EmptyClipboard. The text is read up to its first terminator or the block's size. Any refusal leaves the block with the caller.
 void* sh_set_clipboard_data(u32 fmt, void* h) {
   std::lock_guard<std::mutex> g(g_mu);
   if (!mine_locked() || !g_emptied) { err(ERR_CLIPBOARD_NOT_OPEN); return nullptr; }
@@ -116,16 +112,14 @@ void* sh_set_clipboard_data(u32 fmt, void* h) {
     while (len + 1 < size && (p[len] || p[len + 1])) len += 2;
   }
   if (len > kMaxText) { err(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
-  void* nh = make_block(h, len, tw);
-  if (!nh) { err(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
   Slot& s = fmt == CF_TEXT ? g_text : g_uni;
   Slot& other = fmt == CF_TEXT ? g_uni : g_text;
-  retire_locked(s);
-  if (other.derived) retire_locked(other);   // what was made from the old text is made again from the new
-  s.h = nh; s.len = len; s.derived = false;
-  global_release(h);
+  if (other.h == h) other = Slot();            // the same block moved from the other format: one owner, no double free
+  if (s.h != h) drop_locked(s);                // the block this format held before (the same block again stays)
+  if (other.derived) drop_locked(other);       // what was made from the old text is made again from the new
+  s.h = h; s.len = len; s.derived = false;
   err(0);
-  return nh;
+  return h;
 }
 
 void* sh_get_clipboard_data(u32 fmt) {
@@ -134,6 +128,9 @@ void* sh_get_clipboard_data(u32 fmt) {
   if (fmt != CF_TEXT && fmt != CF_UNICODETEXT) { err(0); return nullptr; }
   Slot& s = fmt == CF_TEXT ? g_text : g_uni;
   Slot& other = fmt == CF_TEXT ? g_uni : g_text;
+  u64 live = 0;   // a mod that freed a block it had set leaves nothing to hand out
+  if (s.h && !global_size(s.h, live)) s = Slot();
+  if (other.h && !global_size(other.h, live)) other = Slot();
   if (!s.h && other.h) {   // made from the other format
     void* nh = nullptr; u64 n = 0;
     try {
