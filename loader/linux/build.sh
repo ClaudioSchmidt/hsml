@@ -20,6 +20,8 @@
 #   sh build.sh linux ui-preview-mod <mod .so> <mod folder> [menu size %]   the same with PNGs
 #   sh build.sh linux ui-test                             the Linux host's input and layer guard in a stand-in port
 #                                                           (tests/linux/uitest.cpp)
+#   sh build.sh linux layout-probe                        Dear ImGui's struct layout here equals mingw's (after a build), and a
+#                                                           page built without -mms-bitfields is refused (tests/linux/layout/)
 set -e
 cd "$(dirname "$0")/../.."
 L=out/linux; mkdir -p $L/hsml $L/obj
@@ -30,12 +32,21 @@ COMPAT="-include loader/linux/glibc_compat.h"   # (every compile: what glibc 2.3
 FLAGS="-O2 -std=c++17 -Wall -Wno-unused-function -Wno-format-truncation -fPIC -fvisibility=hidden $COMPAT"
 SO="-shared -static-libstdc++ -static-libgcc -Wl,-z,defs -Wl,-z,noexecstack"
 IMGUI="${IMGUI_DIR:-vendor/imgui}"
-IMFLAGS="-include sdk/hsml_imconfig.h -I$IMGUI"
+# (-mms-bitfields: every translation unit that includes a Dear ImGui header lays its bitfields out the Microsoft way, as
+# mingw g++ and llvm-mingw do, so a DLL page and the menu agree on ImGuiContext and the other structs; the layout-probe
+# target proves it. Not the core or the PE loader: neither includes ImGui)
+IMFLAGS="-mms-bitfields -include sdk/hsml_imconfig.h -I$IMGUI"
 ELF="${HOOKSHOT_ELF:-$HOME/hs/out/bin/hookshot}"
 standin() {   # standin <out>: the stand-in port (tests/linux/standin.c)
     $CC -O1 -Wall $COMPAT -fPIE -pie -rdynamic -o "$1" tests/linux/standin.c
 }
+imflags_stamp() {   # the cached ImGui objects are dropped when IMFLAGS (or the compiler's flags here) change
+    st=$L/obj/imflags.txt
+    echo "$CXX $COMPAT $IMFLAGS -O2 -std=c++17 -fPIC -fvisibility=hidden" | cmp -s - $st || {
+        rm -f $L/obj/imgui*.o; echo "$CXX $COMPAT $IMFLAGS -O2 -std=c++17 -fPIC -fvisibility=hidden" > $st; }
+}
 imgui() {   # ImGui for the mods' pages (their pages register only where a menu host runs; they still link it)
+    imflags_stamp
     for f in imgui imgui_draw imgui_tables imgui_widgets imgui_demo; do
         o=$L/obj/$f.o
         [ -f $o ] && [ $o -nt $IMGUI/$f.cpp ] && [ $o -nt sdk/hsml_imconfig.h ] && [ $o -nt loader/linux/glibc_compat.h ] || $CXX -O2 -std=c++17 -fPIC -fvisibility=hidden $COMPAT $IMFLAGS -c $IMGUI/$f.cpp -o $o
@@ -62,6 +73,7 @@ ui() {   # ui <out> [flags]: the menu host (after imgui)
     vkinc || exit 1
     [ -f vendor/stb_image.h ] || { echo "no vendor/stb_image.h: curl -L -o vendor/stb_image.h https://raw.githubusercontent.com/nothings/stb/master/stb_image.h"; exit 1; }
     BKFLAGS="-DIMGUI_IMPL_VULKAN_NO_PROTOTYPES -I$IMGUI/backends $VKINC"
+    imflags_stamp
     b=$L/obj/imgui_impl_vulkan.o
     [ -f $b ] && [ $b -nt $IMGUI/backends/imgui_impl_vulkan.cpp ] && [ $b -nt sdk/hsml_imconfig.h ] && [ $b -nt loader/linux/glibc_compat.h ] || $CXX -O2 -std=c++17 -fPIC -fvisibility=hidden $COMPAT $IMFLAGS $BKFLAGS -c $IMGUI/backends/imgui_impl_vulkan.cpp -o $b
     $CXX $FLAGS $IMFLAGS $BKFLAGS -Isdk "$@" $SO -o "$o" ui/ui_vk.cpp ui/ui_linux.cpp ui/menu.cpp $IMOBJ $b
@@ -107,6 +119,66 @@ ui-check-mod|ui-preview-mod)   # as on Windows (build.sh ui-check-mod), Classic 
         echo "$sc %: $(echo "$r" | tail -1)"; echo "$r" | grep -E "did not|could not|imgui assert:|^T21( |: [0-9])" || true
     done
     [ $fail -eq 0 ] && echo "ui check mod: ok" || echo "ui check mod: FAILED"
+    exit $fail
+    ;;
+layout-probe)   # Dear ImGui's struct layout here equals mingw's (tests/linux/layout/probe.py), and a page built without it is refused
+    T=$L/tests/layout; rm -rf $T; mkdir -p $T
+    [ -f "$IMGUI/imgui.h" ] || { echo "no Dear ImGui in $IMGUI"; exit 1; }
+    [ -f $L/ui_preview ] && [ -f $L/hsml-example.so ] || { echo "layout-probe: run sh build.sh linux first"; exit 1; }
+    # (the headers' own text, preprocessed with the menu's flags, is what the member list is made from)
+    printf '#include "imgui.h"\n#include "imgui_internal.h"\n' > $T/pre.cpp
+    $CXX -E -P -std=c++17 $COMPAT $IMFLAGS -x c++ $T/pre.cpp -o $T/pre.ii
+    python3 -I -B tests/linux/layout/probe.py gen $T/pre.ii $T || exit 1
+    PF="-O0 -std=c++17 -Wall -Wno-invalid-offsetof -I$IMGUI -Isdk"
+    # table <name> <compiler> <objcopy> [flags]: compile the probe, pull its .hsmlp section out as raw bytes
+    table() { n=$1; c=$2; oc=$3; shift 3
+        $c $PF "$@" -c $T/probe.cpp -o $T/$n.o && $oc -O binary --only-section=.hsmlp $T/$n.o $T/$n.bin; }
+    # (this compiler with the flag is the reference's subject; without it, the negative case below)
+    table linux $CXX objcopy $IMFLAGS -fPIC $COMPAT || exit 1   # (the flags every ImGui file here gets)
+    table linux-plain $CXX objcopy $(echo "$IMFLAGS" | sed 's/-mms-bitfields//') -fPIC $COMPAT || exit 1
+    fail=0; ran=0
+    W=
+    for c in x86_64-w64-mingw32ucrt-g++ x86_64-w64-mingw32-g++; do
+        command -v $c > /dev/null 2>&1 || continue
+        echo '#include <_mingw.h>' | $c -dM -E -x c++ - 2> /dev/null | grep -qw '_UCRT' && { W=$c; break; }
+    done
+    if [ -z "$W" ]; then
+        echo "not run (no x86_64-w64-mingw32 ucrt g++): the mingw g++ table"
+    else
+        table mingw $W ${W%-g++}-objcopy -include sdk/hsml_imconfig.h || exit 1
+        echo "linux g++ -mms-bitfields vs mingw g++:"
+        python3 -I -B tests/linux/layout/probe.py cmp $T/names.txt $T/linux.bin $T/mingw.bin || fail=1; ran=1
+    fi
+    LM="${HSML_LLVM_MINGW:-}"
+    if [ -n "$LM" ] && [ -x "$LM/bin/x86_64-w64-mingw32-clang++" ] && [ -x "$LM/bin/llvm-objcopy" ]; then
+        table llvm "$LM/bin/x86_64-w64-mingw32-clang++" "$LM/bin/llvm-objcopy" -include sdk/hsml_imconfig.h -stdlib=libc++ || exit 1
+        echo "linux g++ -mms-bitfields vs llvm-mingw clang++:"
+        python3 -I -B tests/linux/layout/probe.py cmp $T/names.txt $T/linux.bin $T/llvm.bin || fail=1; ran=1
+    else
+        echo "not run (HSML_LLVM_MINGW unset or without clang++): the llvm-mingw table"
+    fi
+    [ $ran = 1 ] || { echo "layout-probe: FAILED (no reference compiler: mingw g++ or llvm-mingw)"; exit 1; }
+    # the guard bites: without the flag the same compiler's table must differ from the flagged one
+    echo "linux g++ without -mms-bitfields vs with it (must differ):"
+    if python3 -I -B tests/linux/layout/probe.py cmp $T/names.txt $T/linux-plain.bin $T/linux.bin; then
+        echo "layout-probe: FAILED (the table does not change without the flag: the probe cannot tell)"; fail=1
+    fi
+    # a page built without the flag is refused by the menu, with the layout line and no crash; the flagged example registers
+    mkdir -p $T/old/mod; O=$T/old/obj; mkdir -p $O
+    for f in imgui imgui_draw imgui_tables imgui_widgets imgui_demo; do
+        $CXX -O1 -std=c++17 -fPIC -fvisibility=hidden $COMPAT -include sdk/hsml_imconfig.h -I$IMGUI -c $IMGUI/$f.cpp -o $O/$f.o || exit 1
+    done
+    $CXX -O1 -std=c++17 -Wall -fPIC -fvisibility=hidden $COMPAT -include sdk/hsml_imconfig.h -I$IMGUI -Isdk $SO -o $T/old/old.so \
+        example/example.cpp sdk/hsml_mod.cpp sdk/hsml_menu.cpp $O/*.o || exit 1
+    r=$(HSML_PREVIEW_SHARP=0 timeout 120 $L/ui_preview $T/old/out - $T/old/old.so example 100 mod 2>&1) && rc=0 || rc=$?
+    echo "$r" | grep -E "page not used|T21" || true
+    case $rc in 1) ;; *) echo "old-layout page: exit $rc, expected a plain failure (1): a crash or a pass"; fail=1 ;; esac
+    echo "$r" | grep -q "built for another Dear ImGui layout or version" || { echo "old-layout page: the new refusal line is missing"; fail=1; }
+    echo "$r" | grep -q "T21: the mod's page did not register" || { echo "old-layout page: it was not refused"; fail=1; }
+    r=$(HSML_PREVIEW_SHARP=0 timeout 120 $L/ui_preview $T/ok - $L/hsml-example.so example 100 mod 2>&1) || { echo "flagged page: preview failed"; fail=1; }
+    echo "$r" | grep -E "^T21" || true
+    echo "$r" | grep -q "^T21: ok" || { echo "flagged page: did not register"; fail=1; }
+    [ $fail -eq 0 ] && echo "layout-probe: ok" || echo "layout-probe: FAILED"
     exit $fail
     ;;
 ui-test)   # the Linux host's input and layer guard in a stand-in port, no GPU (tests/linux/uitest.cpp)
@@ -392,5 +464,5 @@ glibc)   # L7: the newest GLIBC_ version each .so needs; Hookshot's Linux build 
     [ $bad = 0 ] && echo "glibc: ok (nothing above GLIBC_2.35, no system libstdc++)" || { echo "glibc: FAILED"; exit 1; }
     ;;
 *)
-    echo "sh build.sh linux [test | test-reloc | test-log | test-start | test-pe | test-deps | test-mods | glibc | ui-check | ui-check-mod | ui-preview-mod | ui-test]"; exit 2 ;;
+    echo "sh build.sh linux [test | test-reloc | test-log | test-start | test-pe | test-deps | test-mods | glibc | ui-check | ui-check-mod | ui-preview-mod | ui-test | layout-probe]"; exit 2 ;;
 esac

@@ -42,6 +42,11 @@ g++ $FLAGS $IMFLAGS -Isdk $LINK -o out/hsml-example.dll example/example.cpp sdk/
 A mod's own build does the same with HSML's folder as a path (the two mods keep HSML beside them, `../hsml`, and
 build in `hookshot/build.sh`). A mod without a page needs neither Dear ImGui nor `sdk/hsml_menu.cpp`.
 
+On Linux, a `.so` mod with its own build adds `-mms-bitfields` to every file that includes a Dear ImGui header (the
+menu is built with it, so that a mingw-built DLL page and a `.so` page both see the same `ImGuiContext`; without it
+gcc lays the bitfields out differently and the menu refuses the page, "built for another Dear ImGui layout").
+`loader/linux/build.sh` already has it in `IMFLAGS`.
+
 ### HsmlInit
 
 The one export. It runs once, at the exe's entry point, before the game's own code and outside the loader lock
@@ -178,7 +183,7 @@ the render thread whenever the page shows, with ImGui's context set to the menu'
 menu's window. The head (the mod's name, Save, Info) and the unsaved mark are the menu's. `dirty` returns 1 while
 changes are not saved; `save` is the Save button. `extra` (optional): an overlay on the game's picture, and `input`
 for keys, wheel and pads (`HSML_IN_*` in `hsml.h`). It returns false when there is no menu (`hsml-ui.dll` missing or
-off) or the mod's Dear ImGui differs from the menu's; the mod then runs from its settings file.
+off) or the mod's Dear ImGui (its version, its settings or, on Linux, its struct layout: see Build) differs from the menu's; the mod then runs from its settings file.
 
 ### The kit
 
