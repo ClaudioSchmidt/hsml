@@ -34,7 +34,7 @@ namespace {
 typedef uint32_t u32;
 typedef uint64_t u64;
 
-constexpr u32 ERR_ACCESS_DENIED = 5, ERR_INVALID_HANDLE = 6, ERR_NOT_ENOUGH_MEMORY = 8, ERR_NOT_SUPPORTED = 50,
+constexpr u32 ERR_ACCESS_DENIED = 5, ERR_INVALID_HANDLE = 6, ERR_NOT_ENOUGH_MEMORY = 8,
               ERR_INVALID_PARAMETER = 87, ERR_ALREADY_EXISTS = 183, ERR_TOO_MANY_POSTS = 298, ERR_PATH_NOT_FOUND = 3,
               ERR_FILENAME_EXCED_RANGE = 206, ERR_NOACCESS = 998;
 constexpr u32 WAIT_OBJECT_0 = 0, WAIT_TIMEOUT = 258, WAIT_FAILED = 0xFFFFFFFFu, INFINITE_MS = 0xFFFFFFFFu, STILL_ACTIVE = 259;
@@ -59,6 +59,7 @@ struct Obj {
   u32 exitCode = STILL_ACTIVE;
   u32 tid = 0;
   int priority = 0;
+  int suspend = 0;              // the suspend count: 1 for a thread created with CREATE_SUSPENDED until ResumeThread; under g_mu
   // EVENT
   bool manual = false, signaled = false;
   // SEM
@@ -67,8 +68,10 @@ struct Obj {
 
 // One mutex and one condition variable for every object: a wait is rare and short next to the work around it, and a single
 // lock makes "wait for all" atomic without an ordering rule.
-std::mutex g_mu;
-std::condition_variable g_cv;
+// (Both are leaked on purpose: a parked thread of a never-resumed CREATE_SUSPENDED handle still waits on g_cv at exit, and
+// glibc's pthread_cond_destroy would block the exit for as long as it waits.)
+std::mutex& g_mu = *new std::mutex;
+std::condition_variable& g_cv = *new std::condition_variable;
 struct HEnt { Obj* o; u32 flags; };
 std::map<u64, HEnt> g_handles;
 std::map<std::string, Obj*> g_names;
@@ -161,11 +164,15 @@ void* thread_main(void* p) {
   u64 fn = s->fn, arg = s->arg;
   delete s;
   {
-    std::lock_guard<std::mutex> g(g_mu);
+    std::unique_lock<std::mutex> g(g_mu);
     t->tid = gettid_();
     t->started = true;
     t_self = t;
     g_cv.notify_all();   // (the creator waits for the id, so a thread id it reads is the real one)
+    // A thread created suspended (winpthreads does this for every std::thread) runs no DLL code, not even the TLS attach
+    // callbacks, until ResumeThread brings its count to 0. If nobody ever resumes it (its handle may even be closed) it stays
+    // here, as on Windows: it costs that one thread's stack and object, and the process's exit ends it.
+    g_cv.wait(g, [&] { return t->suspend == 0; });
   }
   jmp_buf jb;
   u32 code = 0;
@@ -184,10 +191,6 @@ void* thread_main(void* p) {
 
 // 0: not started (last error set).
 u64 start_thread(u64 caller, u64 stackSize, u64 fn, u64 arg, u32 flags, u32* tidOut) {
-  if (flags & CREATE_SUSPENDED) {
-    note_once(caller, "CREATE_SUSPENDED", ERR_NOT_SUPPORTED);
-    err(ERR_NOT_SUPPORTED); return 0;
-  }
   if (!fn) { err(ERR_INVALID_PARAMETER); return 0; }
   size_t stack = stackSize ? (size_t)stackSize : kStackDefault;
   if (stack < kStackFloor) stack = kStackFloor;
@@ -198,6 +201,7 @@ u64 start_thread(u64 caller, u64 stackSize, u64 fn, u64 arg, u32 flags, u32* tid
   {
     std::lock_guard<std::mutex> g(g_mu);
     t->refs = 1;   // the thread's own
+    if (flags & CREATE_SUSPENDED) t->suspend = 1;
     h = add_handle_locked(t, 0);
     if (!h) { delete t; err(ERR_NOT_ENOUGH_MEMORY); return 0; }
   }
@@ -291,7 +295,20 @@ u32 sh_get_thread_priority(u64 h) {
 
 // Behaviour 8: no thread of the process is stopped or has its registers read or written.
 u32 sh_suspend_thread(u64) { u64 c = take_caller(); note_once(c, "SuspendThread", ERR_ACCESS_DENIED); err(ERR_ACCESS_DENIED); return 0xFFFFFFFFu; }
-u32 sh_resume_thread(u64) { u64 c = take_caller(); note_once(c, "ResumeThread", ERR_ACCESS_DENIED); err(ERR_ACCESS_DENIED); return 0xFFFFFFFFu; }
+// ResumeThread: the previous suspend count (1 for a thread created suspended, 0 for any other); at 0 the thread runs.
+u32 sh_resume_thread(u64 h) {
+  take_caller();
+  teb_ensure();
+  u32 prev;
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    Obj* o = lookup_locked(h);
+    if (!o || o->kind != THREAD) { set_last_error(ERR_INVALID_HANDLE); return 0xFFFFFFFFu; }
+    prev = (u32)o->suspend;
+    if (o->suspend > 0) { o->suspend--; g_cv.notify_all(); }
+  }
+  return prev;
+}
 u32 sh_get_thread_context(u64, void*) { u64 c = take_caller(); note_once(c, "GetThreadContext", ERR_ACCESS_DENIED); err(ERR_ACCESS_DENIED); return 0; }
 u32 sh_set_thread_context(u64, const void*) { u64 c = take_caller(); note_once(c, "SetThreadContext", ERR_ACCESS_DENIED); err(ERR_ACCESS_DENIED); return 0; }
 

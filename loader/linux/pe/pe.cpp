@@ -188,16 +188,17 @@ int RunInit(size_t slot, const HsmlApi* core, const char* dir) {
     if (!teb_ensure()) { Say("cannot set up the fake TEB for this thread (arch_prctl)"); return 0; }
     return static_cast<int>(win_callv(reinterpret_cast<const void*>(m.base + m.initRva), &m.winApi, dir));
 }
-// The core's verdict on the module (what its HsmlInit returned): accepted, its threads get DLL_THREAD_ATTACH from now on;
-// turned down, its TLS slot goes back and no callback of it runs again. (The image stays mapped either way, so a thread
-// that is still inside it never runs on unmapped pages.)
+// The slot's TLS goes live before HsmlInit runs, as a DLL's static TLS is live before its entry point on Windows: a thread the
+// DLL starts inside HsmlInit (a std::thread that init joins, say) gets its own thread_local block and DLL_THREAD_ATTACH, and
+// init can wait for it without a deadlock. (Holding such a thread until the core's verdict would deadlock exactly there.)
+// The core's verdict then decides what stays: turned down, the slot goes back and no callback of it runs again. The asymmetry
+// is accepted: a thread attached during a refused init gets no DLL_THREAD_DETACH. (The image stays mapped either way, so a
+// thread that is still inside it never runs on unmapped pages.)
 int RunInitGuarded(size_t slot, const HsmlApi* core, const char* dir) {
-    int r = RunInit(slot, core, dir);
     Module& m = g_mods[slot];
-    if (m.tlsSlot >= 0) {
-        if (static_cast<uint32_t>(r)) tls_activate(m.tlsSlot);
-        else { tls_release(m.tlsSlot); m.tlsSlot = -1; }
-    }
+    if (m.tlsSlot >= 0) tls_activate(m.tlsSlot);
+    int r = RunInit(slot, core, dir);
+    if (m.tlsSlot >= 0 && !static_cast<uint32_t>(r)) { tls_release(m.tlsSlot); m.tlsSlot = -1; }
     // A module the core turned down is not a file root any more either (the core keeps its image mapped but never calls
     // Unload for it).
     if (!static_cast<uint32_t>(r)) DropRoot(m);

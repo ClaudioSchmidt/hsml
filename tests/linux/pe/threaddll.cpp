@@ -114,6 +114,10 @@ static u32 __stdcall ThreadE(void* a) { body(reinterpret_cast<long long>(a)); _e
 static H g_ev[2];
 static unsigned long __stdcall ThreadSetter(void*) { Sleep(40); SetEvent(g_ev[0]); Sleep(20); SetEvent(g_ev[1]); return 0; }
 static H g_ready, g_go;
+static volatile long g_val, g_ran, g_seen;
+static unsigned long __stdcall ThreadS(void* a) {   // started suspended: reads what the creator set after CreateThread returned
+    g_ran = 1; g_seen = g_val; body(reinterpret_cast<long long>(a)); return 61;
+}
 static unsigned long __stdcall ThreadFls(void*) {   // the second thread of the FlsFree case
     FlsSetValue(g_fls2, reinterpret_cast<void*>(5));
     SetEvent(g_ready);
@@ -143,11 +147,23 @@ static u64 Det(void* c, u64 a, u64 b, u64 d) {
     return g_next(c, a, b, d);
 }
 #endif
+// a thread started and waited for inside HsmlInit itself: its attach callback must run before its routine (as on Windows,
+// where a DLL's TLS is live before its entry point), and the wait must not deadlock
+#ifndef S_NOSUSPEND
+static u32 __stdcall ThreadI(void* a) { body(reinterpret_cast<long long>(a)); return 45; }
+#endif
 extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char*) {
     g_api = api;
 #ifdef S_NOSUSPEND
     return run();   // (the refused-call variant has no threads: it answers from HsmlInit)
 #else
+    g_fls = FlsAlloc(reinterpret_cast<void*>(FlsDtor));
+    u32 ti = 0;
+    H it = reinterpret_cast<H>(_beginthreadex(nullptr, 0, ThreadI, reinterpret_cast<void*>(5), 0, &ti));
+    say("init thread wait ", WaitForSingleObject(it, 10000));
+    u32 ci = 0; GetExitCodeThread(it, &ci);
+    say("init thread exit code ", ci);
+    CloseHandle(it);
     g_next = reinterpret_cast<Fn4>(api->Hook("thr", 0x80001000, reinterpret_cast<void*>(Det)));
     return g_next != nullptr;
 #endif
@@ -159,7 +175,6 @@ static int run(void) {
     say("suspend2 ", static_cast<long long>(static_cast<int>(SuspendThread(me))));
     return 1;
 #else
-    g_fls = FlsAlloc(reinterpret_cast<void*>(FlsDtor));
     // two threads, started the two ways; the creator waits for both (wait-all): the exit order has run before it returns
     u32 tidA = 0, tidB = 0;
     H a = reinterpret_cast<H>(_beginthreadex(nullptr, 0, ThreadA, reinterpret_cast<void*>(1), 0, &tidA));
@@ -186,6 +201,28 @@ static int run(void) {
     say("ExitThread code ", cx); say("_endthreadex code ", ce);
     CloseHandle(x); CloseHandle(e);
     event("exit-calls-done", 0, 0);
+    // CREATE_SUSPENDED (the winpthreads shape): the thread has not run when CreateThread returns, sees what the creator sets
+    // next, runs only after ResumeThread (which gives back the previous count, 1), and a second ResumeThread gives 0
+    u32 ts = 0;
+    H sus = CreateThread(nullptr, 0, ThreadS, reinterpret_cast<void*>(6), 4, &ts);
+    say("suspended create ok ", sus != nullptr && ts != 0);
+    g_val = 1234;
+    Sleep(60);
+    u32 cs = 0; GetExitCodeThread(sus, &cs);
+    say("nothing ran before the resume ", g_ran == 0 && cs == 259);
+    say("wait on the suspended thread (timeout) ", WaitForSingleObject(sus, 10));
+    event("before-resume", 0, 0);
+    say("ResumeThread of the suspended thread ", ResumeThread(sus));
+    say("wait for it ", WaitForSingleObject(sus, 10000));
+    say("it saw the value set after the create ", g_seen);
+    cs = 0; GetExitCodeThread(sus, &cs);
+    say("its exit code ", cs);
+    say("ResumeThread of a thread not suspended ", ResumeThread(sus));
+    CloseHandle(sus);
+    // a suspended thread whose handle is closed and never resumed stays parked: it runs nothing (the tag 7 never shows up)
+    H pk = CreateThread(nullptr, 0, ThreadS, reinterpret_cast<void*>(7), 4, nullptr);
+    say("close the handle of a never-resumed thread ", CloseHandle(pk));
+    Sleep(30);
     // events: wait-all over two manual-reset events a thread sets, then the timeout, then an auto-reset event
     g_ev[0] = CreateEventA(nullptr, 1, 0, nullptr);
     g_ev[1] = CreateEventA(nullptr, 1, 0, nullptr);
@@ -241,7 +278,7 @@ static int run(void) {
     say("SuspendThread ", static_cast<long long>(static_cast<int>(SuspendThread(me))));
     say("... its error ", GetLastError());
     say("SuspendThread again ", static_cast<long long>(static_cast<int>(SuspendThread(me))));
-    say("ResumeThread ", static_cast<long long>(static_cast<int>(ResumeThread(me))));
+    say("ResumeThread (running thread) ", static_cast<long long>(static_cast<int>(ResumeThread(me))));
     say("GetThreadContext ", GetThreadContext(me, nullptr));
     say("... its error ", GetLastError());
     // priority is recorded, process handles
