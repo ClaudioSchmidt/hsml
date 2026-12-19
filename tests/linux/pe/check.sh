@@ -697,6 +697,18 @@ PY
         [ $rc -eq 139 ] && ok "sehdeep: dies with SIGSEGV's status" || no "sehdeep: exit status $rc"
         count "[seh] deep: raise" 64 "sehdeep: exactly 64 nested dispatches are served"
         has "(exceptions raised inside handlers are nested more than 64 deep)" "sehdeep: the 65th nested raise is Behaviour 3 with its own reason"
+        # handlers that leave by longjmp leave their dispatch records behind: they are not nesting
+        seh sehlj.dll
+        [ $rc -eq 139 ] && ok "sehlj: dies with SIGSEGV's status" || no "sehlj: exit status $rc"
+        sehis "lj: 70 escapes/accept: search/landed/regs ok/" "sehlj: 70 escapes by longjmp, then a handled raise is accepted"
+        count "unhandled C++/SEH exception 0xe0000001 raised at sh.dll+0x" 1 "sehlj: exactly one Behaviour 3 line"
+        has "(no handler accepted it: the call chain leaves the DLL images)" "sehlj: the unhandled raise ends with the ordinary reason, not the nesting one"
+        hasnt "nested more than 64 deep" "sehlj: no spurious nesting fatal"
+        # an MxCsr with reserved bits in a CONTEXT is masked, not a fault of the loader
+        seh sehmxcsr.dll
+        sehis "mxcsr: restored/mxcsr: reserved bits clear/returned/" "sehmxcsr: RtlRestoreContext masks the reserved MxCsr bits"
+        # (the per-thread side of the records: t_top is thread_local; CreateThread is not in the loader before slice 03)
+        echo "not run (needs slice 03: no CreateThread shim, so two dispatching threads cannot be made by a DLL): per-thread dispatch records"
         seh cxxthrow.dll
         has "sh/hsml/sh.dll: load failed (import VCRUNTIME140.dll!_CxxThrowException is not supported)" "cxxthrow: an imported _CxxThrowException is refused by name"
         # hostile unwind data: each ends as Behaviour 3 with its own reason, never a crash of the loader

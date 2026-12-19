@@ -266,6 +266,8 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         sehdll sehinner INNER ""
         sehdll sehdeep DEEP ""
         sehdll sehnoh NOH ""
+        sehdll sehlj LJ ""
+        sehdll sehmxcsr MXCSR ""
         sehdll sehcap CAP ""
         sehdll sehvu VU ""
         sehdll sehvupc VUPC ""

@@ -243,6 +243,19 @@ frameC:
     ret
 .seh_endproc
 
+.globl frameL
+.seh_proc frameL
+frameL:
+    .seh_handler h_lj, @except
+    sub $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
+    call raiser
+    nop
+    add $40, %rsp
+    ret
+.seh_endproc
+
 .globl frameD
 .seh_proc frameD
 frameD:

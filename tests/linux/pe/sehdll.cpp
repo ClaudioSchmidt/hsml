@@ -17,6 +17,9 @@
 //   S_CHLONG  a function whose unwind info is chained CHL_N times (chainlong.S)
 //   S_FRR     a search that needs FR_N+2 frames to reach the handler, which continues the execution (the raise's frame cap)
 //   S_FRU     the same, the handler unwinds to its frame (RtlUnwindEx's frame cap)
+//   S_LJ      a handler leaves by longjmp (no RtlUnwindEx, no RtlRestoreContext), 70 times; then a handled raise and an
+//             unhandled one: the records the escapes left are not counted as nesting
+//   S_MXCSR   RtlRestoreContext with a CONTEXT whose MxCsr has reserved bits set
 //   S_CODES   frames with the 32-bit ALLOC_LARGE, SAVE_NONVOL_FAR, SAVE_XMM128_FAR and PUSH_MACHFRAME codes (sehasm.S)
 #include "hsml.h"
 
@@ -27,6 +30,7 @@ extern "C" {
 __declspec(dllimport) void RaiseException(u32, u32, u32, const u64*);
 __declspec(dllimport) void RtlUnwindEx(void*, void*, void*, void*, void*, void*);
 __declspec(dllimport) void RtlCaptureContext(void*);
+__declspec(dllimport) void RtlRestoreContext(void*, void*);
 __declspec(dllimport) int VirtualProtect(void*, u64, unsigned long, unsigned long*);
 __declspec(dllimport) void* RtlLookupFunctionEntry(u64, u64*, void*);
 __declspec(dllimport) void* RtlVirtualUnwind(u32, u64, u64, void*, void*, void**, u64*, void*);
@@ -40,6 +44,7 @@ extern "C" {
 void* g_callee;   // what top3 / top_nh call
 void* g_land;     // where h_accept unwinds to
 void seh_log(const char* s) { g_api->Log("seh", s); }
+void frameL();
 void top3(); void top_nh(); void mid2(); void chn(); void frameB(); void frameC(); void frameD();
 void raiser(); void recn(u32); void hz_raise();
 void nestt(); void topc(); void fxA(); void chl();
@@ -104,6 +109,12 @@ int h_cont(EXC* r, void*, void*, DC*) {
     seh_log("continue: search");
     return 0;
 }
+// the handler of S_LJ: leaves the dispatch by longjmp
+static void* g_jb[5];
+int h_lj(EXC* r, void*, void*, DC*) {
+    if (r->flags & 2) return 1;
+    __builtin_longjmp(g_jb, 1);
+}
 int h_always(EXC* r, void*, void*, DC*) {
     if (r->flags & 2) return 1;
     seh_log("deep: raise");
@@ -112,6 +123,27 @@ int h_always(EXC* r, void*, void*, DC*) {
 }
 }
 
+#ifdef S_LJ
+static void __attribute__((noinline)) lj_once() {
+    if (__builtin_setjmp(g_jb) == 0) { g_callee = reinterpret_cast<void*>(frameL); top_nh(); seh_log("BUG: returned"); }
+}
+#endif
+#ifdef S_MXCSR
+static void __attribute__((noinline)) mx_probe() {
+    alignas(16) char c[0x4d0];
+    static volatile int once;
+    RtlCaptureContext(c);
+    if (!once) {
+        once = 1;
+        *reinterpret_cast<u32*>(c + 0x34) |= 0x10000u;   // a reserved MxCsr bit: ldmxcsr of it is #GP
+        RtlRestoreContext(c, nullptr);
+        seh_log("BUG: RtlRestoreContext returned");
+        return;
+    }
+    seh_log("mxcsr: restored");
+    seh_log((__builtin_ia32_stmxcsr() & 0xffff0000u) == 0 ? "mxcsr: reserved bits clear" : "BUG: reserved bits set");
+}
+#endif
 #ifdef S_VU
 static void __attribute__((noinline)) probe() {
     alignas(16) char c[0x4d0];
@@ -167,6 +199,13 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char*) {
     g_callee = reinterpret_cast<void*>(frameC); g_land = top3_land; top3();
 #elif defined(S_DEEP)
     g_callee = reinterpret_cast<void*>(frameD); top_nh();
+#elif defined(S_LJ)
+    for (int i = 0; i < 70; i++) lj_once();
+    seh_log("lj: 70 escapes");
+    g_callee = reinterpret_cast<void*>(raiser); g_land = top3_land; top3();
+    g_callee = reinterpret_cast<void*>(raiser); top_nh();
+#elif defined(S_MXCSR)
+    mx_probe();
 #elif defined(S_NOH)
     g_callee = reinterpret_cast<void*>(raiser); top_nh();
 #elif defined(S_CAP)
