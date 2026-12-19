@@ -22,6 +22,15 @@ size_t sh_fread(void* buf, size_t size, size_t n, FILE* f);
 char* sh_fgets(char* buf, int n, FILE* f);
 int sh_fseeki64(FILE* f, int64_t off, int whence);
 int64_t sh_ftelli64(FILE* f);
+FILE* sh_wfopen(const uint16_t* path, const uint16_t* mode);
+int sh_fflush(FILE* f);
+int sh_fputc(int c, FILE* f);
+int sh_fputs(const char* s, FILE* f);
+int sh_fseek(FILE* f, int32_t off, int32_t whence);
+int32_t sh_ftell(FILE* f);
+void sh_lock_file(FILE* f);
+void sh_unlock_file(FILE* f);
+uint32_t sh_fputwc(uint16_t wc, FILE* f);
 bool sh_stream_write(FILE* f, const void* p, size_t n, uint64_t caller);   // false: not a stream of ours, another mod's (or short)
 
 // ---- KERNEL32 ----

@@ -17,6 +17,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -42,6 +43,7 @@ struct Module {
     uint64_t base = 0, size = 0;   // the mapping (read by the crash handler: written before g_count counts the slot)
     char path[512] = {};
     uint32_t initRva = 0;          // HsmlInit, 0: none
+    uint32_t expDir = 0, expSize = 0;   // its export directory (GetProcAddress), written before g_count counts the slot
     int tlsSlot = -1;              // its static TLS slot, -1: none (or given back). Inactive until the core accepts the module.
     HsmlApi winApi;                // what the DLL gets: kept, a DLL may keep the pointer
     std::string root;              // its mod folder (<folder>/hsml/<x>.dll): a root of the file calls while the DLL is loaded, empty: none
@@ -294,6 +296,7 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
         memcpy(img.base + img.tls.indexRva, &index, sizeof index);
     }
     m.base = reinterpret_cast<uint64_t>(img.base); m.size = img.size;
+    m.expDir = img.dirRva[0]; m.expSize = img.dirSize[0];   // (the export directory is entry 0)
     // the DLL's files: its own mod folder (the folder above hsml/, taken from the path HSML was given, not from where a symlinked
     // DLL really lies) is a root of the file calls before any of its code runs. A DLL whose real file lies outside that folder
     // (a symlink to somewhere else) is refused: its folder would say nothing about what it may touch.
@@ -328,7 +331,7 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
         const std::string why = why0 + files_forget_owner(m.base);   // (said in the load-failure line: Say is silent before the first HsmlInit)
         g_count.store(slot, std::memory_order_release);
         unwind_withdraw(slot);
-        m.base = m.size = 0;
+        m.base = m.size = 0; m.expDir = m.expSize = 0;
         DropRoot(m);
         fail(log, logCap, reason, reasonCap, why);
         if (!player.empty()) snprintf(reason, reasonCap, "%s", player.c_str());
@@ -405,6 +408,49 @@ bool ModuleRootOf(uint64_t a, std::string& root) {
             root = m.root;
             return true;
         }
+    }
+    return false;
+}
+
+bool ModuleByName(const char* name, uint64_t& base) {
+    if (!name || !*name) return false;
+    std::string want = name;
+    for (char& c : want) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (want.size() > 4 && want.compare(want.size() - 4, 4, ".dll") == 0) want.resize(want.size() - 4);
+    size_t n = g_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; i++) {
+        const Module& m = g_mods[i];
+        if (!m.base) continue;
+        const char* b = strrchr(m.path, '/');
+        std::string have = b ? b + 1 : m.path;
+        for (char& c : have) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        if (have.size() > 4 && have.compare(have.size() - 4, 4, ".dll") == 0) have.resize(have.size() - 4);
+        if (have == want) { base = m.base; return true; }
+    }
+    return false;
+}
+
+bool ModuleLoaded(uint64_t base) {
+    size_t n = g_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; i++) if (base && g_mods[i].base == base) return true;
+    return false;
+}
+
+bool ModuleExport(uint64_t base, const char* name, uint64_t& addr) {
+    if (!base || !name) return false;
+    size_t n = g_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; i++) {
+        const Module& m = g_mods[i];
+        if (m.base != base) continue;
+        Mapped tmp;   // a view of the live image for FindExport: Release() keeps the destructor from unmapping it
+        tmp.base = reinterpret_cast<uint8_t*>(m.base); tmp.size = m.size;
+        tmp.dirRva[0] = m.expDir; tmp.dirSize[0] = m.expSize;
+        uint32_t rva = 0;
+        bool ok = FindExport(tmp, name, rva);
+        tmp.Release();
+        if (!ok) return false;
+        addr = m.base + rva;
+        return true;
     }
     return false;
 }

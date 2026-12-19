@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "pe.hpp"
+#include "rt.hpp"
 #include "shims.hpp"
 #include "winabi.hpp"
 #include "winfs.hpp"
@@ -149,6 +150,7 @@ struct MuLock {
 std::map<u64, ObjP> g_objs;
 size_t g_extraSlots = 0;       // slots held by file mappings (shims.cpp): the same cap
 std::map<FILE*, u64> g_streams;   // the CRT streams fopen gave out, each with the module that opened it (0: not known): they count
+std::map<FILE*, uint16_t> g_pendingHigh;   // fputwc: a high surrogate waiting for its pair, per stream (under g_mu)
                                // against the same cap as the handles (a mod that leaks them would otherwise use up the game's descriptors)
 u64 g_nextHandle = 0x1000;     // (a heap pointer is never this small: no clash with the file mapping handles)
 
@@ -437,8 +439,7 @@ bool ansi_name(const char* name, std::string& out) {
 
 // ---- the CRT ----
 
-FILE* sh_fopen(const char* path, const char* mode) {
-  u64 caller = take_caller();   // (first: before anything can run other code or change %gs)
+static FILE* open_stream(const char* api, const char* path, const char* mode, u64 caller) {
   if (!path || !mode) { errno = EINVAL; return nullptr; }
   // the mode: r, w or a first; then '+', and 'b' / 't' (no difference on Linux) in any order; nothing else is taken
   char first = mode[0];
@@ -453,12 +454,12 @@ FILE* sh_fopen(const char* path, const char* mode) {
   uint32_t err = 0; const char* why = "";
   if (win.size() > kMaxWide) { errno = ENAMETOOLONG; return nullptr; }
   if (!fs_map(win, host, err, &why)) {
-    say_refusal("fopen", win, why);
+    say_refusal(api, win, why);
     errno = err == 123 || err == 3 ? ENOENT : (err == 206 ? ENAMETOOLONG : EACCES);
     return nullptr;
   }
   if ((first != 'r' || plus) && !write_allowed(host, caller)) {
-    say_refusal("fopen", win, "a write outside the calling mod's own folder");
+    say_refusal(api, win, "a write outside the calling mod's own folder");
     errno = EACCES;
     return nullptr;
   }
@@ -468,9 +469,9 @@ FILE* sh_fopen(const char* path, const char* mode) {
   test_before_open(host);
   int fd = fs_open(host, of, 0644);   // (confined, see fs_open; O_NONBLOCK: a FIFO is not waited for; it is refused below as not a regular file)
   if (fd < 0) return nullptr;   // (errno from open)
-  if (!fs_fd_inside(fd)) { close(fd); say_refusal("fopen", win, "the opened file is outside the game and mod folders"); errno = EACCES; return nullptr; }
+  if (!fs_fd_inside(fd)) { close(fd); say_refusal(api, win, "the opened file is outside the game and mod folders"); errno = EACCES; return nullptr; }
   struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); say_refusal("fopen", win, "not a regular file"); errno = EACCES; return nullptr; }
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); say_refusal(api, win, "not a regular file"); errno = EACCES; return nullptr; }
   { int fl = fcntl(fd, F_GETFL); if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
   if (first == 'w' && ftruncate(fd, 0) != 0) { int e = errno; close(fd); errno = e; return nullptr; }
   FILE* f = fdopen(fd, first == 'r' ? (plus ? "r+" : "r") : first == 'w' ? (plus ? "w+" : "w") : (plus ? "a+" : "a"));
@@ -481,6 +482,23 @@ FILE* sh_fopen(const char* path, const char* mode) {
     g_streams.emplace(f, module_id(caller));
   }
   return f;
+}
+FILE* sh_fopen(const char* path, const char* mode) {
+  u64 caller = take_caller();   // (first: before anything can run other code or change %gs)
+  return open_stream("fopen", path, mode, caller);
+}
+// _wfopen: the path and the mode are UTF-16; the same mapper, confinement and ownership as fopen (a lone surrogate is U+FFFD, so
+// it is refused as a name that cannot exist). A path or mode that is not terminated within the cap is refused with EINVAL.
+FILE* sh_wfopen(const uint16_t* path, const uint16_t* mode) {
+  u64 caller = take_caller();
+  if (!path || !mode) { errno = EINVAL; return nullptr; }
+  size_t pn = 0, mn = 0;
+  while (pn <= kMaxWide && path[pn]) pn++;
+  while (mn <= 16 && mode[mn]) mn++;
+  if (pn > kMaxWide || mn > 16) { errno = pn > kMaxWide ? ENAMETOOLONG : EINVAL; return nullptr; }
+  std::string p8, m8;
+  try { p8 = utf16_to_utf8(path, pn); m8 = utf16_to_utf8(mode, mn); } catch (...) { errno = ENOMEM; return nullptr; }
+  return open_stream("_wfopen", p8.c_str(), m8.c_str(), caller);
 }
 // The entry of f for this caller, or end() with errno EBADF (a foreign stream is also said in hsml.log). g_mu must be held.
 static std::map<FILE*, u64>::iterator stream_of(FILE* f, const char* api, u64 who) {
@@ -502,6 +520,7 @@ int sh_fclose(FILE* f) {
   auto it = stream_of(f, "fclose", who);
   if (it == g_streams.end()) return -1;   // (a refused fclose leaves the stream open and ours)
   g_streams.erase(it);
+  g_pendingHigh.erase(f);
   return fclose(f);
 }
 size_t sh_fread(void* buf, size_t size, size_t n, FILE* f) {
@@ -536,6 +555,93 @@ bool sh_stream_write(FILE* f, const void* p, size_t n, u64 caller) {
   MuLock g;
   if (stream_of(f, "fwrite", who) == g_streams.end()) return false;
   return fwrite(p, 1, n, f) == n;
+}
+
+// fflush, fputc, fputs, fseek, ftell, _lock_file and _unlock_file, on the streams fopen gave out (the same ownership rule as
+// fread) and, for the writing ones, the host's stdout and stderr. A refused stream is -1 (fputs: -1, fputc: -1) with EBADF.
+// fflush(NULL) flushes the host's two streams and the DLL's own, never another mod's.
+static bool host_out(FILE* f) { return f == stdout || f == stderr; }
+int sh_fflush(FILE* f) {
+  u64 who = module_id(take_caller());
+  if (!f) {
+    MuLock g;
+    int r = fflush(stdout) | fflush(stderr);
+    for (auto& kv : g_streams) if (!foreign(kv.second, who)) r |= fflush(kv.first);
+    return r ? -1 : 0;
+  }
+  if (host_out(f)) return fflush(f) ? -1 : 0;
+  MuLock g;
+  if (stream_of(f, "fflush", who) == g_streams.end()) return -1;
+  return fflush(f) ? -1 : 0;
+}
+int sh_fputc(int c, FILE* f) {
+  u64 who = module_id(take_caller());
+  if (host_out(f)) return fputc((unsigned char)c, f) == EOF ? -1 : (int)(unsigned char)c;
+  MuLock g;
+  if (stream_of(f, "fputc", who) == g_streams.end()) return -1;
+  return fputc((unsigned char)c, f) == EOF ? -1 : (int)(unsigned char)c;
+}
+int sh_fputs(const char* s, FILE* f) {
+  u64 who = module_id(take_caller());
+  if (!s) { errno = EINVAL; return -1; }
+  if (host_out(f)) return fputs(s, f) == EOF ? -1 : 0;
+  MuLock g;
+  if (stream_of(f, "fputs", who) == g_streams.end()) return -1;
+  return fputs(s, f) == EOF ? -1 : 0;
+}
+// fseek / ftell take the 32-bit long of Windows (an int in this register): ftell is -1 past 2 GiB - 1 (EOVERFLOW).
+int sh_fseek(FILE* f, int32_t off, int32_t whence) {
+  u64 who = module_id(take_caller());
+  MuLock g;
+  if (stream_of(f, "fseek", who) == g_streams.end()) return -1;
+  if (whence < 0 || whence > 2) { errno = EINVAL; return -1; }
+  return fseeko(f, (off_t)off, whence);
+}
+int32_t sh_ftell(FILE* f) {
+  u64 who = module_id(take_caller());
+  MuLock g;
+  if (stream_of(f, "ftell", who) == g_streams.end()) return -1;
+  off_t r = ftello(f);
+  if (r < 0) return -1;
+  if (r > 0x7fffffff) { errno = EOVERFLOW; return -1; }
+  return (int32_t)r;
+}
+// _lock_file / _unlock_file: libc's own per-stream lock, for a stream of ours (a refused one does nothing).
+void sh_lock_file(FILE* f) {
+  u64 who = module_id(take_caller());
+  { MuLock g; if (!host_out(f) && stream_of(f, "_lock_file", who) == g_streams.end()) return; }
+  flockfile(f);
+}
+void sh_unlock_file(FILE* f) {
+  u64 who = module_id(take_caller());
+  { MuLock g; if (!host_out(f) && stream_of(f, "_unlock_file", who) == g_streams.end()) return; }
+  funlockfile(f);
+}
+// fputwc: one UTF-16 unit as UTF-8. A high surrogate is held on the stream until the next unit (a low one completes the pair,
+// anything else turns the held one into U+FFFD); a lone low surrogate is U+FFFD. Returns the unit, or 0xFFFF (WEOF) on failure.
+// (A held high surrogate is lost with the stream's fclose.)
+uint32_t sh_fputwc(uint16_t wc, FILE* f) {
+  u64 who = module_id(take_caller());
+  MuLock g;
+  if (!host_out(f) && stream_of(f, "fputwc", who) == g_streams.end()) return 0xFFFF;
+  uint16_t units[3]; size_t n = 0;
+  auto held = g_pendingHigh.find(f);
+  if (held != g_pendingHigh.end()) {
+    units[n++] = held->second;
+    g_pendingHigh.erase(held);
+  }
+  if (wc >= 0xD800 && wc <= 0xDBFF) {
+    if (n) { units[0] = 0xFFFD; units[1] = 0; n = 1; }  // (the held one was alone)
+    try { if (n) { std::string o = utf16_to_utf8(units, n); if (fwrite(o.data(), 1, o.size(), f) != o.size()) return 0xFFFF; } g_pendingHigh[f] = wc; }
+    catch (...) { errno = ENOMEM; return 0xFFFF; }
+    return wc;
+  }
+  units[n++] = wc;
+  try {
+    std::string o = utf16_to_utf8(units, n);
+    if (fwrite(o.data(), 1, o.size(), f) != o.size()) return 0xFFFF;
+  } catch (...) { errno = ENOMEM; return 0xFFFF; }
+  return wc;
 }
 
 // ---- KERNEL32 ----
@@ -677,7 +783,7 @@ std::string files_forget_owner(u64 base) {
   if (base) {
     MuLock g;
     for (auto it = g_streams.begin(); it != g_streams.end();) {
-      if (it->second == base) { fclose(it->first); it = g_streams.erase(it); streams++; } else ++it;
+      if (it->second == base) { g_pendingHigh.erase(it->first); fclose(it->first); it = g_streams.erase(it); streams++; } else ++it;
     }
     for (auto it = g_objs.begin(); it != g_objs.end();) {
       if (it->second->owner == base) { it = g_objs.erase(it); handles++; } else ++it;   // (a call in progress keeps its reference: the descriptor closes with it)

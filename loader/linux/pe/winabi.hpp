@@ -53,6 +53,9 @@ inline uint64_t win_callv(const void* fn, A... a) {
 // return). Keeps rsi, rdi and xmm6-15 for the Windows caller and the stack 16-byte aligned for fn. nullptr when the
 // thunk pool is full. Never freed.
 void* make_win_thunk(const void* fn);
+// The same for a function whose arguments are all float or double (xmm0-3): they reach fn untouched and its xmm0 result goes
+// back untouched (a callee-saved xmm6-15 the DLL set survives, as in make_win_thunk).
+void* make_win_thunk_float(const void* fn);
 // A SysV entry that calls the Windows-ABI function winFn with up to four integer or pointer arguments, after setting
 // up the calling thread's TEB. Float arguments are not carried. nullptr when the pool is full.
 void* make_sysv_thunk(const void* winFn);

@@ -12,6 +12,7 @@
 #include <limits.h>
 #include <link.h>
 #include <linux/futex.h>
+#include <sched.h>
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -35,6 +36,8 @@
 
 #include "files.hpp"
 #include "funcsyms.hpp"
+#include "pe.hpp"
+#include "rt.hpp"
 #include "sha256.hpp"
 #include "unwind.hpp"
 #include "winabi.hpp"
@@ -47,7 +50,8 @@ typedef uint32_t u32;
 
 constexpr u32 ERR_ACCESS_DENIED = 5, ERR_INVALID_HANDLE = 6, ERR_INVALID_PARAMETER = 87,
               ERR_INVALID_NAME = 123, ERR_MOD_NOT_FOUND = 126, ERR_ALREADY_EXISTS = 183, ERR_PARTIAL_COPY = 299,
-              ERR_NOACCESS = 998, ERR_INVALID_ADDRESS = 487, ERR_NOT_ENOUGH_MEMORY = 8;
+              ERR_NOACCESS = 998, ERR_INVALID_ADDRESS = 487, ERR_NOT_ENOUGH_MEMORY = 8, ERR_PROC_NOT_FOUND = 127,
+              ERR_TIMEOUT = 1460;
 
 // ---- Windows printf over a Win64 va_list (an array of 8-byte slots) ----
 
@@ -57,7 +61,19 @@ struct VaReader {
   double next_double() { u64 v = next(); double d; memcpy(&d, &v, 8); return d; }
 };
 
-std::string format_win(const char* fmt, const char* va) {
+// A wide string argument (UTF-16, NUL-terminated or cut by the precision) as UTF-8. Reads at most kMaxWideArg units, so a
+// string without a terminator cannot run away; the result is cut there.
+constexpr size_t kMaxWideArg = 1u << 20;
+std::string wide_arg(const uint16_t* w, int prec) {
+  if (!w) return "(null)";
+  size_t n = 0, cap = prec >= 0 ? (size_t)prec : kMaxWideArg;
+  if (cap > kMaxWideArg) cap = kMaxWideArg;
+  while (n < cap && w[n]) n++;
+  return utf16_to_utf8(w, n);
+}
+
+// wide: the wprintf family, where a plain %s / %c is wide and %S / %C narrow (the other way round in the narrow family).
+std::string format_win(const char* fmt, const char* va, bool wide = false) {
   VaReader ap{va};
   std::string out;
   for (const char* f = fmt; *f;) {
@@ -98,6 +114,7 @@ std::string format_win(const char* fmt, const char* va) {
       else if (!strncmp(f, "I32", 3)) { len = ""; f += 3; }
       else if (*f == 'h') { len = "h"; f++; }
       else if (*f == 'l') { len = "l"; f++; }
+      else if (*f == 'w') { len = "w"; f++; }
       else if (*f == 'z' || *f == 't' || *f == 'j') { len = "ll"; f++; }
       else if (*f == 'L') { len = "L"; f++; }
       else if (*f == 'I' ) { len = "ll"; f++; }  // %Id: pointer-sized
@@ -134,11 +151,22 @@ std::string format_win(const char* fmt, const char* va) {
         else emit(spec + c, (unsigned)(uint32_t)raw);
         break;
       }
-      case 'c': emit(spec + "c", (int)(uint8_t)ap.next()); break;
-      case 's': {
-        const char* s = (const char*)ap.next();
-        if (len == "l") { out += "(wide string unsupported)"; break; }
-        emit(spec + "s", s ? s : "(null)");
+      case 'c': case 'C': case 's': case 'S': {
+        bool upper = conv == 'C' || conv == 'S', isc = conv == 'c' || conv == 'C';
+        bool wideArg = len == "l" || len == "w" ? true : len == "h" ? false : (wide != upper);
+        std::string wspec = "%" + flags + (width >= 0 ? std::to_string(width) : "") + "s";
+        if (isc) {
+          u64 raw = ap.next();
+          if (wideArg) {
+            uint16_t u = (uint16_t)raw;
+            emit(wspec, utf16_to_utf8(&u, 1).c_str());
+          } else emit(spec + "c", (int)(uint8_t)raw);
+        } else if (wideArg) {
+          emit(wspec, wide_arg((const uint16_t*)ap.next(), prec).c_str());
+        } else {
+          const char* s = (const char*)ap.next();
+          emit(spec + "s", s ? s : "(null)");
+        }
         break;
       }
       case 'p': {
@@ -170,6 +198,24 @@ u64 sh_vfprintf(u64, FILE* stream, const char* fmt, u64, const char* va) {
   std::string s;
   try { s = format_win(fmt, va); } catch (...) { return (u64)-1; }
   return sh_stream_write(stream, s.data(), s.size(), caller) ? (u64)s.size() : (u64)-1;
+}
+
+// __stdio_common_vfwprintf: the format is UTF-16; the output goes to the stream as UTF-8 (the host's streams are byte streams) and
+// the result is the number of UTF-16 units the Windows call would have written. A format with a lone surrogate gets U+FFFD.
+u64 sh_vfwprintf(u64, FILE* stream, const uint16_t* fmt, u64, const char* va) {
+  u64 caller = take_caller();
+  if (!stream || !fmt) return (u64)-1;
+  size_t n = 0;
+  while (n <= kMaxWideArg && fmt[n]) n++;
+  if (n > kMaxWideArg) return (u64)-1;
+  std::string s;
+  size_t units;
+  try {
+    std::string f8 = utf16_to_utf8(fmt, n);
+    s = format_win(f8.c_str(), va, true);
+    units = utf8_to_utf16(s.data(), s.size()).size();
+  } catch (...) { return (u64)-1; }
+  return sh_stream_write(stream, s.data(), s.size(), caller) ? (u64)units : (u64)-1;
 }
 
 u64 sh_vsprintf(u64 options, char* buf, u64 count, const char* fmt, u64, const char* va) {
@@ -714,6 +760,28 @@ u32 sh_get_current_process_id() { return (u32)getpid(); }
 u32 sh_get_last_error() { return get_last_error(); }
 u32 sh_flush_icache(u64, void*, u64) { return 1; }
 
+// The system DLLs a mod may ask for by name: an opaque handle, good for GetProcAddress (which then searches the shim table of
+// that family) and for nothing else. The address of a static byte per family is the handle.
+char g_sysHandle[3];
+bool ieq_ext(const char* a, const char* b) { return strcasecmp(a, b) == 0; }
+// The family of a module name, with or without ".dll"; -1: not a system DLL we answer for.
+int sys_family(std::string n) {
+  if (n.size() > 4 && strcasecmp(n.c_str() + n.size() - 4, ".dll") == 0) n.resize(n.size() - 4);
+  if (ieq_ext(n.c_str(), "kernel32") || ieq_ext(n.c_str(), "kernelbase")) return K32;
+  if (ieq_ext(n.c_str(), "ucrtbase") || ieq_ext(n.c_str(), "msvcrt") ||
+      (n.size() > 15 && strncasecmp(n.c_str(), "api-ms-win-crt-", 15) == 0)) return CRT;
+  if (ieq_ext(n.c_str(), "bcrypt")) return BCR;
+  return -1;
+}
+u64 module_handle(const std::string& n) {
+  if (n.size() > 4096) { set_last_error(ERR_MOD_NOT_FOUND); return 0; }
+  uint64_t base;
+  if (ModuleByName(n.c_str(), base)) return base;
+  int fam = sys_family(n);
+  if (fam >= 0) return (u64)&g_sysHandle[fam];
+  set_last_error(ERR_MOD_NOT_FOUND);
+  return 0;
+}
 u64 sh_get_module_handle_w(const uint16_t* name) {
   teb_ensure();
   if (!name) {
@@ -721,9 +789,72 @@ u64 sh_get_module_handle_w(const uint16_t* name) {
     // Mods that read it to verify the game build then refuse themselves instead of faulting.
     return fake_main_image();
   }
-  set_last_error(ERR_MOD_NOT_FOUND);
-  return 0;
+  size_t n = 0;
+  while (n <= 4096 && name[n]) n++;
+  if (n > 4096) { set_last_error(ERR_MOD_NOT_FOUND); return 0; }
+  try { return module_handle(utf16_to_utf8(name, n)); } catch (...) { set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
 }
+u64 sh_get_module_handle_a(const char* name) {
+  teb_ensure();
+  if (!name) return fake_main_image();
+  try { return module_handle(std::string(name, strnlen(name, 4097))); } catch (...) { set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
+}
+
+struct Entry;
+const void* find_system_fn(int fam, const char* name);
+// GetProcAddress: a loaded DLL's export table, or the shim of a system DLL handle. An ordinal (a value below 64 KiB), the main
+// image and a name that is not there are ERROR_PROC_NOT_FOUND; a handle that is none of ours is ERROR_MOD_NOT_FOUND.
+u64 sh_get_proc_address(u64 mod, const char* name) {
+  teb_ensure();
+  if (!name || (u64)name < 0x10000) { set_last_error(ERR_PROC_NOT_FOUND); return 0; }
+  size_t n = strnlen(name, 513);
+  if (n > 512) { set_last_error(ERR_PROC_NOT_FOUND); return 0; }
+  for (int fam = 0; fam < 3; fam++)
+    if (mod == (u64)&g_sysHandle[fam]) {
+      const void* t = find_system_fn(fam, name);
+      if (!t) { set_last_error(ERR_PROC_NOT_FOUND); return 0; }
+      return (u64)t;
+    }
+  if (mod == fake_main_image()) { set_last_error(ERR_PROC_NOT_FOUND); return 0; }
+  if (!ModuleLoaded(mod)) { set_last_error(ERR_MOD_NOT_FOUND); return 0; }
+  uint64_t addr;
+  if (!ModuleExport(mod, name, addr)) { set_last_error(ERR_PROC_NOT_FOUND); return 0; }
+  return addr;
+}
+
+// ---- condition variables (CONDITION_VARIABLE: a sequence number in the first word) over SRW locks ----
+long futex_timed(std::atomic<u32>* a, u32 val, const timespec* rel) {
+  return syscall(SYS_futex, (u32*)a, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, val, rel, nullptr, 0);
+}
+void sh_cv_init_unused() {}
+u32 sh_sleep_cv_srw(std::atomic<u32>* cv, Srw* lock, u32 ms, u32 flags) {
+  teb_ensure();
+  if (!cv || !lock) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+  bool shared = flags & 1;   // CONDITION_VARIABLE_LOCKMODE_SHARED
+  u32 seq = cv->load();
+  if (shared) sh_srw_rel_s(lock); else sh_srw_rel_x(lock);
+  bool timedOut = false;
+  timespec dl{}, now{};
+  if (ms != 0xFFFFFFFFu) {
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_sec += ms / 1000; dl.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+  }
+  while (cv->load() == seq) {   // (a wake changes the sequence; a spurious return just waits again)
+    if (ms == 0xFFFFFFFFu) { futex_timed(cv, seq, nullptr); continue; }
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long long left = ((long long)dl.tv_sec - now.tv_sec) * 1000000000LL + (dl.tv_nsec - now.tv_nsec);
+    if (left <= 0) { timedOut = true; break; }
+    timespec rel{(time_t)(left / 1000000000LL), (long)(left % 1000000000LL)};
+    futex_timed(cv, seq, &rel);
+  }
+  if (shared) sh_srw_acq_s(lock); else sh_srw_acq_x(lock);
+  if (timedOut) { set_last_error(ERR_TIMEOUT); return 0; }
+  return 1;
+}
+void sh_wake_cv(std::atomic<u32>* cv) { if (!cv) return; cv->fetch_add(1); futex(cv, FUTEX_WAKE, 1); }
+void sh_wake_all_cv(std::atomic<u32>* cv) { if (!cv) return; cv->fetch_add(1); futex(cv, FUTEX_WAKE, INT_MAX); }
+u32 sh_switch_to_thread() { sched_yield(); return 1; }
 
 u32 sh_read_process_memory(u64 proc, u64 addr, void* buf, u64 n, u64* got) {
   teb_ensure();
@@ -883,7 +1014,6 @@ u32 sh_bcrypt_hash(u64 alg, const void* secret, u32 secretLen, const uint8_t* in
 u32 sh_set_last_error(u32 e) { set_last_error(e); return 0; }   // (void on Windows: rax is not read)
 
 // ---- table ----
-enum Cls { CRT, K32, BCR };
 struct Entry { const char* name; const void* fn; Cls cls; void* thunk; };
 #define E(c, n, f) {n, reinterpret_cast<const void*>(f), c, nullptr}
 
@@ -964,6 +1094,22 @@ Entry g_table[] = {
     E(K32, "SetLastError", &sh_set_last_error),
     E(K32, "FlushInstructionCache", &sh_flush_icache),
     E(K32, "GetModuleHandleW", &sh_get_module_handle_w),
+    E(K32, "GetModuleHandleA", &sh_get_module_handle_a),
+    E(K32, "GetProcAddress", &sh_get_proc_address),
+    E(K32, "SleepConditionVariableSRW", &sh_sleep_cv_srw),
+    E(K32, "WakeConditionVariable", &sh_wake_cv),
+    E(K32, "WakeAllConditionVariable", &sh_wake_all_cv),
+    E(K32, "SwitchToThread", &sh_switch_to_thread),
+    E(CRT, "__stdio_common_vfwprintf", &sh_vfwprintf),
+    E(CRT, "fflush", &sh_fflush),
+    E(CRT, "fputc", &sh_fputc),
+    E(CRT, "fputs", &sh_fputs),
+    E(CRT, "fseek", &sh_fseek),
+    E(CRT, "ftell", &sh_ftell),
+    E(CRT, "_lock_file", &sh_lock_file),
+    E(CRT, "_unlock_file", &sh_unlock_file),
+    E(CRT, "_wfopen", &sh_wfopen),
+    E(CRT, "fputwc", &sh_fputwc),
     E(K32, "ReadProcessMemory", &sh_read_process_memory),
     E(K32, "WriteProcessMemory", &sh_write_process_memory),
     E(K32, "GetTickCount64", &sh_get_tick_count64),
@@ -972,6 +1118,30 @@ Entry g_table[] = {
     E(K32, "RtlPcToFileHeader", &sh_rtl_pc_to_file_header),
     E(BCR, "BCryptHash", &sh_bcrypt_hash),
 };
+
+// A thunk for a table row (made on first use; the caller holds g_thunkMu).
+std::mutex g_thunkMu;
+void* thunk_of(const void* fn, int kind, void*& slot) {
+  if (!slot) slot = kind == 1 ? make_win_thunk_float(fn) : make_win_thunk(fn);
+  return slot;
+}
+void* resolve_named(Cls cls, const std::string& name, bool& bridgeFail) {
+  std::lock_guard<std::mutex> g(g_thunkMu);
+  void* r = nullptr; bool found = false;
+  for (Entry& e : g_table)
+    if (e.cls == cls && name == e.name) { r = thunk_of(e.fn, 0, e.thunk); found = true; break; }
+  if (!found) {
+    size_t n; RtEntry* t = rt_table(n);
+    for (size_t i = 0; i < n; i++)
+      if (t[i].cls == cls && name == t[i].name) { r = thunk_of(t[i].fn, t[i].kind, t[i].thunk); found = true; break; }
+  }
+  if (found && !r) bridgeFail = true;
+  return r;
+}
+const void* find_system_fn(int fam, const char* name) {
+  bool fail = false;
+  return resolve_named((Cls)fam, name, fail);
+}
 
 }  // namespace
 
@@ -986,15 +1156,7 @@ void* Resolve(const Import& imp, bool& bridgeFail) {
   else return nullptr;
   if (cls == K32)   // the four that run on the Windows stack and need their own entry code (unwind.cpp)
     if (void* r = unwind_raw(imp.name.c_str())) return r;
-  static std::mutex mu;
-  std::lock_guard<std::mutex> g(mu);
-  for (Entry& e : g_table) {
-    if (e.cls != cls || imp.name != e.name) continue;
-    if (!e.thunk) e.thunk = make_win_thunk(e.fn);
-    if (!e.thunk) bridgeFail = true;
-    return e.thunk;
-  }
-  return nullptr;
+  return resolve_named(cls, imp.name, bridgeFail);
 }
 
 }  // namespace pe

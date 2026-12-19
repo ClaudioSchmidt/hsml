@@ -627,6 +627,38 @@ PY
         ./bin/pemap --fuzz 50000 2 dll/good.dll > pemap.out; [ $? -eq 0 ] && ok "pemap: $(cat pemap.out)" || no "pemap fuzz: $(cat pemap.out)"
     fi
 
+    # ---- the C runtime and KERNEL32 pieces a C++ runtime needs at load (loader/linux/pe/rt.cpp, shims.cpp, files.cpp): cxxrt.dll
+    # calls each and logs a "[cxxrt] ..." line; the texts below are the contract ----
+    if [ -f dll/cxxrt.dll ]; then
+        rm -rf mods marker-* standin.out; dll cx cxxrt.dll cx.dll
+        hostout
+        has "cx/hsml/cx.dll: loaded through the PE loader" "cxxrt: the DLL with the runtime imports loads"
+        has "[cxxrt] fls: index ok 1, fresh value 0 error 0, set 1 read 5, bad index value 0 error 87 set 0, free 1 again 0, destructor saw 5" "cxxrt: Fls values, bad index, destructor at FlsFree"
+        has "[cxxrt] once: first 1 ctx 1230, second 1 ctx 1230, callback ran 1 times for them; failing callback 0 then retry 1 ctx 40" "cxxrt: InitOnce runs the callback once, a failing callback resets it"
+        has "[cxxrt] condvar: timed wait 0 error 1460, waited at least 25 ms yes, less than 2 s yes, wakes fine, switch 1" "cxxrt: a timed condition-variable wait times out with ERROR_TIMEOUT"
+        has "[cxxrt] time: qpc frequency 10000000, monotonic yes, filetime after 2020 yes, local year sane yes, ticks nonzero" "cxxrt: the time calls"
+        has "[cxxrt] module: own handle 1, export called 4242, unknown export 0 error 127, kernel32 handle 1 GetTickCount found 1, kernel32 unknown 0 error 127, missing module 0 error 126, main image 1, debugger 0" "cxxrt: GetModuleHandleA and GetProcAddress find exports and refuse unknown names"
+        has "[cxxrt] global: lock 1 zeroed 1, unlock 1, free 1, absurd size 0, aligned_malloc 64 1" "cxxrt: GlobalAlloc family and _aligned_malloc"
+        has "[cxxrt] multibyte: utf8 to utf16 6 (sizing 6, surrogates 1), back 11 same 1, too small 0 error 122, code page 932 0 error 87, code page 1252 back 0 error 87, lone surrogate gives U+FFFD 1 in 5, CP_ACP 3" "cxxrt: MultiByteToWideChar and WideCharToMultiByte (UTF-8, code pages refused, lone surrogate)"
+        has "[cxxrt] strings: strchr 2 strstr 2 missing 1 strnlen 3 [abcXY] dup [dup me] nicmp 0 atoi -123 atof*100 275 strtoll -9000000000 end 11 strtoul 255 end 2 strtoull ffffffffffffffff strtol 31 end 4 strtof 25 end 5" "cxxrt: the string and number conversions"
+        has "[cxxrt] utility: errno ptr 1, strerror(2) [No such file or directory] strerror(22) [Invalid argument], qsort -1,3,3,5,7,9, decimal point [.], codepage 65001, mb_cur_max 4" "cxxrt: errno, strerror, qsort with a DLL comparator, locale"
+        has "[cxxrt] mbcs: mbrtowc 3 unit 20ac, mbsrtowcs 4 pair d83d,de00 src consumed 1, wcrtomb 3 e2 82 ac" "cxxrt: mbrtowc, mbsrtowcs, wcrtomb in UTF-16"
+        has "[cxxrt] wide: wcslen 3 wcsnlen 2 wcstol -42 end 3 wcstoll -42 wcstoull 4000000000 end 10 wcstoul 4000000000 wcstod*10 250 end 5" "cxxrt: the wide string functions on UTF-16"
+        has "[cxxrt] stdio: fputc 65 fputs 1 ftell 3 fputwc e9 d83d de00 vfwprintf 13 fflush 0 ftell 27 fseek 0 ftell 1 _wfopen read [Abc]" "cxxrt: the stream calls, fputwc, vfwprintf and _wfopen"
+        printf 'Abc\303\251\360\237\230\200[42,\342\202\254x,w\360\237\230\200,\303\251]' > wide.expect
+        cmp -s wide.expect mods/cx/wide.txt && ok "cxxrt: the file holds the UTF-8 of the wide writes (including a surrogate pair)" || no "cxxrt: wide.txt bytes differ from the UTF-8 contract"
+        rm -f wide.expect
+        has "[cxxrt] stdio refusals: fputc on a bad stream -1 fflush -1 fputwc ffff" "cxxrt: stream calls on a pointer the DLL never opened are refused"
+        has "[cxxrt] sscanf: 3 [12] [ab] [35]; skipped/percent 1 x 7; 17 conversions -1 errno 22 written 0; 16 conversions 16 last 16" "cxxrt: vsscanf fills the slots, counts a skipped one for none, refuses 17 conversions"
+        count "vsscanf: " 1 "cxxrt: the 17-conversion refusal logs exactly one line"
+        want="$(./bin/libmbits)"
+        has "[cxxrt] $want" "cxxrt: the float functions give the bit patterns of the same glibc calls"
+        has "[cxxrt] float: xmm6 survives 1" "cxxrt: a callee-saved xmm register survives a float call"
+        rm -rf mods marker-*
+    else
+        echo "not run   the C runtime and KERNEL32 load shims (mingw g++ missing, so no cxxrt.dll)"
+    fi
+
     # ---- exception dispatch (loader/linux/pe/unwind.cpp): hand-made frames, every unwind-code kind, hostile unwind data ----
     if [ -f dll/sehthree.dll ]; then
         # seh <built dll>: the DLL alone in mods/, run once in its own process; $rc is the process's exit status
@@ -797,8 +829,20 @@ DIR
         rt rtFORCED.dll "RtlUnwindEx: an exit unwind (no target frame) is not supported" "rtFORCED (_Unwind_ForcedUnwind)"
         has "[rt] cleanup: frame 3" "rtFORCED: the cleanup of the raising frame ran before the exit unwind was refused"
         echo "not run   rtFORCED catch by stop function (libgcc's forced unwind ends in an RtlUnwindEx exit unwind: no decision yet to support it)"
-        if [ -n "${HSML_LLVM_MINGW:-}" ]; then
-            echo "not run   real-runtime DLLs with llvm-mingw libunwind (needs slice 02: fflush, getenv, __acrt_iob_func, __mingw_fprintf, __gcc_personality_seh0)"
+        if [ -n "${HSML_LLVM_MINGW:-}" ] && [ -f dll/rtlRAISE.dll ]; then
+            rt rtlRAISE.dll "no handler accepted it: the call chain leaves the DLL images" "rtlRAISE (llvm-mingw libunwind, real C runtime imports)"
+            count "[rt] cleanup:" 0 "rtlRAISE: no cleanup ran (the search phase found no catch)"
+            # llvm-mingw's libunwind steps frames itself (no RtlUnwindEx exit unwind), so the forced unwind runs to the end: every
+            # cleanup in order, the stop function at the end of the stack, the jump back to HsmlInit, and the DLL stays loaded
+            seh rtlFORCED.dll
+            [ $rc -eq 0 ] && ok "rtlFORCED (llvm-mingw libunwind): the host ends normally" || no "rtlFORCED: exit status $rc, not 0"
+            has "[rt] cleanup: frame 3" "rtlFORCED: the cleanup of frame 3 ran"
+            has "[rt] cleanup: frame 1" "rtlFORCED: the cleanup of frame 1 ran"
+            has "[rt] stop: end of stack" "rtlFORCED: the stop function saw the end of the stack"
+            has "[rt] caught: back in HsmlInit" "rtlFORCED: the stop function's jump reached HsmlInit"
+            hasnt "unhandled C++/SEH exception" "rtlFORCED: no Behaviour 3 line"
+        elif [ -n "${HSML_LLVM_MINGW:-}" ]; then
+            echo "not run   real-runtime DLLs with llvm-mingw libunwind (no x86_64-w64-mingw32-clang in HSML_LLVM_MINGW/bin)"
         else
             echo "not run   real-runtime DLLs with llvm-mingw libunwind (HSML_LLVM_MINGW unset)"
         fi

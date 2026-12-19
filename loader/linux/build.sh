@@ -250,6 +250,20 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         $W $WF -DMARK='"marker-owndmf"' -DOWNDLL -DROLE_DM -DDMFREAD -DNOINIT -o $D/owndmf.dll tests/linux/pe/testdll.cpp $D/libownk32.a $D/libfilecrt.a
         $W $WF -DMARK='"marker-fakecrt"' -DFAKEIMP=remove -o $D/fakecrt.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakecrt.a
         $W $WF -DMARK='"marker-fakebc"' -DFAKEIMP=BCryptGenRandom -o $D/fakebc.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakebc.a
+        # the C runtime and KERNEL32 calls C++ runtimes need at load (tests/linux/pe/cxxrt.cpp): one import library per DLL name
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nFlsAlloc\nFlsGetValue\nFlsSetValue\nFlsFree\nInitOnceExecuteOnce\nSleepConditionVariableSRW\nWakeConditionVariable\nWakeAllConditionVariable\nSwitchToThread\nQueryPerformanceCounter\nQueryPerformanceFrequency\nGetSystemTimeAsFileTime\nGetLocalTime\nGetTickCount\nGetProcAddress\nGetModuleHandleA\nIsDebuggerPresent\nOutputDebugStringA\nGlobalAlloc\nGlobalFree\nGlobalLock\nGlobalUnlock\nMultiByteToWideChar\nWideCharToMultiByte\nGetLastError\nSetLastError\nInitializeSRWLock\nAcquireSRWLockExclusive\nReleaseSRWLockExclusive\n' > $D/cxk32.def
+        printf 'LIBRARY api-ms-win-crt-heap-l1-1-0.dll\nEXPORTS\n_aligned_malloc\n_aligned_free\n' > $D/cxheap.def
+        printf 'LIBRARY api-ms-win-crt-runtime-l1-1-0.dll\nEXPORTS\n_errno\nstrerror\n' > $D/cxrun.def
+        printf 'LIBRARY api-ms-win-crt-string-l1-1-0.dll\nEXPORTS\nstrchr\nstrstr\nstrncpy\nstrnlen\nstrcat\n_strdup\n_strnicmp\nwcslen\nwcsnlen\n' > $D/cxstr.def
+        printf 'LIBRARY api-ms-win-crt-convert-l1-1-0.dll\nEXPORTS\natoi\natof\nstrtol\nstrtoll\nstrtoul\nstrtoull\nstrtof\nwcstol\nwcstoll\nwcstoul\nwcstoull\nwcstod\nmbrtowc\nmbsrtowcs\nwcrtomb\n' > $D/cxconv.def
+        printf 'LIBRARY api-ms-win-crt-utility-l1-1-0.dll\nEXPORTS\nqsort\n' > $D/cxutil.def
+        printf 'LIBRARY api-ms-win-crt-locale-l1-1-0.dll\nEXPORTS\nlocaleconv\n___lc_codepage_func\n___mb_cur_max_func\n' > $D/cxloc.def
+        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nfflush\nfputc\nfputs\nfseek\nftell\n_lock_file\n_unlock_file\nfopen\n_wfopen\nfclose\nfread\nfputwc\n__stdio_common_vfwprintf\n__stdio_common_vsscanf\n' > $D/cxio.def
+        printf 'LIBRARY api-ms-win-crt-math-l1-1-0.dll\nEXPORTS\nsinf\ncosf\nacosf\natan2f\nceilf\nfmodf\nlogf\npowf\nsqrtf\nlog\npow\n' > $D/cxmath.def
+        for n in cxk32 cxheap cxrun cxstr cxconv cxutil cxloc cxio cxmath; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
+        $W $WF -DMARK='"marker-cxxrt"' -o $D/cxxrt.dll tests/linux/pe/cxxrt.cpp $D/libcxk32.a $D/libcxheap.a $D/libcxrun.a $D/libcxstr.a $D/libcxconv.a $D/libcxutil.a $D/libcxloc.a $D/libcxio.a $D/libcxmath.a
+        # (what glibc's libm gives for the same inputs, as bit patterns: check.sh compares the DLL's line with it)
+        $CC -O0 -fno-builtin -Wall $COMPAT -o $T/bin/libmbits tests/linux/pe/libmbits.c -lm
         # exception dispatch (loader/linux/pe/unwind.cpp): frames written by hand in tests/linux/pe/sehasm.S, chain.S and
         # hostile.S, driven by tests/linux/pe/sehdll.cpp (one scenario per -DS_<NAME>); these have unwind data (-fasynchronous-unwind-tables)
         printf 'LIBRARY KERNEL32.dll\nEXPORTS\nRaiseException\nRtlUnwindEx\nRtlCaptureContext\nRtlRestoreContext\nRtlVirtualUnwind\nRtlLookupFunctionEntry\nRtlPcToFileHeader\nVirtualProtect\n' > $D/sehk32.def
@@ -309,6 +323,13 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
                 -Wl,-e,DllMain -Wl,--dynamicbase -Wl,--image-base=0x10000000 -DR_$v -o $D/rt$v.dll tests/linux/pe/rtdll.c \
                 -Wl,--start-group -lgcc_eh -lgcc $D/librtabort.a $D/libsehk32.a -Wl,--end-group
         done
+        # the same DLLs with llvm-mingw (clang, static libunwind, the real C runtime imports: fflush, getenv, __acrt_iob_func, ...)
+        if [ -n "${HSML_LLVM_MINGW:-}" ] && [ -x "$HSML_LLVM_MINGW/bin/x86_64-w64-mingw32-clang" ]; then
+            for v in RAISE FORCED; do
+                "$HSML_LLVM_MINGW/bin/x86_64-w64-mingw32-clang" -O0 -Wall -I. -fexceptions -fno-builtin -shared -static -nostartfiles \
+                    -Wl,-e,DllMain -Wl,--dynamicbase -Wl,--image-base=0x10000000 -DR_$v -o $D/rtl$v.dll tests/linux/pe/rtdll.c -lunwind
+            done
+        fi
         $W $WF -DMARK='"marker-cxxthrow"' -DFAKEIMP=_CxxThrowException -o $D/cxxthrow.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakevcr.a
     fi
     exec sh tests/linux/pe/check.sh $T "$(pwd)"

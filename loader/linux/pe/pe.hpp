@@ -37,4 +37,12 @@ bool ModuleOf(const void* addr, char* path, size_t cap, uint64_t* base);
 // False when the address is in no DLL, or the DLL has been given back or turned down (no root): the caller denies.
 bool ModuleRootOf(uint64_t addr, std::string& root);
 
+// The loaded DLL whose file name is `name` (case-insensitive, ".dll" optional): its base, which is its HMODULE. KERNEL32's
+// GetModuleHandleA/W.
+bool ModuleByName(const char* name, uint64_t& base);
+// True when base is the base of a loaded DLL (not given back by a refused load).
+bool ModuleLoaded(uint64_t base);
+// The address of the named export (not a forwarder, not an ordinal) of the loaded DLL with this base: GetProcAddress.
+bool ModuleExport(uint64_t base, const char* name, uint64_t& addr);
+
 }  // namespace pe

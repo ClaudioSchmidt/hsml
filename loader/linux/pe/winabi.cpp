@@ -18,6 +18,7 @@
 
 extern "C" {
 __attribute__((visibility("hidden"))) void hsml_win_entry();
+__attribute__((visibility("hidden"))) void hsml_win_entry_f();
 __attribute__((visibility("hidden"))) uint64_t hsml_win_call_raw(const void* fn, const uint64_t* args,
                                                                  size_t n);
 __attribute__((visibility("hidden"))) void hsml_sysv_entry();
@@ -81,6 +82,53 @@ hsml_win_entry:
   pop rbp
   ret
 .size hsml_win_entry, .-hsml_win_entry
+
+# hsml_win_entry_f: the same for a function whose arguments are all floating point (xmm0-3 on both ABIs, the same
+# registers in the same positions): no integer argument is moved and none is read from the stack, xmm0-3 reach the
+# SysV function as they came in, and its xmm0 result goes back as it is. rsi, rdi and xmm6-15 (callee-saved on
+# Windows only) are saved and restored as in hsml_win_entry, and the caller's address goes to the TEB the same way.
+.globl hsml_win_entry_f
+.hidden hsml_win_entry_f
+.type hsml_win_entry_f,@function
+hsml_win_entry_f:
+  push rbp
+  mov rbp, rsp
+  mov rax, [rbp+8]
+  mov gs:[0x1700], rax
+  push rsi
+  push rdi
+  sub rsp, 0xa0
+  movups [rsp+0x00], xmm6
+  movups [rsp+0x10], xmm7
+  movups [rsp+0x20], xmm8
+  movups [rsp+0x30], xmm9
+  movups [rsp+0x40], xmm10
+  movups [rsp+0x50], xmm11
+  movups [rsp+0x60], xmm12
+  movups [rsp+0x70], xmm13
+  movups [rsp+0x80], xmm14
+  movups [rsp+0x90], xmm15
+  and rsp, -16
+  cld
+  mov eax, 4
+  call r11
+  lea rsp, [rbp-0xb0]
+  movups xmm6, [rsp+0x00]
+  movups xmm7, [rsp+0x10]
+  movups xmm8, [rsp+0x20]
+  movups xmm9, [rsp+0x30]
+  movups xmm10, [rsp+0x40]
+  movups xmm11, [rsp+0x50]
+  movups xmm12, [rsp+0x60]
+  movups xmm13, [rsp+0x70]
+  movups xmm14, [rsp+0x80]
+  movups xmm15, [rsp+0x90]
+  add rsp, 0xa0
+  pop rdi
+  pop rsi
+  pop rbp
+  ret
+.size hsml_win_entry_f, .-hsml_win_entry_f
 
 # hsml_sysv_entry: reached by `jmp` from a stub, as if the System V caller had
 # called the stub; r11 = Windows function, r10d = hook id. The detour sees up to
@@ -370,6 +418,7 @@ size_t thunk_room() {
 }
 const char* thunk_failure() { return t_failure[0] ? t_failure : "call bridges unavailable"; }
 void* make_win_thunk(const void* fn) { return make_thunk(fn, reinterpret_cast<const void*>(&hsml_win_entry)); }
+void* make_win_thunk_float(const void* fn) { return make_thunk(fn, reinterpret_cast<const void*>(&hsml_win_entry_f)); }
 void* make_sysv_thunk(const void* winFn) { return make_thunk(winFn, reinterpret_cast<const void*>(&hsml_sysv_entry)); }
 
 }  // namespace pe
