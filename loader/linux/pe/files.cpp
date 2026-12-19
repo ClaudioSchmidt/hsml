@@ -529,6 +529,15 @@ size_t sh_fread(void* buf, size_t size, size_t n, FILE* f) {
   if (stream_of(f, "fread", who) == g_streams.end()) return 0;
   return fread(buf, size, n, f);
 }
+// fwrite(buf, size, n, f): the same ownership rule as fread, plus the host's stdout and stderr. Returns the items written.
+size_t sh_fwrite(const void* buf, size_t size, size_t n, FILE* f) {
+  u64 who = module_id(take_caller());
+  if (!buf || !f) { errno = EINVAL; return 0; }
+  if (f == stdout || f == stderr) return fwrite(buf, size, n, f);
+  MuLock g;
+  if (stream_of(f, "fwrite", who) == g_streams.end()) return 0;
+  return fwrite(buf, size, n, f);
+}
 char* sh_fgets(char* buf, int n, FILE* f) {
   u64 who = module_id(take_caller());
   MuLock g;

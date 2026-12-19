@@ -143,9 +143,26 @@ refused, with one line in hsml.log naming the reason, and none of its code runs,
 
 - an import outside the loader's short list of KERNEL32, UCRT and bcrypt calls (`DLL!function` in the line). That
   rules out MSVC's runtimes (`MSVCR120.dll`, `VCRUNTIME140.dll`) and USER32 or GDI32 (windows, key polling);
-- the SEH unwinder (`RtlUnwindEx`, `RtlVirtualUnwind`, `RaiseException`, `__C_specific_handler`): C++ exceptions, or
-  a static libc++ that links it even if the mod never throws (`objdump -p <mod>.dll` lists the imports);
+- an import of the MSVC exception handlers (`__C_specific_handler`, `__CxxFrameHandler*`) or of any C++ runtime DLL
+  (`libstdc++-6.dll`, `libc++.dll`, `MSVCP140.dll`): link the runtime statically (below);
 - delay-load imports, or managed (CLR) code.
+
+C++ works when the runtime is linked into the DLL: mingw-w64 g++ with `-static -static-libgcc -static-libstdc++`, or
+llvm-mingw with `-static` (libc++ and libunwind), both tested. Exceptions thrown and caught inside the DLL work
+(`throw`, rethrow, `catch (...)`, destructors on the way, `std::runtime_error`'s text), and so do `std::thread` with
+`thread_local` data (its destructors run at the thread's end; the DLL's `DllMain` gets `DLL_THREAD_ATTACH` and
+`DLL_THREAD_DETACH` when the DLL has thread-local data), `<cmath>` and `std::wstring`. An exception that would leave
+the DLL's own code (uncaught, or thrown through a callback such as `qsort`'s comparator into HSML) cannot pass into
+HSML or the game: hsml.log gets one line, `unhandled C++/SEH exception 0x<code> raised at <dll>+0x<offset>; on Linux
+it cannot pass into HSML or the game (<reason>)`, and the game ends. Smaller limits: `longjmp` runs no unwind handlers
+or destructors on the frames it leaves; `FreeLibrary` does not unload; `FormatMessageA` knows only
+`FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS` (and `ALLOCATE_BUFFER`); `_read` fails with `EBADF`; the
+exception dispatcher keeps 72 dispatch records at once; a DLL's TLS is live before `HsmlInit` runs (as on Windows), and
+after a refused `HsmlInit` its thread-local blocks stay until exit; a stack unwind at process exit stays as in the
+exit path (one `Behaviour 3` line).
+
+Still not supported: USER32, GDI32 and SHELL32 (windows, key polling, the clipboard, `ShellExecuteW`), menu pages, DLLs
+built against the MSVC runtime.
 
 A DLL that loads works within these limits: `Hook` detours of up to 12 integer or pointer arguments (a call of the trampoline passes on 8) and `HostSym`
 functions of up to 8, no float arguments or results (they would be miscalled); writes only in its own mod folder

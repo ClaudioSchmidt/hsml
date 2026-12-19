@@ -406,12 +406,17 @@ __attribute__((visibility("hidden"))) void hsml_RtlCaptureContext();
 __attribute__((visibility("hidden"))) void hsml_RtlRestoreContext();
 __attribute__((visibility("hidden"))) void hsml_RaiseException();
 __attribute__((visibility("hidden"))) void hsml_RtlUnwindEx();
+__attribute__((visibility("hidden"))) void hsml_setjmp();
+__attribute__((visibility("hidden"))) void hsml_longjmp();
 __attribute__((visibility("hidden"))) [[noreturn]] void hsml_restore_ctx(const Ctx* c);
 // Calls the Windows-ABI handler fn(rec, est, ctx, dc) and, right before the call, writes the call's rsp and return address
 // to f->slot and f->loc. Returns eax.
 __attribute__((visibility("hidden"))) uint32_t hsml_call_handler(const void* fn, void* rec, uint64_t est, void* ctx, void* dc, Fill* f);
 __attribute__((visibility("hidden"), used)) [[noreturn]] void hsml_restore_c(const Ctx* c);
-__attribute__((visibility("hidden"), used)) [[noreturn]] void hsml_raise_c(const Ctx* ctx, uint64_t code, uint64_t flags, uint64_t nargs, const uint64_t* args);
+__attribute__((visibility("hidden"), used)) void hsml_longjmp_prune(uint64_t sp);
+__attribute__((visibility("hidden"), used)) void hsml_longjmp_prune(uint64_t sp) { prune(sp); }   // the dispatches whose handlers ran below the target's stack are over
+
+void hsml_raise_c(const Ctx* ctx, uint64_t code, uint64_t flags, uint64_t nargs, const uint64_t* args);
 __attribute__((visibility("hidden"), used)) [[noreturn]] void hsml_unwind_c(const Ctx* ctx, uint64_t target, uint64_t ip, Exc* rec, uint64_t ret);
 }
 
@@ -474,6 +479,14 @@ void* unwind_raw(const char* n) {
     if (!strcmp(n, "RtlRestoreContext")) return reinterpret_cast<void*>(&hsml_RtlRestoreContext);
     if (!strcmp(n, "RaiseException")) return reinterpret_cast<void*>(&hsml_RaiseException);
     if (!strcmp(n, "RtlUnwindEx")) return reinterpret_cast<void*>(&hsml_RtlUnwindEx);
+    return nullptr;
+}
+
+// setjmp/longjmp as the mingw runtime imports them from the CRT (std::thread's start and exit use them). Raw entries: they must
+// keep and restore rsi, rdi and xmm6-15 exactly, which a thunk to the System V ABI does not.
+void* setjmp_raw(const char* n) {
+    if (!strcmp(n, "__intrinsic_setjmpex")) return reinterpret_cast<void*>(&hsml_setjmp);
+    if (!strcmp(n, "longjmp")) return reinterpret_cast<void*>(&hsml_longjmp);
     return nullptr;
 }
 
@@ -798,6 +811,88 @@ hsml_RtlRestoreContext:
   call hsml_restore_c
   ud2
 .size hsml_RtlRestoreContext, .-hsml_RtlRestoreContext
+
+// _JUMP_BUFFER: Frame 0, Rbx 8, Rsp 0x10, Rbp 0x18, Rsi 0x20, Rdi 0x28, R12-R15 0x30-0x48, Rip 0x50, MxCsr 0x58, FpCsr 0x5c,
+// Xmm6-15 0x60-0xf0. Returns 0. The frame argument (rdx) is kept but no unwind handlers run on a longjmp (documented).
+.globl hsml_setjmp
+.hidden hsml_setjmp
+.type hsml_setjmp,@function
+hsml_setjmp:
+  mov [rcx], rdx
+  mov [rcx+0x8], rbx
+  lea rax, [rsp+8]
+  mov [rcx+0x10], rax
+  mov [rcx+0x18], rbp
+  mov [rcx+0x20], rsi
+  mov [rcx+0x28], rdi
+  mov [rcx+0x30], r12
+  mov [rcx+0x38], r13
+  mov [rcx+0x40], r14
+  mov [rcx+0x48], r15
+  mov rax, [rsp]
+  mov [rcx+0x50], rax
+  stmxcsr [rcx+0x58]
+  fnstcw [rcx+0x5c]
+  movups [rcx+0x60], xmm6
+  movups [rcx+0x70], xmm7
+  movups [rcx+0x80], xmm8
+  movups [rcx+0x90], xmm9
+  movups [rcx+0xa0], xmm10
+  movups [rcx+0xb0], xmm11
+  movups [rcx+0xc0], xmm12
+  movups [rcx+0xd0], xmm13
+  movups [rcx+0xe0], xmm14
+  movups [rcx+0xf0], xmm15
+  xor eax, eax
+  ret
+.size hsml_setjmp, .-hsml_setjmp
+
+.globl hsml_longjmp
+.hidden hsml_longjmp
+.type hsml_longjmp,@function
+hsml_longjmp:
+  mov r12, rcx
+  mov r13d, edx
+  test r13d, r13d
+  jnz 1f
+  mov r13d, 1
+1:
+  mov rdi, [r12+0x10]
+  sub rsp, 8
+  cld
+  call hsml_longjmp_prune
+  mov rax, r12
+  mov ecx, [rax+0x58]
+  and ecx, [rip+hsml_mxcsr_mask]
+  mov [rsp-8], ecx
+  ldmxcsr [rsp-8]
+  fldcw [rax+0x5c]
+  movups xmm6, [rax+0x60]
+  movups xmm7, [rax+0x70]
+  movups xmm8, [rax+0x80]
+  movups xmm9, [rax+0x90]
+  movups xmm10, [rax+0xa0]
+  movups xmm11, [rax+0xb0]
+  movups xmm12, [rax+0xc0]
+  movups xmm13, [rax+0xd0]
+  movups xmm14, [rax+0xe0]
+  movups xmm15, [rax+0xf0]
+  mov rbx, [rax+0x8]
+  mov rbp, [rax+0x18]
+  mov rsi, [rax+0x20]
+  mov rdi, [rax+0x28]
+  mov r12, [rax+0x30]
+  mov r14, [rax+0x40]
+  mov r15, [rax+0x48]
+  mov r10, [rax+0x10]
+  mov r11, [rax+0x50]
+  mov edx, r13d
+  mov r13, [rax+0x38]
+  mov eax, edx
+  mov rsp, r10
+  push r11
+  ret
+.size hsml_longjmp, .-hsml_longjmp
 
 .globl hsml_call_handler
 .hidden hsml_call_handler

@@ -25,6 +25,9 @@ constexpr unsigned kTlsMaxCallbacks = 16;
 int tls_register(const uint8_t* tmpl, size_t tmplSize, size_t zeroFill, size_t align,
                  const std::vector<uint64_t>& callbacks, uint64_t imageBase, std::string& err);
 
+// Gives the slot the image's entry point (DllMain): it gets DLL_THREAD_ATTACH / DLL_THREAD_DETACH after the TLS callbacks.
+void tls_set_entry(int slot, uint64_t entry);
+
 // Runs the slot's DLL_PROCESS_ATTACH callbacks on this thread (which gets its block first). The slot stays inactive, so
 // no other thread runs DLL code for it yet.
 void tls_process_attach(int slot);

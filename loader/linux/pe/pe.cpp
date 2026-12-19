@@ -297,6 +297,7 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
         if (tls.slot < 0) { fail(log, logCap, reason, reasonCap, err); return nullptr; }
         uint32_t index = static_cast<uint32_t>(tls.slot);
         memcpy(img.base + img.tls.indexRva, &index, sizeof index);
+        if (img.entry) tls_set_entry(tls.slot, reinterpret_cast<uint64_t>(img.base + img.entry));
     }
     m.base = reinterpret_cast<uint64_t>(img.base); m.size = img.size;
     m.expDir = img.dirRva[0]; m.expSize = img.dirSize[0];   // (the export directory is entry 0)

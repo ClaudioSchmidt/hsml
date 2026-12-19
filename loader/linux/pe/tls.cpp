@@ -19,6 +19,7 @@ struct Slot {
     size_t zeroFill = 0, align = 16;
     std::vector<uint64_t> callbacks;
     uint64_t imageBase = 0;
+    uint64_t entry = 0;   // the DLL's entry point (DllMain), 0 without one: called after the callbacks for thread attach and detach
     unsigned attachedOthers = 0;   // threads that got DLL_THREAD_ATTACH from a sync (not the loading thread, which gets PROCESS_ATTACH)
 };
 
@@ -89,6 +90,12 @@ int tls_register(const uint8_t* tmpl, size_t tmplSize, size_t zeroFill, size_t a
     return -1;
 }
 
+void tls_set_entry(int slot, uint64_t entry) {
+    if (slot < 0 || slot >= static_cast<int>(kTlsMaxSlots)) return;
+    std::lock_guard<std::mutex> g(g_mu);
+    if (g_slots[slot].used) g_slots[slot].entry = entry;
+}
+
 void tls_process_attach(int slot) {
     if (slot < 0 || slot >= static_cast<int>(kTlsMaxSlots)) return;
     teb_ensure();   // this thread's block for the slot (DllMain and the callbacks read it)
@@ -145,7 +152,7 @@ void tls_sync_thread(uint8_t* arr) {
     t_tls.syncing = true;   // (the callbacks below enter win_call, which comes back here through teb_ensure)
     for (;;) {
         uint64_t gen = g_gen.load(std::memory_order_acquire);
-        struct Call { uint64_t cb, base; };
+        struct Call { uint64_t cb, base; bool main; };
         std::vector<Call> calls;
         {
             std::lock_guard<std::mutex> g(g_mu);
@@ -163,7 +170,8 @@ void tls_sync_thread(uint8_t* arr) {
                 if (s.used && s.active && !t_tls.attached[i] && t_tls.block[i]) {
                     t_tls.attached[i] = true;
                     s.attachedOthers++;
-                    for (uint64_t cb : s.callbacks) calls.push_back({cb, s.imageBase});
+                    for (uint64_t cb : s.callbacks) calls.push_back({cb, s.imageBase, false});
+                    if (s.entry) calls.push_back({s.entry, s.imageBase, true});   // DllMain(DLL_THREAD_ATTACH) after the TLS callbacks, as Windows does
                 }
             }
         }
@@ -177,7 +185,7 @@ void tls_sync_thread(uint8_t* arr) {
 
 void tls_thread_detach() {
     if (t_dead || t_tls.syncing) return;
-    struct Call { uint64_t cb, base; };
+    struct Call { uint64_t cb, base; bool main; };
     std::vector<Call> calls;
     {
         std::lock_guard<std::mutex> g(g_mu);
@@ -186,7 +194,8 @@ void tls_thread_detach() {
             // only a DLL this thread was attached to (it got its DLL_THREAD_ATTACH or DLL_PROCESS_ATTACH) is detached from it
             if (!s.used || !s.active || t_tls.serial[i] != s.serial || !t_tls.attached[i] || !t_tls.block[i]) continue;
             t_tls.attached[i] = false;
-            for (uint64_t cb : s.callbacks) calls.push_back({cb, s.imageBase});
+            for (uint64_t cb : s.callbacks) calls.push_back({cb, s.imageBase, false});
+            if (s.entry) calls.push_back({s.entry, s.imageBase, true});   // DllMain(DLL_THREAD_DETACH) after the TLS callbacks
         }
     }
     for (auto& c : calls) win_callv(reinterpret_cast<const void*>(c.cb), c.base, 3ull, 0ull);

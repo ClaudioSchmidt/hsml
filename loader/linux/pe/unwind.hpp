@@ -23,6 +23,7 @@ bool unwind_lookup(uint64_t pc, uint64_t* imageBase, uint64_t* rf);
 // The raw Win64 entry of RtlCaptureContext, RtlRestoreContext, RaiseException or RtlUnwindEx (used directly as the
 // import address: they must see the caller's own frame), nullptr for any other name.
 void* unwind_raw(const char* name);
+void* setjmp_raw(const char* name);
 
 // Win64-called through make_win_thunk.
 uint64_t sh_rtl_virtual_unwind(uint64_t handlerType, uint64_t imageBase, uint64_t controlPc, uint64_t functionEntry,

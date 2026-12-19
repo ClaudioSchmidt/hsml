@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/random.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -426,6 +427,109 @@ u32 sh_wcstoul(const u16* s, u16** e, int b) { return wide_num(s, e, [&](const c
 unsigned long long sh_wcstoull(const u16* s, u16** e, int b) { return wide_num(s, e, [&](const char* x, char** y) { return strtoull(x, y, b); }); }
 double sh_wcstod(const u16* s, u16** e) { return wide_num(s, e, [&](const char* x, char** y) { return strtod(x, y); }); }
 
+// strerror_s(buf, size, errnum): the UCRT text of errnum (the same table as strerror) copied into buf. A null buf or a zero size is
+// EINVAL (22); a text that does not fit is ERANGE (34) with buf[0] = 0. Returns the errno value (0 on success), and also sets errno.
+int sh_strerror_s(char* buf, u64 size, int e) {
+  if (!buf || size == 0) { errno = EINVAL; return EINVAL; }
+  const char* t = sh_strerror(e);
+  size_t n = strlen(t);
+  if (n + 1 > size) { buf[0] = 0; errno = ERANGE; return ERANGE; }
+  memcpy(buf, t, n + 1);
+  return 0;
+}
+// __sys_nerr(): a pointer to the count of the UCRT's error texts (43).
+int* sh_sys_nerr() { static int n = 43; return &n; }
+
+// wcstombs(dst, src, n): UTF-16 to UTF-8 (the CP_ACP here). A null dst gives the length the text needs. A lone surrogate is -1 with
+// EILSEQ. A text that does not fit stops at the last whole character that does, with no NUL (as the C function does); the result is
+// the number of bytes written, and a NUL is written (not counted) when there is room.
+u64 sh_wcstombs(char* dst, const u16* src, u64 n) {
+  if (!src) { errno = EINVAL; return (u64)-1; }
+  try {
+    size_t len = 0; while (len < (1u << 28) && src[len]) len++;
+    bool lone = false; std::string o = to8(src, len, &lone);
+    if (lone) { errno = kWinEilseq; return (u64)-1; }
+    if (!dst) return o.size();
+    u64 w = 0;
+    for (size_t i = 0; i < o.size();) {
+      size_t k = 1; while (i + k < o.size() && ((uint8_t)o[i + k] & 0xC0) == 0x80) k++;
+      if (w + k > n) return w;
+      memcpy(dst + w, o.data() + i, k); w += k; i += k;
+    }
+    if (w < n) dst[w] = 0;
+    return w;
+  } catch (...) { errno = ENOMEM; return (u64)-1; }
+}
+float sh_wcstof(const u16* s, u16** e) { return wide_num(s, e, [&](const char* x, char** y) { return strtof(x, y); }); }
+
+// rand_s(unsigned* p): a random value from the system's source. A null p is EINVAL (22), which is also set in errno and returned.
+int sh_rand_s(u32* p) {
+  if (!p) { errno = EINVAL; return EINVAL; }
+  u32 v = 0; size_t got = 0;
+  while (got < sizeof v) {
+    ssize_t r = getrandom(reinterpret_cast<char*>(&v) + got, sizeof v - got, 0);
+    if (r < 0) { if (errno == EINTR) continue; errno = EIO; return EIO; }
+    got += (size_t)r;
+  }
+  *p = v;
+  return 0;
+}
+// _read(fd, buf, n): no descriptor of a mod's own exists (fopen gives FILE*, CreateFile gives handles), so every fd is an invalid
+// one: -1 with errno EBADF (9), as the CRT answers a descriptor it never opened. A negative count is EINVAL.
+int sh_read(int, void*, u32) {
+  NoteToLog("_read: refused (a mod has no file descriptors; use fopen or CreateFile)");
+  errno = EBADF;
+  return -1;
+}
+
+// ---- FormatMessageA / LocalFree ---------------------------------------------------------------------------------------------
+// Supported: FORMAT_MESSAGE_FROM_SYSTEM (0x1000) with the English texts of the system errors HSML itself reports (below),
+// FORMAT_MESSAGE_IGNORE_INSERTS (0x200, there are no inserts in those texts) and FORMAT_MESSAGE_ALLOCATE_BUFFER (0x100; buf is then
+// a char** and the block is freed by LocalFree). A line-width in bits 0-7, FROM_STRING, FROM_HMODULE and FROM_SYSTEM
+// without IGNORE_INSERTS and an argument list are not supported: ERROR_CALL_NOT_IMPLEMENTED (120), with a log line. The language is 0, or
+// US English (0x409) or neutral (0x400/0x09); another one is ERROR_RESOURCE_LANG_NOT_FOUND (1815). An id without a text is
+// ERROR_MR_MID_NOT_FOUND (317). A buffer that is too small is ERROR_INSUFFICIENT_BUFFER (122) and 0. The result is the number of
+// characters without the terminating NUL; every text ends with "\r\n", as Windows' do.
+struct WinMsg { u32 id; const char* text; };
+const WinMsg kWinMsg[] = {
+  {0, "The operation completed successfully."}, {2, "The system cannot find the file specified."},
+  {3, "The system cannot find the path specified."}, {5, "Access is denied."}, {6, "The handle is invalid."},
+  {8, "Not enough memory resources are available to process this command."}, {87, "The parameter is incorrect."},
+  {122, "The data area passed to a system call is too small."},
+  {123, "The filename, directory name, or volume label syntax is incorrect."}, {126, "The specified module could not be found."},
+  {127, "The specified procedure could not be found."}, {183, "Cannot create a file when that file already exists."},
+  {299, "Only part of a ReadProcessMemory or WriteProcessMemory request was completed."}, {487, "Attempt to access invalid address."},
+  {998, "Invalid access to memory location."}, {1460, "This operation returned because the timeout period expired."},
+};
+u32 sh_format_message_a(u32 flags, const void*, u32 id, u32 lang, char* buf, u32 size, const void*) {
+  if ((flags & 0xFF) || !(flags & 0x1000) || !(flags & 0x200) || (flags & 0x800) || (flags & 0x400)) {
+    NoteToLog("FormatMessageA: refused (only FROM_SYSTEM with IGNORE_INSERTS, optionally ALLOCATE_BUFFER, is supported)");
+    err(120); return 0;
+  }
+  if (lang != 0 && lang != 0x409 && lang != 0x400 && lang != 0x09) { err(1815); return 0; }
+  const char* t = nullptr;
+  for (const WinMsg& m : kWinMsg) if (m.id == id) t = m.text;
+  if (!t) { err(317); return 0; }
+  std::string o = std::string(t) + "\r\n";
+  if (flags & 0x100) {
+    if (!buf) { err(ERR_INVALID_PARAMETER); return 0; }
+    char* p = static_cast<char*>(sh_global_alloc(0, o.size() + 1));
+    if (!p) return 0;
+    memcpy(p, o.c_str(), o.size() + 1);
+    memcpy(buf, &p, sizeof p);
+    return (u32)o.size();
+  }
+  if (!buf || size < o.size() + 1) { err(ERR_INSUFFICIENT_BUFFER); return 0; }
+  memcpy(buf, o.c_str(), o.size() + 1);
+  return (u32)o.size();
+}
+// LocalFree(h): NULL is NULL with no error; a block FormatMessageA (or GlobalAlloc) gave is freed (NULL); anything else is returned
+// unchanged with ERROR_INVALID_HANDLE.
+void* sh_local_free(void* p) {
+  if (!p) return nullptr;
+  return sh_global_free(p);
+}
+
 // ---- _assert -------------------------------------------------------------------------------------------------------------
 // Logs the failed expression, then ends the process the way an unhandled exception does (SIGSEGV, status 139).
 [[noreturn]] void sh_assert(const char* msg, const char* file, u32 line) {
@@ -530,6 +634,12 @@ RtEntry g_rt[] = {
   RF(CRT, "sinf", F1(sinf)), RF(CRT, "cosf", F1(cosf)), RF(CRT, "acosf", F1(acosf)), RF(CRT, "atan2f", F2(atan2f)),
   RF(CRT, "ceilf", F1(ceilf)), RF(CRT, "fmodf", F2(fmodf)), RF(CRT, "logf", F1(logf)), RF(CRT, "powf", F2(powf)),
   RF(CRT, "sqrtf", F1(sqrtf)), RF(CRT, "log", D1(log)), RF(CRT, "pow", D2(pow)),
+  RF(CRT, "sin", D1(sin)), RF(CRT, "cos", D1(cos)), RF(CRT, "tan", D1(tan)), RF(CRT, "exp", D1(exp)), RF(CRT, "sqrt", D1(sqrt)),
+  RF(CRT, "cbrt", D1(cbrt)), RF(CRT, "ceil", D1(ceil)), RF(CRT, "floor", D1(floor)), RF(CRT, "atan2", D2(atan2)),
+  RF(CRT, "fmod", D2(fmod)), RF(CRT, "hypot", D2(hypot)),
+  R(CRT, "strerror_s", &sh_strerror_s), R(CRT, "__sys_nerr", &sh_sys_nerr), R(CRT, "wcstombs", &sh_wcstombs),
+  R(CRT, "wcstof", &sh_wcstof), R(CRT, "rand_s", &sh_rand_s), R(CRT, "_read", &sh_read),
+  R(K32, "FormatMessageA", &sh_format_message_a), R(K32, "LocalFree", &sh_local_free),
 };
 
 }  // namespace

@@ -917,6 +917,66 @@ DIR
         else
             echo "not run   real-runtime DLLs with llvm-mingw libunwind (HSML_LLVM_MINGW unset)"
         fi
+        # real C++ mods (cxxdll.cpp): the whole C++ runtime in the DLL, once per toolchain (g = mingw g++, l = llvm-mingw)
+        cxxreal() {   # cxxreal <g|l> <toolchain name>
+            t=$1; n=$2
+            seh cxx$t.dll
+            [ $rc -eq 0 ] && ok "$n: the real C++ DLL loads and the process lives" || no "$n: exit status $rc"
+            has "[cxx] start: runtime up" "$n: the C++ runtime started (static constructors, DllMain, HsmlInit)"
+            has "[cxx] throw: caught 5, destructors 321" "$n: a throw three frames up is caught, the destructors in between ran innermost first"
+            has "[cxx] rethrow: outer caught 6 after inner stage 1" "$n: a rethrow reaches the outer handler"
+            has "[cxx] catch-all: caught an int" "$n: catch (...) takes an int"
+            has "[cxx] catch-all: caught a string" "$n: catch (...) takes a std::string"
+            has "[cxx] what: the runtime_error text" "$n: std::runtime_error keeps its what() text"
+            has "[cxx] what: out_of_range from vector::at" "$n: std::out_of_range from vector::at"
+            has "[cxx] what: logic" "$n: the handler for the base class takes a std::logic_error, the unrelated one does not"
+            hasnt "[cxx] what: wrong handler" "$n: no handler of an unrelated class ran"
+            has "[cxx] new: bad_alloc caught" "$n: operator new throws std::bad_alloc"
+            has "[cxx] thread: thread saw 5/main, main keeps 100/main-changed, tls destructors 1" "$n: std::thread: a thread_local starts fresh in each thread, the thread's destructors ran at join"
+            has "[cxx] thread: four threads summed" "$n: four joined threads"
+            has "[cxx] thread: exception caught inside a thread: 1" "$n: an exception thrown and caught inside a std::thread"
+            want="$(./bin/cxxmath)"
+            has "[cxx] math: $want" "$n: <cmath> results are the bit patterns glibc's libm gives"
+            has "[cxx] wstring: length 8, after append 9, find 6, compare 1" "$n: std::wstring length, find and compare (UTF-16 code units)"
+            has "[cxx] wstring: wcstombs 3 abc" "$n: wcstombs"
+            has "[cxx] wstring: swprintf 5 5" "$n: swprintf"
+            has "[cxx] end: done" "$n: every case ran"
+            hasnt "unhandled C++/SEH exception" "$n: no Behaviour 3 line"
+            hasnt "is not supported" "$n: no import was refused"
+            # the same DLLs for the cases that must end the process (Behaviour 3)
+            seh cxx${t}UNCAUGHT.dll
+            [ $rc -eq 139 ] && ok "$n: an uncaught throw ends the process with SIGSEGV's status" || no "$n: uncaught throw: exit status $rc, not 139"
+            count "unhandled C++/SEH exception 0x20474343 raised at sh.dll+0x" 1 "$n: an uncaught throw: one Behaviour 3 line (the GCC-style C++ exception code both toolchains raise)"
+            has "on Linux it cannot pass into HSML or the game (no handler accepted it: the call chain leaves the DLL images)" "$n: an uncaught throw: the reason"
+            hasnt "[cxx] end: done" "$n: an uncaught throw: HsmlInit did not go on"
+            seh cxx${t}QSORT.dll
+            [ $rc -eq 139 ] && ok "$n: a throw out of a qsort comparator ends the process with SIGSEGV's status" || no "$n: qsort throw: exit status $rc, not 139"
+            count "unhandled C++/SEH exception 0x20474343 raised at sh.dll+0x" 1 "$n: a qsort comparator throw: one Behaviour 3 line"
+            hasnt "[cxx] qsort: returned" "$n: a qsort comparator throw: qsort did not return"
+        }
+        if [ -f dll/cxxg.dll ]; then
+            cxxreal g "mingw g++ (libstdc++)"
+            # the thread cases again and again: a race in the thread start, the TLS blocks or the join shows up as a failure or a hang
+            bad=0; i=0
+            while [ $i -lt 20 ]; do
+                i=$((i + 1)); seh cxxg.dll
+                [ $rc -eq 0 ] && grep -qF "[cxx] thread: exception caught inside a thread: 1" hsml.log && grep -qF "[cxx] end: done" hsml.log || bad=$((bad + 1))
+            done
+            [ $bad -eq 0 ] && ok "mingw g++: the std::thread cases, 20 runs: all ended well" || no "mingw g++: the std::thread cases, 20 runs: $bad failed"
+        fi
+        if [ -f dll/cxxl.dll ]; then
+            cxxreal l "llvm-mingw (libc++)"
+            bad=0; i=0
+            while [ $i -lt 20 ]; do
+                i=$((i + 1)); seh cxxl.dll
+                [ $rc -eq 0 ] && grep -qF "[cxx] thread: exception caught inside a thread: 1" hsml.log && grep -qF "[cxx] end: done" hsml.log || bad=$((bad + 1))
+            done
+            [ $bad -eq 0 ] && ok "llvm-mingw: the std::thread cases, 20 runs: all ended well" || no "llvm-mingw: the std::thread cases, 20 runs: $bad failed"
+        elif [ -n "${HSML_LLVM_MINGW:-}" ]; then
+            echo "not run   real C++ DLLs with llvm-mingw libc++ (no x86_64-w64-mingw32-clang++ in HSML_LLVM_MINGW/bin)"
+        else
+            echo "not run   real C++ DLLs with llvm-mingw libc++ (HSML_LLVM_MINGW unset)"
+        fi
         rm -rf mods marker-*
     else
         echo "not run   exception dispatch (mingw g++ missing, so no seh DLLs)"

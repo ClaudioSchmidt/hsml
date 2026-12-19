@@ -219,33 +219,54 @@ u64 sh_vfwprintf(u64, FILE* stream, const uint16_t* fmt, u64, const char* va) {
   return sh_stream_write(stream, s.data(), s.size(), caller) ? (u64)units : (u64)-1;
 }
 
-u64 sh_vsprintf(u64 options, char* buf, u64 count, const char* fmt, u64, const char* va) {
-  if (!fmt) return (u64)-1;
-  std::string s;
-  try { s = format_win(fmt, va); } catch (...) { return (u64)-1; }
+// The bounded write of the sprintf family, in units of C (char or UTF-16): the options a CRT header passes are bit 0 =
+// _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION (what _vsnprintf passes), bit 1 = _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR
+// (vsnprintf). Behaviour as documented for _vsnprintf / vsnprintf (Microsoft Learn, "vsnprintf, _vsnprintf ...": "Behavior summary") and as
+// Wine's ucrtbase tests pin it for all three modes (legacy bit first, as Wine's implementation tests it).
+template <class C>
+static u64 sprintf_out(u64 options, C* buf, u64 count, const std::basic_string<C>& s) {
   if (count == (u64)-1) {  // unbounded _vsprintf
     if (!buf) return (u64)-1;
-    memcpy(buf, s.c_str(), s.size() + 1);
+    memcpy(buf, s.c_str(), (s.size() + 1) * sizeof(C));
     return s.size();
   }
-  // The options a CRT header passes: bit 0 = _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION (what _vsnprintf
-  // passes), bit 1 = _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR (vsnprintf). Behaviour as documented for
-  // _vsnprintf / vsnprintf (Microsoft Learn, "vsnprintf, _vsnprintf ...": "Behavior summary") and as Wine's
-  // ucrtbase tests pin it for all three modes (legacy bit first, as Wine's implementation tests it).
   bool legacy = options & 1, standard = options & 2;
   if (!buf) return count == 0 ? s.size() : (u64)-1;  // no buffer and count 0: the length needed, in every mode
   if (count == 0) return standard && !legacy ? s.size() : (legacy && s.empty() ? 0 : (u64)-1);
   if (s.size() < count) {
-    memcpy(buf, s.c_str(), s.size() + 1);
+    memcpy(buf, s.c_str(), (s.size() + 1) * sizeof(C));
     return s.size();
   }
   if (legacy) {  // _vsnprintf: count characters and no NUL (also when it fits exactly: the result is count); -1 when cut
-    memcpy(buf, s.data(), count);
+    memcpy(buf, s.data(), count * sizeof(C));
     return s.size() == count ? count : (u64)-1;
   }
-  memcpy(buf, s.data(), count - 1);
+  memcpy(buf, s.data(), (count - 1) * sizeof(C));
   buf[count - 1] = 0;
   return standard ? s.size() : (u64)-2;  // neither bit: always terminated, and -2 when cut (the _vsprintf_s family's truncation)
+}
+
+u64 sh_vsprintf(u64 options, char* buf, u64 count, const char* fmt, u64, const char* va) {
+  if (!fmt) return (u64)-1;
+  std::string s;
+  try { s = format_win(fmt, va); } catch (...) { return (u64)-1; }
+  return sprintf_out<char>(options, buf, count, s);
+}
+
+// __stdio_common_vswprintf: the same, with a UTF-16 format and buffer; counts are in UTF-16 units. A format with a lone surrogate
+// gets U+FFFD (as in __stdio_common_vfwprintf).
+u64 sh_vswprintf(u64 options, uint16_t* buf, u64 count, const uint16_t* fmt, u64, const char* va) {
+  if (!fmt) return (u64)-1;
+  size_t n = 0;
+  while (n <= kMaxWideArg && fmt[n]) n++;
+  if (n > kMaxWideArg) return (u64)-1;
+  std::u16string w;
+  try {
+    std::string f8 = utf16_to_utf8(fmt, n);
+    std::string o = format_win(f8.c_str(), va, true);
+    w = utf8_to_utf16(o.data(), o.size());
+  } catch (...) { return (u64)-1; }
+  return sprintf_out<char16_t>(options, reinterpret_cast<char16_t*>(buf), count, w);
 }
 
 FILE* sh_iob_func(u32 n) { return n == 0 ? stdin : n == 1 ? stdout : n == 2 ? stderr : nullptr; }
@@ -802,6 +823,42 @@ u64 sh_get_module_handle_a(const char* name) {
   try { return module_handle(std::string(name, strnlen(name, 4097))); } catch (...) { set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
 }
 
+// GetModuleHandleExW(flags, name_or_address, out): flags 4 (FROM_ADDRESS) looks the module up by an address inside its image; else
+// by name, as GetModuleHandleW. HSML keeps no reference counts (a module lives until HSML unloads it), so PIN (1) and
+// UNCHANGED_REFCOUNT (2) are accepted and change nothing. Failure zeroes *out and sets the last error (ERROR_MOD_NOT_FOUND;
+// ERROR_INVALID_PARAMETER for a null out or unknown flag bits).
+u32 sh_get_module_handle_ex_w(u32 flags, const void* what, u64* out) {
+  teb_ensure();
+  if (!out || (flags & ~7u) || ((flags & 1) && (flags & 2))) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+  *out = 0;
+  if (flags & 4) {
+    char path[4096]; uint64_t base = 0;
+    if (!ModuleOf(what, path, sizeof path, &base)) { set_last_error(ERR_MOD_NOT_FOUND); return 0; }
+    *out = base;
+    return 1;
+  }
+  u64 h = sh_get_module_handle_w(static_cast<const uint16_t*>(what));
+  if (!h) return 0;
+  *out = h;
+  return 1;
+}
+// FreeLibrary(h): TRUE for a module HSML knows (a loaded DLL, or a system handle). HSML owns the lifetimes, so nothing is
+// unloaded (as with a pinned module); anything else is FALSE with ERROR_INVALID_HANDLE.
+u32 sh_free_library(u64 h) {
+  teb_ensure();
+  for (int fam = 0; fam < 3; fam++) if (h == (u64)&g_sysHandle[fam]) return 1;
+  if (h != fake_main_image() && ModuleLoaded(h)) return 1;
+  set_last_error(ERR_INVALID_HANDLE);
+  return 0;
+}
+// GetActiveProcessorCount(group): group 0 or ALL_PROCESSOR_GROUPS (0xFFFF) is the number of online processors; another group has
+// none (0, ERROR_INVALID_PARAMETER).
+u32 sh_get_active_processor_count(uint16_t group) {
+  if (group != 0 && group != 0xFFFF) { set_last_error(ERR_INVALID_PARAMETER); return 0; }
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return n < 1 ? 1 : (u32)n;
+}
+
 struct Entry;
 const void* find_system_fn(int fam, const char* name);
 // GetProcAddress: a loaded DLL's export table, or the shim of a system DLL handle. An ordinal (a value below 64 KiB), the main
@@ -1045,6 +1102,7 @@ Entry g_table[] = {
     E(CRT, "_ftelli64", &sh_ftelli64),
     E(CRT, "fclose", &sh_fclose),
     E(CRT, "fread", &sh_fread),
+    E(CRT, "fwrite", &sh_fwrite),
     E(CRT, "fgets", &sh_fgets),
     E(CRT, "strlen", static_cast<size_t (*)(const char*)>(&strlen)),
     E(CRT, "_stricmp", &sh_stricmp),
@@ -1054,6 +1112,7 @@ Entry g_table[] = {
     E(CRT, "__acrt_iob_func", &sh_iob_func),
     E(CRT, "__stdio_common_vfprintf", &sh_vfprintf),
     E(CRT, "__stdio_common_vsprintf", &sh_vsprintf),
+    E(CRT, "__stdio_common_vswprintf", &sh_vswprintf),
     E(K32, "InitializeSRWLock", &sh_srw_init),
     E(K32, "AcquireSRWLockExclusive", &sh_srw_acq_x),
     E(K32, "ReleaseSRWLockExclusive", &sh_srw_rel_x),
@@ -1099,6 +1158,9 @@ Entry g_table[] = {
     E(K32, "FlushInstructionCache", &sh_flush_icache),
     E(K32, "GetModuleHandleW", &sh_get_module_handle_w),
     E(K32, "GetModuleHandleA", &sh_get_module_handle_a),
+    E(K32, "GetModuleHandleExW", &sh_get_module_handle_ex_w),
+    E(K32, "FreeLibrary", &sh_free_library),
+    E(K32, "GetActiveProcessorCount", &sh_get_active_processor_count),
     E(K32, "GetProcAddress", &sh_get_proc_address),
     E(K32, "SleepConditionVariableSRW", &sh_sleep_cv_srw),
     E(K32, "WakeConditionVariable", &sh_wake_cv),
@@ -1165,6 +1227,8 @@ void* Resolve(const Import& imp, bool& bridgeFail) {
   else return nullptr;
   if (cls == K32)   // the four that run on the Windows stack and need their own entry code (unwind.cpp)
     if (void* r = unwind_raw(imp.name.c_str())) return r;
+  if (cls == CRT)   // setjmp and longjmp keep rsi, rdi and xmm6-15 as the caller left them (unwind.cpp)
+    if (void* r = setjmp_raw(imp.name.c_str())) return r;
   return resolve_named(cls, imp.name, bridgeFail);
 }
 

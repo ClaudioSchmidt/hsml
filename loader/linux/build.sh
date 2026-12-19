@@ -272,6 +272,7 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         $W $WF -o $D/refusedll.dll tests/linux/pe/refusedll.cpp $D/libthk32.a
         # (what glibc's libm gives for the same inputs, as bit patterns: check.sh compares the DLL's line with it)
         $CC -O0 -fno-builtin -Wall $COMPAT -o $T/bin/libmbits tests/linux/pe/libmbits.c -lm
+        $CC -O0 -fno-builtin -Wall $COMPAT -o $T/bin/cxxmath tests/linux/pe/cxxmath.c -lm
         # exception dispatch (loader/linux/pe/unwind.cpp): frames written by hand in tests/linux/pe/sehasm.S, chain.S and
         # hostile.S, driven by tests/linux/pe/sehdll.cpp (one scenario per -DS_<NAME>); these have unwind data (-fasynchronous-unwind-tables)
         printf 'LIBRARY KERNEL32.dll\nEXPORTS\nRaiseException\nRtlUnwindEx\nRtlCaptureContext\nRtlRestoreContext\nRtlVirtualUnwind\nRtlLookupFunctionEntry\nRtlPcToFileHeader\nVirtualProtect\n' > $D/sehk32.def
@@ -342,6 +343,15 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
             done
         fi
         $W $WF -DMARK='"marker-cxxthrow"' -DFAKEIMP=_CxxThrowException -o $D/cxxthrow.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakevcr.a
+        # real C++ mods (tests/linux/pe/cxxdll.cpp): the whole runtime linked in statically, DllMain from the C runtime's startup;
+        # cxxg* with mingw g++ (libstdc++, libgcc, winpthreads), cxxl* with llvm-mingw (libc++, libunwind) when HSML_LLVM_MINGW is set
+        for v in "" UNCAUGHT QSORT; do
+            $W -O1 -std=c++17 -Wall -I. -shared -static -static-libgcc -static-libstdc++ ${v:+-DC_$v} -o $D/cxxg$v.dll tests/linux/pe/cxxdll.cpp
+            if [ -n "${HSML_LLVM_MINGW:-}" ] && [ -x "$HSML_LLVM_MINGW/bin/x86_64-w64-mingw32-clang++" ]; then
+                "$HSML_LLVM_MINGW/bin/x86_64-w64-mingw32-clang++" -O1 -std=c++17 -Wall -I. -shared -static -stdlib=libc++ ${v:+-DC_$v} \
+                    -o $D/cxxl$v.dll tests/linux/pe/cxxdll.cpp
+            fi
+        done
     fi
     exec sh tests/linux/pe/check.sh $T "$(pwd)"
     ;;
