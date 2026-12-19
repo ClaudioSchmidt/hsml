@@ -34,7 +34,8 @@ SO="-shared -static-libstdc++ -static-libgcc -Wl,-z,defs -Wl,-z,noexecstack"
 IMGUI="${IMGUI_DIR:-vendor/imgui}"
 # (-mms-bitfields: every translation unit that includes a Dear ImGui header lays its bitfields out the Microsoft way, as
 # mingw g++ and llvm-mingw do, so a DLL page and the menu agree on ImGuiContext and the other structs; the layout-probe
-# target proves it. Not the core or the PE loader: neither includes ImGui)
+# target proves it. Not the core or the PE loader, except loader/linux/pe/pages.cpp: it reads ImGuiContext's PlatformIO
+# (header only, no ImGui function is linked into the core), so it is built with these flags, apart from the glob below)
 IMFLAGS="-mms-bitfields -include sdk/hsml_imconfig.h -I$IMGUI"
 ELF="${HOOKSHOT_ELF:-$HOME/hs/out/bin/hookshot}"
 standin() {   # standin <out>: the stand-in port (tests/linux/standin.c)
@@ -53,9 +54,12 @@ imgui() {   # ImGui for the mods' pages (their pages register only where a menu 
     done
     IMOBJ="$L/obj/imgui.o $L/obj/imgui_draw.o $L/obj/imgui_tables.o $L/obj/imgui_widgets.o $L/obj/imgui_demo.o"
 }
+PEFILES=$(ls loader/linux/pe/*.cpp | grep -v '/pages\.cpp$')   # (pages.cpp has its own flags: IMFLAGS)
 core() {   # core <out> [flags]
     o=$1; shift
-    $CXX $FLAGS "$@" $SO -o "$o" loader/core.cpp loader/linux/pe/*.cpp
+    $CXX $FLAGS $IMFLAGS "$@" -c loader/linux/pe/pages.cpp -o "$o.pages.o"
+    $CXX $FLAGS "$@" $SO -o "$o" loader/core.cpp $PEFILES "$o.pages.o"
+    rm -f "$o.pages.o"
 }
 stage0() {
     $CC -O2 -Wall -Wextra $COMPAT -fPIC -fvisibility=hidden -shared -Wl,-z,defs -Wl,-z,noexecstack -o "$1" loader/linux/preload.c
@@ -198,7 +202,8 @@ ui-test)   # the Linux host's input and layer guard in a stand-in port, no GPU (
 test)
     shift
     [ $# -gt 0 ] || set -- h82c415e0   # the example's hook: Link's update
-    $CXX -O2 -std=c++17 -Wall -Wno-unused-function -Wno-format-truncation $COMPAT -DHS_TEST -o $L/hsmltest loader/core.cpp loader/linux/pe/*.cpp
+    $CXX -O2 -std=c++17 -Wall -Wno-unused-function -Wno-format-truncation $COMPAT $IMFLAGS -DHS_TEST -c loader/linux/pe/pages.cpp -o $L/obj/pages_test.o
+    $CXX -O2 -std=c++17 -Wall -Wno-unused-function -Wno-format-truncation $COMPAT -DHS_TEST -o $L/hsmltest loader/core.cpp $PEFILES $L/obj/pages_test.o
     exec $L/hsmltest "$ELF" "$@"
     ;;
 test-reloc)
@@ -255,6 +260,9 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
     $CXX $FLAGS $SO -o $T/bin/dlclosespy.so tests/linux/pe/dlclosespy.cpp -ldl
     $CXX $FLAGS $SO -Isdk -o $T/bin/startmod.so tests/linux/startmod.cpp   # (a .so mod hooking f_80001000, the chain partner of the DLL)
     $CXX $FLAGS $SO -o $T/bin/menuui.so tests/linux/pe/menuui.cpp         # (a hsml-ui that answers 1 to IsOpen and TakesPad)
+    imgui
+    # (a hsml-ui with a real Dear ImGui context that draws the DLL pages of slice 02: tests/linux/pe/pageui.cpp)
+    $CXX $FLAGS $IMFLAGS -Isdk $SO -o $T/bin/pageui.so tests/linux/pe/pageui.cpp $IMOBJ
     # (the call bridges alone, against Windows x64 code written in assembly there: tests/linux/pe/abitest.cpp)
     $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/abitest tests/linux/pe/abitest.cpp loader/linux/pe/winabi.cpp loader/linux/pe/tls.cpp
     # (the mapper alone, files read at the end of a guard page: no ASan, UBSan or valgrind here; tests/linux/pe/pemap.cpp)
@@ -429,6 +437,24 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
                     -o $D/cxxl$v.dll tests/linux/pe/cxxdll.cpp
             fi
         done
+        # DLL menu pages (tests/linux/pe/pagedll.cpp and pageneg.cpp): the SDK's page helper and the vendored Dear ImGui linked
+        # in statically, as a real mod has them (-DIMGUI_DISABLE_WIN32_FUNCTIONS: no user32/shell32 imports; the clipboard and
+        # the open-in-shell go through the platform pointers the bridge swaps)
+        # (the vendored sources are compiled without -Wall, as imgui() does for the host side; the test's own files with it)
+        pgbuild() {   # pgbuild <compiler> <extra flags> <out prefix>
+            c=$1; x=$2; g=$3
+            PGF="-O1 -std=c++17 -I. -Isdk -I$IMGUI -include sdk/hsml_imconfig.h -DIMGUI_DISABLE_WIN32_FUNCTIONS -mms-bitfields $x"
+            po=""
+            for f in $IMGUI/imgui.cpp $IMGUI/imgui_draw.cpp $IMGUI/imgui_tables.cpp $IMGUI/imgui_widgets.cpp; do
+                $c $PGF -c $f -o $D/pg$g-$(basename $f .cpp).o; po="$po $D/pg$g-$(basename $f .cpp).o"
+            done
+            $c $PGF -Wall -shared -static -o $D/pagedll$g.dll tests/linux/pe/pagedll.cpp sdk/hsml_menu.cpp $po
+            $c $PGF -Wall -shared -static -o $D/pageneg$g.dll tests/linux/pe/pageneg.cpp
+        }
+        pgbuild $W "-static-libgcc -static-libstdc++" g
+        if [ -n "${HSML_LLVM_MINGW:-}" ] && [ -x "$HSML_LLVM_MINGW/bin/x86_64-w64-mingw32-clang++" ]; then
+            pgbuild "$HSML_LLVM_MINGW/bin/x86_64-w64-mingw32-clang++" "-stdlib=libc++" l
+        fi
     fi
     exec sh tests/linux/pe/check.sh $T "$(pwd)"
     ;;

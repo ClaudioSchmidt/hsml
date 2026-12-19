@@ -589,9 +589,9 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
     api->Log("apidll", g_nextScale ? "HookHost(hos_scale): in" : "HookHost(hos_scale): refused");
     api->LogLevel("apidll", HSML_LOG_WARNING, "a warning through LogLevel");
     api->LogLevel("apidll", HSML_LOG_ERROR, "an error through LogLevel");
-    int reg = api->MenuRegister("apidll", reinterpret_cast<const HsmlMenuPage*>(0xdeadbeefull));   // (a garbage pointer: never read)
+    int reg = api->MenuRegister("apidll", nullptr);   // (a NULL page: refused, never forwarded)
     api->MenuOpenPage("apidll");
-    o = put(b, "MenuRegister(garbage) = "); o = putn(o, static_cast<unsigned>(reg), 10);
+    o = put(b, "MenuRegister(null) = "); o = putn(o, static_cast<unsigned>(reg), 10);
     o = put(o, ", MenuIsOpen = "); o = putn(o, static_cast<unsigned>(api->MenuIsOpen()), 10);
     o = put(o, ", MenuTakesPad = "); o = putn(o, static_cast<unsigned>(api->MenuTakesPad()), 10);
     *o = 0; api->Log("apidll", b);

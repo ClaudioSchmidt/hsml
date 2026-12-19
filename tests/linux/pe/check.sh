@@ -234,14 +234,14 @@ else
     said "hos_sum8 returned 1204 " "HookHost: the host's own call of hos_sum8 went through the detour (204 + 1000)"
     has "warning [apidll] a warning through LogLevel" "LogLevel: the warning level"
     has "error   [apidll] an error through LogLevel" "LogLevel: the error level"
-    has "[apidll] MenuRegister(garbage) = 1, MenuIsOpen = 0, MenuTakesPad = 0" "menu: MenuRegister(garbage pointer) returns 1 and nothing crashes; IsOpen and TakesPad are the menu's own answers (stub-ui: 0)"
-    # ... and with a menu that answers 1, the DLL sees 1; its own Register and OpenPage are never reached
+    has "[apidll] MenuRegister(null) = 0, MenuIsOpen = 0, MenuTakesPad = 0" "menu: MenuRegister(NULL page) is refused with 0 and nothing crashes; IsOpen and TakesPad are the menu's own answers (stub-ui: 0)"
+    # ... and with a menu that answers 1, the DLL sees 1; a refused NULL page never reaches the menu's Register, OpenPage does
     cp bin/menuui.so hsml/libhsml-ui.so
     rm -rf marker-* standin.out
     hostout
-    has "[apidll] MenuRegister(garbage) = 1, MenuIsOpen = 1, MenuTakesPad = 1" "menu: IsOpen and TakesPad are bridged to the menu (menuui answers 1)"
-    hasnt "HsmlUiRegister called" "menu: MenuRegister is not forwarded (its pointer is never read)"
-    hasnt "HsmlUiOpenPage called" "menu: MenuOpenPage is not forwarded"
+    has "[apidll] MenuRegister(null) = 0, MenuIsOpen = 1, MenuTakesPad = 1" "menu: IsOpen and TakesPad are bridged to the menu (menuui answers 1)"
+    hasnt "HsmlUiRegister called" "menu: a NULL page is refused by the bridge and never forwarded"
+    has "HsmlUiOpenPage called for apidll" "menu: MenuOpenPage is forwarded to the menu (slice 02)"
     cp bin/stubui.so hsml/libhsml-ui.so
     rm -f standin.out
     # ---- static TLS (loader/linux/pe/tls.cpp): tlsdll.dll has a native TLS directory (a counter that starts at 7 in the template,
@@ -986,6 +986,84 @@ DIR
             echo "not run   real C++ DLLs with llvm-mingw libc++ (no x86_64-w64-mingw32-clang++ in HSML_LLVM_MINGW/bin)"
         else
             echo "not run   real C++ DLLs with llvm-mingw libc++ (HSML_LLVM_MINGW unset)"
+        fi
+        # DLL menu pages (PR B slice 02): pagedll.cpp draws in a real ImGui context that pageui.so owns (the menu in miniature)
+        pagecase() {   # pagecase <g|l> <toolchain name>
+            t=$1; n=$2
+            cp bin/pageui.so hsml/libhsml-ui.so
+            rm -rf mods marker-*; dll sh pagedll$t.dll sh.dll
+            ( host ) 2> /dev/null; rc=$?
+            [ $rc -eq 0 ] && ok "$n: the page DLL loads and the process lives" || no "$n: page DLL: exit status $rc"
+            has "[pg] HsmlMenuRegister returned 1" "$n: the DLL's page was registered"
+            has "[pageui] HsmlUiRegister called for sh/pgdll, page size" "$n: the menu's Register got a Linux-side copy of the page (mod folder and name)"
+            has "[pageui] page: Dirty set, Save set, Overlay set, OverlayWanted set, Input set" "$n: every function field is set in the copy"
+            has "[pg] Draw: user ok, platform pointers set: get 1 set 1 open 1 ime 1" "$n: Draw ran, got its user value, and saw all four platform pointers set"
+            has "[pg] Draw: clipboard round trip: \"pg round trip\"" "$n: ImGui::SetClipboardText then GetClipboardText from the DLL round-trips through the menu's clipboard"
+            has "[pageui] clipboard set \"pg round trip\" (4 of 4 swapped)" "$n: the menu's clipboard setter ran while the DLL's call had all four pointers swapped"
+            has "[pageui] clipboard get (4 of 4 platform pointers are swapped while this runs)" "$n: the menu's clipboard getter ran under the swap"
+            has "[pg] Draw: ImGui's allocator gave 100 bytes and took them back" "$n: the DLL's ImGui allocated and freed through the frame's thunks"
+            has "[pageui] allocator: " "$n: the allocations reached the menu's allocator"
+            hasnt "[pageui] allocator: 0 allocations" "$n: (some allocation reached the menu's allocator)"
+            has "[pageui] open-in-shell \"https://example.invalid/pg\" (4 of 4 swapped; nothing is opened)" "$n: TextLinkOpenURL from the DLL reached the menu's open-in-shell under the swap"
+            has "[pageui] after Draw the platform pointers are the menu's own again: yes" "$n: after Draw the menu's own platform pointers are back (seen from the menu)"
+            hasnt "the platform pointers are NOT the menu's own" "$n: in no frame did a swap stay behind"
+            has "[pageui] so page: the platform pointers are the menu's own: yes" "$n: a .so page drawn in the same frame sees the originals"
+            has "[pageui] Dirty (outside a frame call) = 7" "$n: Dirty's result comes back (outside the frame, no swap)"
+            has "[pageui] Dirty (after a Draw) = 1" "$n: Dirty's result comes back (second call)"
+            has "[pg] Save: 1, clipboard set from it" "$n: Save ran in the DLL and set the clipboard through the swap"
+            has "[pageui] clipboard set \"pg saved\" (4 of 4 swapped)" "$n: Save's clipboard write reached the menu's setter under the swap"
+            has "[pageui] Save returned; the platform pointers are the menu's own: yes" "$n: after Save the originals are back"
+            has "[pg] Overlay: ran with a current context: 1" "$n: Overlay ran with the menu's context current"
+            has "[pageui] OverlayWanted = 1" "$n: OverlayWanted's result comes back"
+            has "[pg] Input: kind 1 a 65 b 0" "$n: Input got its arguments"
+            has "[pageui] Input(KEY_DOWN, 65, 0) = 1, Input(KEY_UP, 65, 0) = 0" "$n: Input's results come back"
+            has "[pageui] after Save and Overlay the platform pointers are the menu's own: yes" "$n: after Overlay the originals are back"
+            has "[pageui] done" "$n: the menu's frames all ran"
+            hasnt "is not supported" "$n: no import of the page DLL was refused"
+            hasnt "imgui assert" "$n: no ImGui assertion"
+            # the same, again and again (a race or a leaked swap shows as a failure)
+            bad=0; i=0
+            while [ $i -lt 20 ]; do
+                i=$((i + 1)); ( host ) 2> /dev/null; r=$?
+                [ $r -eq 0 ] && grep -qF "[pageui] done" hsml.log && grep -qF "[pageui] after Draw the platform pointers are the menu's own again: yes" hsml.log && ! grep -qF "NOT the menu's own" hsml.log || bad=$((bad + 1))
+            done
+            [ $bad -eq 0 ] && ok "$n: the page draw cases, 20 runs: all ended well" || no "$n: the page draw cases, 20 runs: $bad failed"
+            # a throw out of the DLL's Draw: the crash guard's line, the process ends like an uncaught throw (a process of its own)
+            rm -rf mods marker-*; dll pgthrow pagedll$t.dll sh.dll
+            ( host ) 2> /dev/null; rc=$?
+            [ $rc -eq 139 ] && ok "$n: a throw out of a DLL's Draw ends the process with SIGSEGV's status" || no "$n: Draw throw: exit status $rc, not 139"
+            has "unhandled C++/SEH exception 0x20474343 raised at sh.dll+0x" "$n: a throw out of Draw: the crash guard's line"
+            hasnt "[pageui] done" "$n: a throw out of Draw: the menu's frames did not go on"
+            # untrusted pages (pageneg.cpp): each guard has its own case
+            rm -rf mods marker-*; dll sh pageneg$t.dll sh.dll
+            ( host ) 2> /dev/null; rc=$?
+            [ $rc -eq 0 ] && ok "$n: the hostile pages leave the process alive" || no "$n: hostile pages: exit status $rc"
+            has "[pgneg] null page = 0" "$n: a NULL page is refused"
+            has "[pgneg] null Draw = 0" "$n: a page without Draw is refused"
+            has "[pgneg] size below the old layout = 0" "$n: a size below the old layout is refused"
+            has "[pgneg] size 0 = 0" "$n: size 0 is refused"
+            has "[pgneg] mod name of 299 characters = 0" "$n: a mod name over the bound is refused"
+            has "[pgneg] ImGui version text of 299 characters = 1" "$n: an over-long ImGui version text does not stop the page"
+            has "[pageui] HsmlUiRegister called for sh/pgneg-longver, page size" "$n: ... and the menu got it"
+            grep -a "pgneg-longver" hsml.log | grep -qF 'version ?' && ok "$n: ... with its version text replaced by ? (never read past the bound)" || no "$n: over-long version text was not replaced"
+            has "[pgneg] null ImGui version = 1" "$n: a NULL ImGui version text is passed on (the menu rejects it)"
+            has "[pgneg] old page at the end of readable memory = 1" "$n: an old page whose memory ends at its size is registered without a read past it"
+            has "[pgneg] 300 more registrations, accepted pages in all = 256" "$n: the page table is bounded at 256"
+            for refused in null nodraw small zero; do
+                hasnt "HsmlUiRegister called for sh/pgneg-$refused" "$n: the refused page ($refused) never reached the menu"
+            done
+            cp bin/stubui.so hsml/libhsml-ui.so
+            rm -rf mods marker-*
+        }
+        if [ -f dll/pagedllg.dll ]; then
+            pagecase g "mingw g++ pages"
+        fi
+        if [ -f dll/pagedlll.dll ]; then
+            pagecase l "llvm-mingw pages"
+        elif [ -n "${HSML_LLVM_MINGW:-}" ]; then
+            echo "not run   DLL menu pages with llvm-mingw (no x86_64-w64-mingw32-clang++ in HSML_LLVM_MINGW/bin)"
+        else
+            echo "not run   DLL menu pages with llvm-mingw (HSML_LLVM_MINGW unset)"
         fi
         rm -rf mods marker-*
     else

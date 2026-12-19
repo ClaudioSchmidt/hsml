@@ -29,6 +29,7 @@
 #include "files.hpp"
 #include "unwind.hpp"
 #include "image.hpp"
+#include "pages.hpp"
 #include "shims.hpp"
 #include "tls.hpp"
 #include "winfs.hpp"
@@ -158,10 +159,9 @@ uint64_t BrHostOf(uint64_t guest) {
     if (!t) { Say(thunk_failure()); return 0; }
     return reinterpret_cast<uint64_t>(t);
 }
-// The menu's pages hold pointers to code in the DLL (Draw, Overlay: Windows functions, and the core would call them as
-// System V ones) and no DLL page is shown: register and open succeed, and nothing of their arguments is read.
-int BrMenuRegister(const char*, const HsmlMenuPage*) { return 1; }
-void BrMenuOpenPage(const char*) {}
+// A DLL's page: pages.cpp makes the page the menu gets (the DLL's functions called the Windows way, the platform pointers swapped)
+int BrMenuRegister(const char* mod, const HsmlMenuPage* page) { return PageRegister(g_core, mod, page); }
+void BrMenuOpenPage(const char* mod) { PageOpen(g_core, mod); }
 
 // ---- HsmlInit: the System V entry handed to the core, one per registry slot ---------------------------------------
 int RunInit(size_t slot, const HsmlApi* core, const char* dir) {
