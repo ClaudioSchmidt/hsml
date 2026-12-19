@@ -290,13 +290,16 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
     if (!Protect(img, perr, wx)) { fail(log, logCap, reason, reasonCap, perr); return nullptr; }
     // static TLS: the slot's number goes into the image's _tls_index before any of its code runs
     TlsHold tls;
-    if (img.tls.present) {
+    if (img.tls.present || img.entry) {   // (a DLL without TLS but with an entry point gets an empty slot: DllMain's thread notifications hang off it)
         std::vector<uint64_t> cbs;
-        for (uint32_t rva : img.tls.callbackRvas) cbs.push_back(reinterpret_cast<uint64_t>(img.base + rva));
-        tls.slot = tls_register(img.base + img.tls.dataRva, img.tls.dataSize, img.tls.zeroFill, img.tls.align, cbs, reinterpret_cast<uint64_t>(img.base), err);
+        if (img.tls.present) for (uint32_t rva : img.tls.callbackRvas) cbs.push_back(reinterpret_cast<uint64_t>(img.base + rva));
+        if (img.tls.present) tls.slot = tls_register(img.base + img.tls.dataRva, img.tls.dataSize, img.tls.zeroFill, img.tls.align, cbs, reinterpret_cast<uint64_t>(img.base), err);
+        else tls.slot = tls_register(nullptr, 0, 0, 16, cbs, reinterpret_cast<uint64_t>(img.base), err);
         if (tls.slot < 0) { fail(log, logCap, reason, reasonCap, err); return nullptr; }
-        uint32_t index = static_cast<uint32_t>(tls.slot);
-        memcpy(img.base + img.tls.indexRva, &index, sizeof index);
+        if (img.tls.present) {
+            uint32_t index = static_cast<uint32_t>(tls.slot);
+            memcpy(img.base + img.tls.indexRva, &index, sizeof index);
+        }
         if (img.entry) tls_set_entry(tls.slot, reinterpret_cast<uint64_t>(img.base + img.entry));
     }
     m.base = reinterpret_cast<uint64_t>(img.base); m.size = img.size;

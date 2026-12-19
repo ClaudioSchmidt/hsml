@@ -268,6 +268,11 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         for n in thk32 thcrt; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
         $W $WF -DMARK='"marker-thr"' -o $D/threaddll.dll tests/linux/pe/threaddll.cpp $D/libthk32.a $D/libthcrt.a
         $W $WF -DMARK='"marker-sus"' -DS_NOSUSPEND -o $D/threadsus.dll tests/linux/pe/threaddll.cpp $D/libthk32.a $D/libthcrt.a
+        # thread notifications to a DLL with no TLS directory (tests/linux/pe/dmthread.cpp), with and without DisableThreadLibraryCalls
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nCreateThread\nWaitForSingleObject\nCloseHandle\nDisableThreadLibraryCalls\n' > $D/dmk32.def
+        $P-dlltool -d $D/dmk32.def -l $D/libdmk32.a
+        $W $WF -DMARK='"marker-dmt"' -o $D/dmthread.dll tests/linux/pe/dmthread.cpp $D/libdmk32.a
+        $W $WF -DMARK='"marker-dmn"' -DNODLLCALLS -o $D/dmthreadoff.dll tests/linux/pe/dmthread.cpp $D/libdmk32.a
         # a refused HsmlInit with a thread of its own still running (tls_refuse keeps that thread's TLS blocks)
         $W $WF -o $D/refusedll.dll tests/linux/pe/refusedll.cpp $D/libthk32.a
         # (what glibc's libm gives for the same inputs, as bit patterns: check.sh compares the DLL's line with it)

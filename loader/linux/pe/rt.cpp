@@ -475,7 +475,7 @@ int sh_rand_s(u32* p) {
   return 0;
 }
 // _read(fd, buf, n): no descriptor of a mod's own exists (fopen gives FILE*, CreateFile gives handles), so every fd is an invalid
-// one: -1 with errno EBADF (9), as the CRT answers a descriptor it never opened. A negative count is EINVAL.
+// one: -1 with errno EBADF (9), as the CRT answers a descriptor it never opened (the count is not looked at).
 int sh_read(int, void*, u32) {
   NoteToLog("_read: refused (a mod has no file descriptors; use fopen or CreateFile)");
   errno = EBADF;

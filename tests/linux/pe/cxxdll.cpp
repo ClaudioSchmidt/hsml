@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <setjmp.h>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -102,8 +103,78 @@ static void case_wstring() {
     wchar_t wb[16]; int m = swprintf(wb, 16, L"%d-%ls", 12, L"xy");
     say("wstring", "swprintf %d %llu", m, (unsigned long long)wcslen(wb));
 }
+
+// ---- plain setjmp/longjmp from <setjmp.h> (the compiler's own setjmp, not __builtin_setjmp): the loader's setjmp/longjmp shims ----
+typedef unsigned long long u64;
+struct Regs { u64 g[7]; u64 x[10][2]; };
+// loads distinct values into rbx, rsi, rdi, r12-r15 and xmm6-xmm15 (base b)
+static void load_regs() {
+    asm volatile(
+        "movabsq $0x1100000000000001,%%rbx\n movabsq $0x1100000000000002,%%rsi\n movabsq $0x1100000000000003,%%rdi\n"
+        "movabsq $0x1100000000000004,%%r12\n movabsq $0x1100000000000005,%%r13\n movabsq $0x1100000000000006,%%r14\n"
+        "movabsq $0x1100000000000007,%%r15\n"
+        "movabsq $0x2200000000000000,%%rax\n"
+        ".irp n,6,7,8,9,10,11,12,13,14,15\n addq $0x101,%%rax\n movq %%rax,%%xmm\\n\n punpcklqdq %%xmm\\n,%%xmm\\n\n.endr\n"
+        ::: "rax", "rbx", "rsi", "rdi", "r12", "r13", "r14", "r15", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+}
+static void smash_regs() {
+    asm volatile(
+        "movabsq $0x7700000000000001,%%rbx\n movabsq $0x7700000000000002,%%rsi\n movabsq $0x7700000000000003,%%rdi\n"
+        "movabsq $0x7700000000000004,%%r12\n movabsq $0x7700000000000005,%%r13\n movabsq $0x7700000000000006,%%r14\n"
+        "movabsq $0x7700000000000007,%%r15\n"
+        "movabsq $0x6600000000000000,%%rax\n"
+        ".irp n,6,7,8,9,10,11,12,13,14,15\n addq $0x303,%%rax\n movq %%rax,%%xmm\\n\n punpcklqdq %%xmm\\n,%%xmm\\n\n.endr\n"
+        ::: "rax", "rbx", "rsi", "rdi", "r12", "r13", "r14", "r15", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+}
+static void save_regs(Regs* r) {
+    register Regs* p asm("rax") = r;
+    asm volatile(
+        "movq %%rbx,0(%0)\n movq %%rsi,8(%0)\n movq %%rdi,16(%0)\n movq %%r12,24(%0)\n movq %%r13,32(%0)\n movq %%r14,40(%0)\n movq %%r15,48(%0)\n"
+        "movups %%xmm6,56(%0)\n movups %%xmm7,72(%0)\n movups %%xmm8,88(%0)\n movups %%xmm9,104(%0)\n movups %%xmm10,120(%0)\n"
+        "movups %%xmm11,136(%0)\n movups %%xmm12,152(%0)\n movups %%xmm13,168(%0)\n movups %%xmm14,184(%0)\n movups %%xmm15,200(%0)\n"
+        : "+r"(p) :: "memory");
+}
+static jmp_buf g_jb;
+static volatile int g_stop = 0, g_go = 1;
+static Regs g_smashed;
+__attribute__((noinline)) static int deep_jump(int n, int val) {
+    if (n == g_stop) { smash_regs(); save_regs(&g_smashed); if (g_go) longjmp(g_jb, val); return -1; }
+    volatile int pad = n;
+    int r = deep_jump(n - 1, val);
+    return r + pad;
+}
+static void case_longjmp() {
+    static Regs first, second;
+    volatile int kept = 11;
+    load_regs();
+    volatile int rv = setjmp(g_jb);   // (in memory: the compiler would hold it in a callee-saved register and change what the check compares)
+    save_regs(rv == 0 ? &first : &second);   // right after the setjmp returns, either way
+    if (rv == 0) {
+        kept = 22;
+        int r = deep_jump(50, 0);
+        say("longjmp", "returned %d", r);
+    } else {
+        say("longjmp", "value %d after 51 frames (0 becomes 1), volatile local %d, smash changed the registers %d, registers restored %d", (int)rv, (int)kept,
+            (int)(memcmp(&first, &g_smashed, sizeof first) != 0), (int)(memcmp(&first, &second, sizeof first) == 0));
+    }
+}
+// longjmp out of code that runs inside an exception dispatch (a destructor in the cleanup pass), 80 times, then a handled throw:
+// the dispatches the escapes left behind are not counted as nesting (the flag keeps the compiler from seeing a noreturn destructor)
+static volatile int g_arm = 1;
+struct JumpOut { ~JumpOut() noexcept(false) { if (g_arm) longjmp(g_jb, 2); } };
+static int g_escapes;
+static void case_escape() {
+    for (int i = 0; i < 80; i++) {
+        if (setjmp(g_jb) == 0) {
+            try { JumpOut j; throw MyErr{i}; } catch (...) { say("escape", "BUG: the catch ran"); }
+        } else g_escapes++;
+    }
+    int caught = 0;
+    try { throw MyErr{7}; } catch (const MyErr& e) { caught = e.code; }
+    say("escape", "%d escapes by longjmp out of a throw, then a handled throw: caught %d", g_escapes, caught);
+}
 static void run() {
-    case_throw(); case_rethrow(); case_catch_all(); case_what(); case_new(); case_thread(); case_math(); case_wstring();
+    case_longjmp(); case_escape(); case_throw(); case_rethrow(); case_catch_all(); case_what(); case_new(); case_thread(); case_math(); case_wstring();
 }
 #endif
 

@@ -40,6 +40,7 @@
 #include "rt.hpp"
 #include "sha256.hpp"
 #include "threads.hpp"
+#include "tls.hpp"
 #include "unwind.hpp"
 #include "winabi.hpp"
 
@@ -842,6 +843,15 @@ u32 sh_get_module_handle_ex_w(u32 flags, const void* what, u64* out) {
   *out = h;
   return 1;
 }
+// DisableThreadLibraryCalls(h): TRUE; the DLL gets no more DllMain thread notifications (its TLS callbacks still run). An image
+// HSML does not know is FALSE with ERROR_INVALID_HANDLE.
+u32 sh_disable_thread_library_calls(u64 h) {
+  teb_ensure();
+  if (tls_disable_thread_calls(h)) return 1;
+  if (h != fake_main_image() && ModuleLoaded(h)) return 1;   // (a module that has no thread notifications to turn off)
+  set_last_error(ERR_INVALID_HANDLE);
+  return 0;
+}
 // FreeLibrary(h): TRUE for a module HSML knows (a loaded DLL, or a system handle). HSML owns the lifetimes, so nothing is
 // unloaded (as with a pinned module); anything else is FALSE with ERROR_INVALID_HANDLE.
 u32 sh_free_library(u64 h) {
@@ -1160,6 +1170,7 @@ Entry g_table[] = {
     E(K32, "GetModuleHandleA", &sh_get_module_handle_a),
     E(K32, "GetModuleHandleExW", &sh_get_module_handle_ex_w),
     E(K32, "FreeLibrary", &sh_free_library),
+    E(K32, "DisableThreadLibraryCalls", &sh_disable_thread_library_calls),
     E(K32, "GetActiveProcessorCount", &sh_get_active_processor_count),
     E(K32, "GetProcAddress", &sh_get_proc_address),
     E(K32, "SleepConditionVariableSRW", &sh_sleep_cv_srw),

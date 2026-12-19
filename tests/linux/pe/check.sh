@@ -707,6 +707,14 @@ PY
             [ $rc -eq 0 ] && [ "$(tl)" = "$want" ] && [ "$(wc -l < thr-events)" -eq 56 ] || { bad=$((bad + 1)); echo "  run $i: exit $rc, $(wc -l < thr-events) event lines, results: $(tl)"; }
         done
         [ $bad -eq 0 ] && ok "threads: 20 more runs, the same results every time" || no "threads: $bad of 20 runs differed"
+        # DllMain thread notifications go to every DLL (no TLS directory needed) unless it called DisableThreadLibraryCalls
+        if [ -f dll/dmthread.dll ]; then
+            for v in "dmthread att=1 det=1 a DLL with no TLS directory gets one thread attach and one thread detach" "dmthreadoff att=0 det=0 a DLL that called DisableThreadLibraryCalls gets neither"; do
+                set -- $v; f=$1; dmw="$2 $3"; shift 3
+                rm -rf mods marker-*; dll dm $f.dll dm.dll; thost; rc=$?
+                [ $rc -eq 0 ] && grep -qF "[dmthread] $dmw" hsml.log && ok "thread notifications: $*" || no "thread notifications: $f: exit $rc, wanted [$dmw]: $(grep dmthread hsml.log | tr '\n' '|')"
+            done
+        fi
         i=0; bad=0
         while [ $i -lt 20 ]; do
             i=$((i + 1)); rm -rf mods marker-*; dll sh sehtwo.dll sh.dll; thost; rc=$?
@@ -923,6 +931,8 @@ DIR
             seh cxx$t.dll
             [ $rc -eq 0 ] && ok "$n: the real C++ DLL loads and the process lives" || no "$n: exit status $rc"
             has "[cxx] start: runtime up" "$n: the C++ runtime started (static constructors, DllMain, HsmlInit)"
+            has "[cxx] longjmp: value 1 after 51 frames (0 becomes 1), volatile local 22, smash changed the registers 1, registers restored 1" "$n: plain setjmp/longjmp over 51 frames: 0 becomes 1, the volatile local is kept, rbx/rsi/rdi/r12-r15 and xmm6-xmm15 are the setjmp's"
+            has "[cxx] escape: 80 escapes by longjmp out of a throw, then a handled throw: caught 7" "$n: 80 longjmps out of a throw's cleanup, then a handled throw still works (the dispatch records the escapes left are pruned)"
             has "[cxx] throw: caught 5, destructors 321" "$n: a throw three frames up is caught, the destructors in between ran innermost first"
             has "[cxx] rethrow: outer caught 6 after inner stage 1" "$n: a rethrow reaches the outer handler"
             has "[cxx] catch-all: caught an int" "$n: catch (...) takes an int"

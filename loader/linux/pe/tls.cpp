@@ -20,6 +20,7 @@ struct Slot {
     std::vector<uint64_t> callbacks;
     uint64_t imageBase = 0;
     uint64_t entry = 0;   // the DLL's entry point (DllMain), 0 without one: called after the callbacks for thread attach and detach
+    bool noThreadCalls = false;   // DisableThreadLibraryCalls: no DllMain thread notifications (the TLS callbacks still run, as on Windows)
     unsigned attachedOthers = 0;   // threads that got DLL_THREAD_ATTACH from a sync (not the loading thread, which gets PROCESS_ATTACH)
 };
 
@@ -94,6 +95,13 @@ void tls_set_entry(int slot, uint64_t entry) {
     if (slot < 0 || slot >= static_cast<int>(kTlsMaxSlots)) return;
     std::lock_guard<std::mutex> g(g_mu);
     if (g_slots[slot].used) g_slots[slot].entry = entry;
+}
+
+bool tls_disable_thread_calls(uint64_t imageBase) {
+    std::lock_guard<std::mutex> g(g_mu);
+    for (unsigned i = 0; i < kTlsMaxSlots; i++)
+        if (g_slots[i].used && g_slots[i].imageBase == imageBase) { g_slots[i].noThreadCalls = true; return true; }
+    return false;
 }
 
 void tls_process_attach(int slot) {
@@ -171,7 +179,7 @@ void tls_sync_thread(uint8_t* arr) {
                     t_tls.attached[i] = true;
                     s.attachedOthers++;
                     for (uint64_t cb : s.callbacks) calls.push_back({cb, s.imageBase, false});
-                    if (s.entry) calls.push_back({s.entry, s.imageBase, true});   // DllMain(DLL_THREAD_ATTACH) after the TLS callbacks, as Windows does
+                    if (s.entry && !s.noThreadCalls) calls.push_back({s.entry, s.imageBase, true});   // DllMain(DLL_THREAD_ATTACH) after the TLS callbacks, as Windows does
                 }
             }
         }
@@ -195,7 +203,7 @@ void tls_thread_detach() {
             if (!s.used || !s.active || t_tls.serial[i] != s.serial || !t_tls.attached[i] || !t_tls.block[i]) continue;
             t_tls.attached[i] = false;
             for (uint64_t cb : s.callbacks) calls.push_back({cb, s.imageBase, false});
-            if (s.entry) calls.push_back({s.entry, s.imageBase, true});   // DllMain(DLL_THREAD_DETACH) after the TLS callbacks
+            if (s.entry && !s.noThreadCalls) calls.push_back({s.entry, s.imageBase, true});   // DllMain(DLL_THREAD_DETACH) after the TLS callbacks
         }
     }
     for (auto& c : calls) win_callv(reinterpret_cast<const void*>(c.cb), c.base, 3ull, 0ull);

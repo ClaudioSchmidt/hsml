@@ -1,7 +1,8 @@
 // HSML core, Linux: static TLS for the loaded PE images. The per-thread block a DLL's TLS directory describes hangs off
 // the fake TEB's ThreadLocalStoragePointer (TEB+0x58) at the image's _tls_index, and its TLS callbacks run.
 //
-// Load registers a slot (tls_register), runs the DLL_PROCESS_ATTACH callbacks on the loading thread (tls_process_attach),
+// Every image with a TLS directory or an entry point registers a slot (a DLL with no TLS gets an empty block: the slot is what
+// carries its DllMain thread notifications). Load registers a slot (tls_register), runs the DLL_PROCESS_ATTACH callbacks on the loading thread (tls_process_attach),
 // activates the slot before HsmlInit runs (tls_activate: a DLL's TLS is live before its entry point on Windows, so a thread started
 // inside HsmlInit gets its attach callbacks) and releases it when the load is refused (tls_refuse: kept, inactive, if another thread attached). Every
 // thread syncs from teb_ensure(): it gets a block for each registered slot and, for each active slot, its
@@ -27,6 +28,10 @@ int tls_register(const uint8_t* tmpl, size_t tmplSize, size_t zeroFill, size_t a
 
 // Gives the slot the image's entry point (DllMain): it gets DLL_THREAD_ATTACH / DLL_THREAD_DETACH after the TLS callbacks.
 void tls_set_entry(int slot, uint64_t entry);
+
+// DisableThreadLibraryCalls: the image at imageBase gets no more DllMain thread notifications (its TLS callbacks still run).
+// False when no image is registered at that base.
+bool tls_disable_thread_calls(uint64_t imageBase);
 
 // Runs the slot's DLL_PROCESS_ATTACH callbacks on this thread (which gets its block first). The slot stays inactive, so
 // no other thread runs DLL code for it yet.

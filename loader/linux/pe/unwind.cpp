@@ -482,10 +482,10 @@ void* unwind_raw(const char* n) {
     return nullptr;
 }
 
-// setjmp/longjmp as the mingw runtime imports them from the CRT (std::thread's start and exit use them). Raw entries: they must
+// setjmp/longjmp as the CRT imports them (mingw g++: __intrinsic_setjmpex; clang: __intrinsic_setjmp; std::thread uses them). Raw entries: they must
 // keep and restore rsi, rdi and xmm6-15 exactly, which a thunk to the System V ABI does not.
 void* setjmp_raw(const char* n) {
-    if (!strcmp(n, "__intrinsic_setjmpex")) return reinterpret_cast<void*>(&hsml_setjmp);
+    if (!strcmp(n, "__intrinsic_setjmpex") || !strcmp(n, "__intrinsic_setjmp")) return reinterpret_cast<void*>(&hsml_setjmp);
     if (!strcmp(n, "longjmp")) return reinterpret_cast<void*>(&hsml_longjmp);
     return nullptr;
 }

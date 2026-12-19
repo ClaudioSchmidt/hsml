@@ -151,7 +151,8 @@ C++ works when the runtime is linked into the DLL: mingw-w64 g++ with `-static -
 llvm-mingw with `-static` (libc++ and libunwind), both tested. Exceptions thrown and caught inside the DLL work
 (`throw`, rethrow, `catch (...)`, destructors on the way, `std::runtime_error`'s text), and so do `std::thread` with
 `thread_local` data (its destructors run at the thread's end; the DLL's `DllMain` gets `DLL_THREAD_ATTACH` and
-`DLL_THREAD_DETACH` when the DLL has thread-local data), `<cmath>` and `std::wstring`. An exception that would leave
+`DLL_THREAD_DETACH` for every thread the game or the DLL starts, with or without thread-local data, unless the DLL called
+`DisableThreadLibraryCalls`; a thread's TLS callbacks run before its `DLL_THREAD_ATTACH`), `<cmath>` and `std::wstring`. An exception that would leave
 the DLL's own code (uncaught, or thrown through a callback such as `qsort`'s comparator into HSML) cannot pass into
 HSML or the game: hsml.log gets one line, `unhandled C++/SEH exception 0x<code> raised at <dll>+0x<offset>; on Linux
 it cannot pass into HSML or the game (<reason>)`, and the game ends. Smaller limits: `longjmp` runs no unwind handlers
@@ -159,7 +160,7 @@ or destructors on the frames it leaves; `FreeLibrary` does not unload; `FormatMe
 `FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS` (and `ALLOCATE_BUFFER`); `_read` fails with `EBADF`; the
 exception dispatcher keeps 72 dispatch records at once; a DLL's TLS is live before `HsmlInit` runs (as on Windows), and
 after a refused `HsmlInit` its thread-local blocks stay until exit; a stack unwind at process exit stays as in the
-exit path (one `Behaviour 3` line).
+exit path one line in hsml.log.
 
 Still not supported: USER32, GDI32 and SHELL32 (windows, key polling, the clipboard, `ShellExecuteW`), menu pages, DLLs
 built against the MSVC runtime.
