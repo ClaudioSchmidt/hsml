@@ -36,6 +36,7 @@
 #include "files.hpp"
 #include "funcsyms.hpp"
 #include "sha256.hpp"
+#include "unwind.hpp"
 #include "winabi.hpp"
 
 namespace pe {
@@ -844,6 +845,10 @@ const HostFuncs& host_funcs() {
 }
 
 u64 sh_rtl_lookup_function_entry(u64 pc, u64* imageBase, void*) {
+  {  // an address inside a loaded DLL answers from that DLL's .pdata (unwind.cpp); everything else is the game ELF's
+    u64 rf = 0;
+    if (unwind_lookup(pc, imageBase, &rf)) return rf;
+  }
   struct Rf { uint32_t begin, end, unwind; };   // RUNTIME_FUNCTION
   static std::mutex rfMu;
   static std::map<uint32_t, Rf> rfs;   // one entry per function, never erased (nodes keep their address), at most one per symbol
@@ -851,9 +856,8 @@ u64 sh_rtl_lookup_function_entry(u64 pc, u64* imageBase, void*) {
   uint64_t b = 0, sz = 0;
   if (h.ok && pc >= h.bias && h.syms.Find(pc - h.bias, b, sz) && b <= 0xffffffffull && sz <= 0xffffffffull - b) {
     if (imageBase) *imageBase = h.bias;
-    // UnwindData 0 is a placeholder: nothing here can unwind through it, since
-    // pe.cpp refuses DLLs importing RtlVirtualUnwind/RtlUnwind*/_Unwind_* etc.
-    // Revisit if an unwinder import is ever allowed. As on Windows the entry
+    // UnwindData 0 is a placeholder: the unwinder (unwind.cpp) never walks a
+    // frame outside the DLL images, so nothing reads it. As on Windows the entry
     // is stable: a caller may keep the pointers of several lookups.
     std::lock_guard<std::mutex> g(rfMu);
     Rf& r = rfs[(uint32_t)b];
@@ -964,6 +968,8 @@ Entry g_table[] = {
     E(K32, "WriteProcessMemory", &sh_write_process_memory),
     E(K32, "GetTickCount64", &sh_get_tick_count64),
     E(K32, "RtlLookupFunctionEntry", &sh_rtl_lookup_function_entry),
+    E(K32, "RtlVirtualUnwind", &sh_rtl_virtual_unwind),
+    E(K32, "RtlPcToFileHeader", &sh_rtl_pc_to_file_header),
     E(BCR, "BCryptHash", &sh_bcrypt_hash),
 };
 
@@ -978,6 +984,8 @@ void* Resolve(const Import& imp, bool& bridgeFail) {
   else if (strcasecmp(dll.c_str(), "KERNEL32.dll") == 0) cls = K32;
   else if (strcasecmp(dll.c_str(), "bcrypt.dll") == 0) cls = BCR;
   else return nullptr;
+  if (cls == K32)   // the four that run on the Windows stack and need their own entry code (unwind.cpp)
+    if (void* r = unwind_raw(imp.name.c_str())) return r;
   static std::mutex mu;
   std::lock_guard<std::mutex> g(mu);
   for (Entry& e : g_table) {

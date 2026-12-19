@@ -250,6 +250,44 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         $W $WF -DMARK='"marker-owndmf"' -DOWNDLL -DROLE_DM -DDMFREAD -DNOINIT -o $D/owndmf.dll tests/linux/pe/testdll.cpp $D/libownk32.a $D/libfilecrt.a
         $W $WF -DMARK='"marker-fakecrt"' -DFAKEIMP=remove -o $D/fakecrt.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakecrt.a
         $W $WF -DMARK='"marker-fakebc"' -DFAKEIMP=BCryptGenRandom -o $D/fakebc.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakebc.a
+        # exception dispatch (loader/linux/pe/unwind.cpp): frames written by hand in tests/linux/pe/sehasm.S, chain.S and
+        # hostile.S, driven by tests/linux/pe/sehdll.cpp (one scenario per -DS_<NAME>); these have unwind data (-fasynchronous-unwind-tables)
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nRaiseException\nRtlUnwindEx\nRtlCaptureContext\nRtlRestoreContext\nRtlVirtualUnwind\nRtlLookupFunctionEntry\nRtlPcToFileHeader\n' > $D/sehk32.def
+        printf 'LIBRARY VCRUNTIME140.dll\nEXPORTS\n_CxxThrowException\n' > $D/fakevcr.def
+        for n in sehk32 fakevcr; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
+        SF="$WF -fasynchronous-unwind-tables -O0"
+        sehdll() {   # name, scenario, extra source files, extra flags
+            n=$1; s=$2; x=$3; shift 3
+            $W $SF -DMARK="\"marker-$n\"" -DS_$s "$@" -o $D/$n.dll tests/linux/pe/sehdll.cpp tests/linux/pe/sehasm.S $x $D/libsehk32.a
+        }
+        sehdll sehthree THREE ""
+        sehdll sehchain CHAIN tests/linux/pe/chain.S
+        sehdll sehresume RESUME ""
+        sehdll sehinner INNER ""
+        sehdll sehdeep DEEP ""
+        sehdll sehnoh NOH ""
+        sehdll sehcap CAP ""
+        sehdll sehvu VU ""
+        for h in CNT VER OP RSP SAVRSP CHIND FPREG RUN HOUT HDATA LOOP CHOUT CHEMPTY CHMIS CHINFOOUT RVA INDIRECT MISALIGN EMPTY OUTCODE UNSORT OVERLAP GOOD; do
+            sehdll hz$h HZ tests/linux/pe/hostile.S -DHZ_$h
+        done
+        # the linker sorts .pdata: swap the last two 12-byte entries of hzUNSORT in the finished file
+        set -- $($P-objdump -h $D/hzUNSORT.dll | awk '$2==".pdata"{print $3, $6}')
+        a=$(( 0x$2 + 0x$1 - 24 ))
+        dd if=$D/hzUNSORT.dll bs=1 skip=$a count=12 of=$D/hzu.e1 2> /dev/null
+        dd if=$D/hzUNSORT.dll bs=1 skip=$((a + 12)) count=12 of=$D/hzu.e2 2> /dev/null
+        dd if=$D/hzu.e2 of=$D/hzUNSORT.dll bs=1 seek=$a conv=notrunc 2> /dev/null
+        dd if=$D/hzu.e1 of=$D/hzUNSORT.dll bs=1 seek=$((a + 12)) conv=notrunc 2> /dev/null
+        rm -f $D/hzu.e1 $D/hzu.e2
+        # real unwinder runtime, no C++ runtime: C with -fexceptions and cleanup attributes, mingw's libgcc_eh linked statically
+        printf 'LIBRARY api-ms-win-crt-runtime-l1-1-0.dll\nEXPORTS\nabort\n' > $D/rtabort.def
+        $P-dlltool -d $D/rtabort.def -l $D/librtabort.a
+        for v in RAISE FORCED; do
+            $P-gcc -O0 -Wall -I. -fexceptions -fasynchronous-unwind-tables -fno-builtin -shared -nostartfiles -nostdlib -static-libgcc \
+                -Wl,-e,DllMain -Wl,--dynamicbase -Wl,--image-base=0x10000000 -DR_$v -o $D/rt$v.dll tests/linux/pe/rtdll.c \
+                -Wl,--start-group -lgcc_eh -lgcc $D/librtabort.a $D/libsehk32.a -Wl,--end-group
+        done
+        $W $WF -DMARK='"marker-cxxthrow"' -DFAKEIMP=_CxxThrowException -o $D/cxxthrow.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakevcr.a
     fi
     exec sh tests/linux/pe/check.sh $T "$(pwd)"
     ;;

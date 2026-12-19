@@ -26,6 +26,7 @@
 
 #include "../../../hsml.h"
 #include "files.hpp"
+#include "unwind.hpp"
 #include "image.hpp"
 #include "shims.hpp"
 #include "tls.hpp"
@@ -267,7 +268,6 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
     file.clear(); file.shrink_to_fit();
     // every import is resolved before any code of the DLL runs; the first that is not known refuses it, by name
     for (const Import& imp : img.imports) {
-        if (IsUnwinder(imp.name)) { fail(log, logCap, reason, reasonCap, "import " + imp.display() + " is not supported (exception unwinding)"); return nullptr; }
         bool bridgeFail = false;
         void* fn = Resolve(imp, bridgeFail);
         if (!fn) { fail(log, logCap, reason, reasonCap, bridgeFail ? std::string(thunk_failure()) : "import " + imp.display() + " is not supported"); return nullptr; }
@@ -318,6 +318,7 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
     snprintf(m.path, sizeof m.path, "%s", path);
     // registered before DllMain runs (it may be the code that faults: the crash handler names <dll>+0x<offset> from
     // the registry); a refusal takes it back out
+    unwind_publish(slot, img, path);   // the unwinder finds this DLL's .pdata from here on (refuse takes it back)
     g_count.store(slot + 1, std::memory_order_release);
     auto refuse = [&](const std::string& why0, const std::string& player) {
         // what the DLL opened in DllMain goes first: its base is free for the next DLL as soon as the image unmaps. Lock order:
@@ -326,6 +327,7 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
         // thread: files_forget_owner releases it first.
         const std::string why = why0 + files_forget_owner(m.base);   // (said in the load-failure line: Say is silent before the first HsmlInit)
         g_count.store(slot, std::memory_order_release);
+        unwind_withdraw(slot);
         m.base = m.size = 0;
         DropRoot(m);
         fail(log, logCap, reason, reasonCap, why);
@@ -408,5 +410,6 @@ bool ModuleRootOf(uint64_t a, std::string& root) {
 }
 
 void NoteToLog(const char* text) { Say(text); }
+void LogRaw(const char* text) { if (g_core) g_core->Log(nullptr, text); }
 
 }  // namespace pe

@@ -64,7 +64,5 @@ bool FindExport(const Mapped& m, const char* name, uint32_t& rva);
 // Section protections (headers read-only). False, with err: an mprotect failed. A section both writable and executable
 // is mapped as asked; wx then names it (else empty) for the caller to log.
 bool Protect(Mapped& m, std::string& err, std::string& wx);
-// Names the C++/SEH unwinder imports (not supported).
-bool IsUnwinder(const std::string& name);
 
 }  // namespace pe

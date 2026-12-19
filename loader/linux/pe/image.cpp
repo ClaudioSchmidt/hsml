@@ -315,12 +315,6 @@ std::string Import::display() const { return dll + "!" + (byOrdinal ? "#" + std:
 
 Mapped::~Mapped() { if (base) munmap(base, size); }
 
-bool IsUnwinder(const std::string& n) {
-    static const char* const pre[] = {"RtlUnwind", "RtlVirtualUnwind", "__C_specific_handler", "_CxxThrowException", "__CxxFrameHandler", "_Unwind_"};
-    for (const char* p : pre) if (n.compare(0, strlen(p), p) == 0) return true;
-    return false;
-}
-
 bool InCode(const Mapped& m, uint32_t rva) {
     for (const Section& sc : m.secs)
         if ((sc.chars & kScnExec) && rva >= sc.va && rva - sc.va < (sc.vsize ? sc.vsize : sc.rawSize)) return true;

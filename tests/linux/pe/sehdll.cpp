@@ -1,0 +1,115 @@
+// A mod DLL for the exception-dispatch cases of check.sh (loader/linux/pe/unwind.cpp): hand-made frames in sehasm.S
+// (every unwind-code kind, handlers, a chained entry) driven by the handlers here. One scenario per build, chosen with
+// -DS_<NAME>; each one logs its steps with api->Log("seh", ...) and check.sh compares the sequence.
+//   S_THREE   an exception accepted three frames up: termination handlers in order, every nonvolatile register back
+//   S_CHAIN   the same through a frame whose unwind data is chained
+//   S_RESUME  a cleanup handler (during the unwind) goes to its landing pad, which raises again (_Unwind_Resume's shape)
+//   S_INNER   a handler raises another exception while the search is running; the frames above accept that one
+//   S_DEEP    a handler that raises in every call: the nesting stops at 64
+//   S_NOH     nobody handles it
+//   S_CAP     nobody handles it, 10100 frames down
+//   S_HZ      (with HZ_<n> in hostile.S) the same, through unwind data that is not what it should be
+//   S_VU      RtlLookupFunctionEntry + RtlVirtualUnwind on a captured context
+#include "hsml.h"
+
+typedef unsigned long long u64;
+typedef unsigned u32;
+
+extern "C" {
+__declspec(dllimport) void RaiseException(u32, u32, u32, const u64*);
+__declspec(dllimport) void RtlUnwindEx(void*, void*, void*, void*, void*, void*);
+__declspec(dllimport) void RtlCaptureContext(void*);
+__declspec(dllimport) void* RtlLookupFunctionEntry(u64, u64*, void*);
+__declspec(dllimport) void* RtlVirtualUnwind(u32, u64, u64, void*, void*, void**, u64*, void*);
+}
+
+struct EXC { u32 code, flags; EXC* rec; void* addr; u32 n; u64 info[15]; };
+struct DC { u64 ControlPc, ImageBase; void* FunctionEntry; u64 Establisher; u64 TargetIp; void* Ctx; void* Lang; void* Data; void* Hist; };
+
+static const HsmlApi* g_api;
+extern "C" {
+void* g_callee;   // what top3 / top_nh call
+void* g_land;     // where h_accept unwinds to
+void seh_log(const char* s) { g_api->Log("seh", s); }
+void top3(); void top_nh(); void mid2(); void chn(); void frameB(); void frameC(); void frameD();
+void raiser(); void recn(u32); void hz_raise();
+extern char top3_land[], frameB_land[];
+
+int h_accept(EXC* r, void* est, void*, DC* dc) {
+    if (r->flags & 2) { seh_log("BUG: the accepting handler was called during an unwind"); return 1; }
+    seh_log("accept: search");
+    RtlUnwindEx(est, g_land, r, nullptr, dc->Ctx, dc->Hist);
+    seh_log("BUG: RtlUnwindEx returned");
+    return 1;
+}
+int h_term1(EXC* r, void*, void*, DC*) { seh_log((r->flags & 2) ? "term: mid1" : "BUG: term mid1 in the search"); return 1; }
+int h_term2(EXC* r, void*, void*, DC*) { seh_log((r->flags & 2) ? "term: mid2" : "BUG: term mid2 in the search"); return 1; }
+static int g_cl;
+int h_cleanup(EXC* r, void* est, void*, DC* dc) {
+    if (!(r->flags & 2)) { seh_log("BUG: cleanup handler in the search"); return 1; }
+    if (g_cl++ == 0) {
+        seh_log("cleanup: to its landing pad");
+        RtlUnwindEx(est, frameB_land, r, nullptr, dc->Ctx, dc->Hist);
+        seh_log("BUG: RtlUnwindEx returned");
+    } else seh_log("cleanup: passes");
+    return 1;
+}
+int h_inner(EXC* r, void*, void*, DC*) {
+    if (r->flags & 2) return 1;
+    if (r->code == 0xE0000001u) {
+        seh_log("inner: raises another from the handler");
+        RaiseException(0xE0000002u, 0, 0, nullptr);
+        seh_log("BUG: RaiseException returned");
+    } else seh_log("inner: the second exception passes");
+    return 1;
+}
+int h_always(EXC* r, void*, void*, DC*) {
+    if (r->flags & 2) return 1;
+    seh_log("deep: raise");
+    RaiseException(0xE0000003u, 0, 0, nullptr);
+    return 1;
+}
+}
+
+#ifdef S_VU
+static void __attribute__((noinline)) probe() {
+    alignas(16) char c[0x4d0];
+    RtlCaptureContext(c);
+    u64 rip = *reinterpret_cast<u64*>(c + 0xf8), sp = *reinterpret_cast<u64*>(c + 0x98), base = 0, est = 0;
+    void* rf = RtlLookupFunctionEntry(rip, &base, nullptr);
+    void* hd = nullptr;
+    seh_log(rf ? "vu: the entry of the probe is found" : "vu: BUG: no entry");
+    RtlVirtualUnwind(0, base, rip, rf, c, &hd, &est, nullptr);
+    u64 rip2 = *reinterpret_cast<u64*>(c + 0xf8), sp2 = *reinterpret_cast<u64*>(c + 0x98);
+    seh_log(rip2 == reinterpret_cast<u64>(__builtin_return_address(0)) ? "vu: rip is the return address" : "vu: BUG: wrong rip");
+    seh_log(sp2 > sp && sp2 - sp < 0x2000 ? "vu: rsp moved up by the frame" : "vu: BUG: wrong rsp");
+    seh_log(RtlLookupFunctionEntry(0x10, &base, nullptr) == nullptr ? "vu: no entry for a bad address" : "vu: BUG: entry for 0x10");
+}
+#endif
+
+extern "C" int __stdcall DllMain(void*, unsigned long, void*) { return 1; }
+
+extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char*) {
+    g_api = api;
+#if defined(S_THREE)
+    g_callee = reinterpret_cast<void*>(mid2); g_land = top3_land; top3();
+#elif defined(S_CHAIN)
+    g_callee = reinterpret_cast<void*>(chn); g_land = top3_land; top3();
+#elif defined(S_RESUME)
+    g_callee = reinterpret_cast<void*>(frameB); g_land = top3_land; top3();
+#elif defined(S_INNER)
+    g_callee = reinterpret_cast<void*>(frameC); g_land = top3_land; top3();
+#elif defined(S_DEEP)
+    g_callee = reinterpret_cast<void*>(frameD); top_nh();
+#elif defined(S_NOH)
+    g_callee = reinterpret_cast<void*>(raiser); top_nh();
+#elif defined(S_CAP)
+    recn(10100);
+#elif defined(S_HZ)
+    hz_raise();
+#elif defined(S_VU)
+    probe();
+#endif
+    seh_log("returned");
+    return 1;
+}

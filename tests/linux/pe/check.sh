@@ -19,7 +19,7 @@ count() {   # count <text> <n> <what>: the text is in hsml.log exactly n times
     n=$(grep -cF -- "$1" hsml.log)
     if [ "$n" = "$2" ]; then ok "$3"; else no "$3 ($n lines with \"$1\", not $2)"; fi
 }
-host() { LD_PRELOAD=./hsml/libhsml_preload.so ./bin/standin > /dev/null; }   # (relative: LD_PRELOAD splits at spaces)
+host() { LD_PRELOAD=./hsml/libhsml_preload.so timeout 60 ./bin/standin > /dev/null; }   # (relative: LD_PRELOAD splits at spaces)
 hostout() { LD_PRELOAD=./hsml/libhsml_preload.so ./bin/standin > standin.out; }   # (the same, keeping what the stand-in printed)
 said() { if grep -qF -- "$1" standin.out; then ok "$2"; else no "$2 (no \"$1\" in the stand-in's output: $(grep 'main:' standin.out | tr '\n' ' '))"; fi; }
 mod() {   # mod <folder> <file> ...: files are bin/depmod.so (a .so) or a placeholder (a .dll), in hsml/ or hookshot/
@@ -625,6 +625,115 @@ PY
         # a fixed-seed loop of mutated headers, fast: each is refused with a text or maps; the process never dies
         ./bin/pemap --fuzz 50000 1 dll/bad.dll > pemap.out; [ $? -eq 0 ] && ok "pemap: $(cat pemap.out)" || no "pemap fuzz: $(cat pemap.out)"
         ./bin/pemap --fuzz 50000 2 dll/good.dll > pemap.out; [ $? -eq 0 ] && ok "pemap: $(cat pemap.out)" || no "pemap fuzz: $(cat pemap.out)"
+    fi
+
+    # ---- exception dispatch (loader/linux/pe/unwind.cpp): hand-made frames, every unwind-code kind, hostile unwind data ----
+    if [ -f dll/sehthree.dll ]; then
+        # seh <built dll>: the DLL alone in mods/, run once in its own process; $rc is the process's exit status
+        seh() { rm -rf mods marker-*; dll sh "$1" sh.dll; ( host ) 2> /dev/null; rc=$?; }
+        sehlines() { grep -a -F '[seh] ' hsml.log | sed 's/^.*\[seh\] //' | tr '\n' '/'; }
+        sehis() { got=$(sehlines); if [ "$got" = "$1" ]; then ok "$2"; else no "$2 (log: $got)"; fi; }
+        b3() {   # b3 <built dll> <reason> <what>: Behaviour 3: one line naming the DLL offset and the reason, then SIGSEGV's death
+            seh "$1"
+            [ $rc -eq 139 ] && ok "$3: the process dies with SIGSEGV's status" || no "$3: exit status $rc, not 139"
+            count "unhandled C++/SEH exception 0xe0000001 raised at sh.dll+0x" 1 "$3: one Behaviour 3 line, flushed before the death"
+            has "on Linux it cannot pass into HSML or the game ($2)" "$3: the reason is \"$2\""
+        }
+        seh sehthree.dll
+        [ $rc -eq 0 ] && ok "sehthree: the process lives" || no "sehthree: exit status $rc"
+        sehis "accept: search/term: mid1/term: mid2/landed/regs ok/returned/" "sehthree: accepted three frames up; termination handlers in order; rbx rbp rsi rdi r12-r15 xmm6-15 restored (every code kind: push, alloc small and large, frame register, saved register and xmm)"
+        seh sehchain.dll
+        sehis "accept: search/landed/regs ok/returned/" "sehchain: a frame whose unwind data is chained is walked"
+        seh sehresume.dll
+        sehis "accept: search/cleanup: to its landing pad/cleanup: passes/landing pad B/accept: search/cleanup: passes/cleanup: passes/landed/regs ok/returned/" "sehresume: a cleanup landing pad resumes with a fresh raise; a second dispatch after RtlRestoreContext is not blocked"
+        seh sehinner.dll
+        [ $rc -eq 0 ] && ok "sehinner: the process lives" || no "sehinner: exit status $rc"
+        sehis "inner: raises another from the handler/inner: the second exception passes/accept: search/landed/regs ok/returned/" "sehinner: a raise from inside a handler is served by the frames above it"
+        seh sehvu.dll
+        sehis "vu: the entry of the probe is found/vu: rip is the return address/vu: rsp moved up by the frame/vu: no entry for a bad address/returned/" "sehvu: RtlLookupFunctionEntry and RtlVirtualUnwind on DLL code"
+        b3 sehnoh.dll "no handler accepted it: the call chain leaves the DLL images" "sehnoh (no handler)"
+        b3 sehcap.dll "frame cap (10000 frames) reached" "sehcap (frame cap)"
+        seh sehdeep.dll
+        [ $rc -eq 139 ] && ok "sehdeep: dies with SIGSEGV's status" || no "sehdeep: exit status $rc"
+        count "[seh] deep: raise" 64 "sehdeep: exactly 64 nested dispatches are served"
+        has "(exceptions raised inside handlers are nested more than 64 deep)" "sehdeep: the 65th nested raise is Behaviour 3 with its own reason"
+        seh cxxthrow.dll
+        has "sh/hsml/sh.dll: load failed (import VCRUNTIME140.dll!_CxxThrowException is not supported)" "cxxthrow: an imported _CxxThrowException is refused by name"
+        # hostile unwind data: each ends as Behaviour 3 with its own reason, never a crash of the loader
+        b3 hzGOOD.dll "no handler accepted it: the call chain leaves the DLL images" "hzGOOD (control: the same DLL with sound data)"
+        while IFS='|' read -r v r; do b3 "hz$v.dll" "$r" "hz$v"; done <<'HZ'
+VER|unsupported unwind info version
+CNT|unwind code count runs past the end of its section
+OP|invalid unwind code
+RSP|unwind code pushes rsp
+SAVRSP|unwind code saves rsp
+CHIND|indirect unwind data is not supported
+FPREG|unwind info has no usable frame register
+RUN|unwind code runs past its count
+HDATA|handler is not in the image's code
+HOUT|handler is not in the image's code
+LOOP|chained unwind info is too long (a loop?)
+CHEMPTY|chained function entry is empty
+CHMIS|unwind info is misaligned
+CHOUT|unwind info points outside the image
+CHINFOOUT|unwind info points outside the image
+RVA|a function table entry's unwind data is outside the image
+INDIRECT|a function table entry has indirect or misaligned unwind data
+MISALIGN|a function table entry has indirect or misaligned unwind data
+EMPTY|a function table entry is empty or outside the code
+OUTCODE|a function table entry is empty or outside the code
+UNSORT|function table entries overlap or are not sorted
+OVERLAP|function table entries overlap or are not sorted
+HZ
+        # the exception directory itself (data directory 3), edited in a copy of the sound DLL
+        if [ -z "$PY3" ]; then
+            echo "not run (no python3): the hzDIR* exception-directory cases"
+        else
+            while IFS='|' read -r v r; do
+                python3 -I - "dll/hzGOOD.dll" "dll/hzDIR$v.dll" "$v" <<'PY'
+import struct, sys
+src, dst, mode = sys.argv[1:4]
+d = bytearray(open(src, 'rb').read())
+O = struct.unpack_from('<I', d, 60)[0] + 24
+rva, size = struct.unpack_from('<II', d, O + 112 + 24)
+img = struct.unpack_from('<I', d, O + 56)[0]
+if mode == 'SIZE': size += 1                    # not a multiple of 12
+elif mode == 'ALIGN': rva += 1                  # not 4-aligned
+elif mode == 'COUNT': size = (1 << 18) * 12 + 12   # one entry over the cap
+elif mode == 'OUTSIDE': rva = img               # starts at the end of the image
+else: raise SystemExit('mode')
+struct.pack_into('<II', d, O + 112 + 24, rva, size)
+open(dst, 'wb').write(d)
+PY
+                [ $? -eq 0 ] || no "hzDIR$v: could not patch the test DLL"
+                b3 "hzDIR$v.dll" "$r" "hzDIR$v"
+            done <<'DIR'
+SIZE|the exception directory is malformed
+ALIGN|the exception directory is malformed
+COUNT|the exception directory is malformed
+OUTSIDE|the exception directory is outside the image
+DIR
+        fi
+        # a real unwinder runtime (mingw's libgcc_eh, C only, no C++ runtime): the exception code is libgcc's own
+        rt() {   # rt <dll> <reason> <what>
+            seh "$1"
+            [ $rc -eq 139 ] && ok "$3: the process dies with SIGSEGV's status" || no "$3: exit status $rc, not 139"
+            count "unhandled C++/SEH exception 0x20474343 raised at sh.dll+0x" 1 "$3: one Behaviour 3 line"
+            has "on Linux it cannot pass into HSML or the game ($2)" "$3: the reason is \"$2\""
+        }
+        rt rtRAISE.dll "no handler accepted it: the call chain leaves the DLL images" "rtRAISE (_Unwind_RaiseException through three cleanup frames)"
+        count "[rt] cleanup:" 0 "rtRAISE: no cleanup ran (the search phase found no catch, as on Windows)"
+        rt rtFORCED.dll "RtlUnwindEx: an exit unwind (no target frame) is not supported" "rtFORCED (_Unwind_ForcedUnwind)"
+        has "[rt] cleanup: frame 3" "rtFORCED: the cleanup of the raising frame ran before the exit unwind was refused"
+        echo "not run   rtFORCED catch by stop function (libgcc's forced unwind ends in an RtlUnwindEx exit unwind: no decision yet to support it)"
+        if [ -n "${HSML_LLVM_MINGW:-}" ]; then
+            echo "not run   real-runtime DLLs with llvm-mingw libunwind (needs slice 02: fflush, getenv, __acrt_iob_func, __mingw_fprintf, __gcc_personality_seh0)"
+        else
+            echo "not run   real-runtime DLLs with llvm-mingw libunwind (HSML_LLVM_MINGW unset)"
+        fi
+        rm -rf mods marker-*
+    else
+        echo "not run   exception dispatch (mingw g++ missing, so no seh DLLs)"
     fi
 fi
 
