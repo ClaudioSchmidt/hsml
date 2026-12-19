@@ -190,7 +190,10 @@ int PageRegister(const HsmlApi* core, const char* mod, const HsmlMenuPage* wp) {
     if (!core || !core->MenuRegister || !mod || !wp) return 0;
     uint32_t size = wp->size;   // (the first read: 4 bytes the DLL promised)
     if (size < offsetof(HsmlMenuPage, Overlay) || !wp->Draw) return 0;
-    if (g_npages.load() >= kMaxPages) return 0;
+    {   // (the count is read under the lock that guards it, as the later checks do)
+      std::lock_guard<std::mutex> g(g_mu);
+      if (g_npages.load() >= kMaxPages) return 0;
+    }
     if (!ThunksReady()) return 0;
     size_t n = size < sizeof(HsmlMenuPage) ? size : sizeof(HsmlMenuPage);
     HsmlMenuPage d = {};

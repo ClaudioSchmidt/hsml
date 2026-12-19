@@ -34,6 +34,7 @@
 #include <string>
 #include <vector>
 
+#include "clip.hpp"
 #include "files.hpp"
 #include "funcsyms.hpp"
 #include "pe.hpp"
@@ -786,7 +787,7 @@ u32 sh_flush_icache(u64, void*, u64) { return 1; }
 
 // The system DLLs a mod may ask for by name: an opaque handle, good for GetProcAddress (which then searches the shim table of
 // that family) and for nothing else. The address of a static byte per family is the handle.
-char g_sysHandle[3];
+char g_sysHandle[3];   // (CRT, K32, BCR only: USER32 and SHELL32 are not answered to GetModuleHandle)
 bool ieq_ext(const char* a, const char* b) { return strcasecmp(a, b) == 0; }
 // The family of a module name, with or without ".dll"; -1: not a system DLL we answer for.
 int sys_family(std::string n) {
@@ -1217,6 +1218,11 @@ void* resolve_named(Cls cls, const std::string& name, bool& bridgeFail) {
     for (size_t i = 0; i < n; i++)
       if (t[i].cls == cls && name == t[i].name) { r = thunk_of(t[i].fn, t[i].thunk); found = true; break; }
   }
+  if (!found) {
+    size_t n; RtEntry* t = clip_table(n);
+    for (size_t i = 0; i < n; i++)
+      if (t[i].cls == cls && name == t[i].name) { r = thunk_of(t[i].fn, t[i].thunk); found = true; break; }
+  }
   if (found && !r) bridgeFail = true;
   return r;
 }
@@ -1235,6 +1241,8 @@ void* Resolve(const Import& imp, bool& bridgeFail) {
   if (dll.size() > 15 && strncasecmp(dll.c_str(), "api-ms-win-crt-", 15) == 0) cls = CRT;
   else if (strcasecmp(dll.c_str(), "KERNEL32.dll") == 0) cls = K32;
   else if (strcasecmp(dll.c_str(), "bcrypt.dll") == 0) cls = BCR;
+  else if (strcasecmp(dll.c_str(), "USER32.dll") == 0) cls = USR;
+  else if (strcasecmp(dll.c_str(), "SHELL32.dll") == 0) cls = SHL;
   else return nullptr;
   if (cls == K32)   // the four that run on the Windows stack and need their own entry code (unwind.cpp)
     if (void* r = unwind_raw(imp.name.c_str())) return r;

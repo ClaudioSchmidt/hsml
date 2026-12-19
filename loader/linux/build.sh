@@ -355,6 +355,19 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         $W $WF -DMARK='"marker-dmn"' -DNODLLCALLS -o $D/dmthreadoff.dll tests/linux/pe/dmthread.cpp $D/libdmk32.a
         # a refused HsmlInit with a thread of its own still running (tls_refuse keeps that thread's TLS blocks)
         $W $WF -o $D/refusedll.dll tests/linux/pe/refusedll.cpp $D/libthk32.a
+        # clipboard and shell (loader/linux/pe/clip.cpp): tests/linux/pe/clipdll.cpp, and the same source with only ShellExecuteW;
+        # mingw g++ here, llvm-mingw's clang++ below (the same import libraries)
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nGlobalAlloc\nGlobalFree\nGlobalLock\nGlobalUnlock\nGlobalSize\nCreateThread\nWaitForSingleObject\nCloseHandle\n' > $D/clk32.def
+        printf 'LIBRARY USER32.dll\nEXPORTS\nOpenClipboard\nCloseClipboard\nEmptyClipboard\nSetClipboardData\nGetClipboardData\n' > $D/clusr.def
+        printf 'LIBRARY SHELL32.dll\nEXPORTS\nShellExecuteW\n' > $D/clshl.def
+        for n in clk32 clusr clshl; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
+        $W $WF -o $D/clipdll.dll tests/linux/pe/clipdll.cpp $D/libclk32.a $D/libclusr.a $D/libclshl.a
+        $W $WF -DS_SHELLONLY -o $D/shelldll.dll tests/linux/pe/clipdll.cpp $D/libclk32.a $D/libclusr.a $D/libclshl.a
+        if [ -n "${HSML_LLVM_MINGW:-}" ] && [ -x "$HSML_LLVM_MINGW/bin/x86_64-w64-mingw32-clang++" ]; then
+            LWF="-O1 -std=c++17 -Wall -I. -fno-builtin -fno-exceptions -fno-asynchronous-unwind-tables -shared -nostartfiles -nostdlib -Wl,-e,DllMain -Wl,--dynamicbase -Wl,--image-base=0x10000000"
+            "$HSML_LLVM_MINGW/bin/x86_64-w64-mingw32-clang++" $LWF -o $D/clipdlll.dll tests/linux/pe/clipdll.cpp $D/libclk32.a $D/libclusr.a $D/libclshl.a
+            "$HSML_LLVM_MINGW/bin/x86_64-w64-mingw32-clang++" $LWF -DS_SHELLONLY -o $D/shelldlll.dll tests/linux/pe/clipdll.cpp $D/libclk32.a $D/libclusr.a $D/libclshl.a
+        fi
         # (what glibc's libm gives for the same inputs, as bit patterns: check.sh compares the DLL's line with it)
         $CC -O0 -fno-builtin -Wall $COMPAT -o $T/bin/libmbits tests/linux/pe/libmbits.c -lm
         $CC -O0 -fno-builtin -Wall $COMPAT -o $T/bin/cxxmath tests/linux/pe/cxxmath.c -lm

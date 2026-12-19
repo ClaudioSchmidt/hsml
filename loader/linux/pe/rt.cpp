@@ -21,6 +21,7 @@
 #include <climits>
 #include <cstdio>
 #include <mutex>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -226,12 +227,12 @@ void sh_output_debug(const char*) {}
 // Moveable memory is not moved: the "handle" is the block's address and GlobalLock gives the same address. Only blocks made
 // here are accepted back. A request over 4 GiB fails with ERROR_NOT_ENOUGH_MEMORY.
 std::mutex g_gMu;
-std::set<void*>& gset() { static std::set<void*> s; return s; }
+std::map<void*, u64>& gset() { static std::map<void*, u64> s; return s; }   // block -> the size asked for
 void* sh_global_alloc(u32 flags, u64 size) {
   if (size > (1ull << 32)) { err(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
   void* p = (flags & 0x40) ? calloc(1, size ? size : 1) : malloc(size ? size : 1);
   if (!p) { err(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
-  try { std::lock_guard<std::mutex> g(g_gMu); gset().insert(p); } catch (...) { free(p); err(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
+  try { std::lock_guard<std::mutex> g(g_gMu); gset().emplace(p, size); } catch (...) { free(p); err(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
   return p;
 }
 bool g_known(void* p) { std::lock_guard<std::mutex> g(g_gMu); return gset().count(p) != 0; }
@@ -241,6 +242,13 @@ void* sh_global_free(void* p) {
 }
 void* sh_global_lock(void* p) { if (!g_known(p)) { err(ERR_INVALID_HANDLE); return nullptr; } return p; }
 int sh_global_unlock(void* p) { if (!g_known(p)) { err(ERR_INVALID_HANDLE); return 0; } err(0); return 0; }
+// GlobalSize: the size asked for. A handle that is not a live block of ours is 0 with ERROR_INVALID_HANDLE; a live block of
+// size 0 is 0 and the last error is cleared, so the two can be told apart as the documentation says.
+u64 sh_global_size(void* p) {
+  u64 n;
+  if (!global_size(p, n)) { err(ERR_INVALID_HANDLE); return 0; }
+  err(0); return n;
+}
 
 // ---- code pages ----------------------------------------------------------------------------------------------------------
 // CP_UTF8 (65001) and CP_ACP (0, which is UTF-8 here) are supported; every other code page is ERROR_INVALID_PARAMETER.
@@ -618,7 +626,7 @@ RtEntry g_rt[] = {
   R(K32, "GetSystemTimeAsFileTime", &sh_filetime), R(K32, "GetLocalTime", &sh_local_time), R(K32, "GetTickCount", &sh_tick_count),
   R(K32, "IsDebuggerPresent", &sh_is_debugger), R(K32, "OutputDebugStringA", &sh_output_debug),
   R(K32, "GlobalAlloc", &sh_global_alloc), R(K32, "GlobalFree", &sh_global_free), R(K32, "GlobalLock", &sh_global_lock),
-  R(K32, "GlobalUnlock", &sh_global_unlock),
+  R(K32, "GlobalUnlock", &sh_global_unlock), R(K32, "GlobalSize", &sh_global_size),
   R(K32, "MultiByteToWideChar", &sh_mb2wc), R(K32, "WideCharToMultiByte", &sh_wc2mb),
   R(CRT, "_aligned_malloc", &sh_aligned_malloc), R(CRT, "_aligned_free", &sh_aligned_free), R(CRT, "_assert", &sh_assert),
   R(CRT, "_errno", &sh_errno), R(CRT, "strerror", &sh_strerror),
@@ -643,6 +651,18 @@ RtEntry g_rt[] = {
 };
 
 }  // namespace
+
+bool global_size(const void* p, uint64_t& n) {
+  std::lock_guard<std::mutex> g(g_gMu);
+  auto it = gset().find(const_cast<void*>(p));
+  if (it == gset().end()) return false;
+  n = it->second; return true;
+}
+void* global_new(uint64_t n) { return sh_global_alloc(0, n); }
+bool global_release(void* p) {
+  { std::lock_guard<std::mutex> g(g_gMu); if (!gset().erase(p)) return false; }
+  free(p); return true;
+}
 
 void fls_thread_exit() {
   // The callbacks may set values again: a few rounds, as Windows does (it gives up after 4).

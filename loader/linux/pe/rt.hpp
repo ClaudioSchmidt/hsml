@@ -8,7 +8,7 @@
 
 namespace pe {
 
-enum Cls { CRT, K32, BCR };
+enum Cls { CRT, K32, BCR, USR, SHL };   // USR: USER32, SHL: SHELL32 (clip.cpp)
 struct RtEntry { const char* name; const void* fn; Cls cls; void* thunk; };
 RtEntry* rt_table(size_t& n);
 
@@ -20,6 +20,14 @@ void fls_thread_exit();
 std::string utf16_to_utf8(const uint16_t* s, size_t n);
 // UTF-8 to UTF-16; an invalid sequence becomes one U+FFFD per bad byte (overlongs, surrogates and > U+10FFFF included).
 std::u16string utf8_to_utf16(const char* s, size_t n);
+
+// The blocks GlobalAlloc made and has not freed, for the clipboard (clip.cpp). Every call takes the same lock as GlobalAlloc.
+// global_size: the requested size of a live block (false: not one of ours, nothing written). global_new: a block that is
+// tracked like GlobalAlloc's (nullptr when out of memory; no last error is set). global_release: untracks and frees a live
+// block (false: not one of ours).
+bool global_size(const void* p, uint64_t& n);
+void* global_new(uint64_t n);
+bool global_release(void* p);
 
 // shims.cpp's printf engine on a Win64 va_list: wide=true is the wprintf family (fmt is UTF-8 here, a plain %s / %c are wide).
 std::string format_win_ext(const char* fmt, const char* va, bool wide);

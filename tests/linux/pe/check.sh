@@ -738,6 +738,49 @@ PY
         echo "not run   thread cases (mingw g++ missing, so no thread DLLs)"
     fi
 
+    # ---- clipboard and shell (loader/linux/pe/clip.cpp): clipdll.dll runs the rules in HsmlInit, one "[clip] <label> ok" line each ----
+    # clipcase <tag> <clip dll> <shell-only dll>: the two DLLs together in one process
+    clipcase() {
+        rm -rf mods marker-*; dll clip "$2" clip.dll; dll shl "$3" shl.dll
+        thost; rc=$?
+        [ $rc -eq 0 ] && ok "clipboard ($1): the process lives (exit $rc)" || no "clipboard ($1): exit status $rc"
+        has "clip/hsml/clip.dll: loaded through the PE loader" "clipboard ($1): the DLL loads (USER32, SHELL32 and the KERNEL32 imports are all in the loader)"
+        has "shl/hsml/shl.dll: loaded through the PE loader" "clipboard ($1): the shell-only DLL loads"
+        for l in "shell null args" "shell url" \
+                 "size live block" "size zero block" "size zero block sets no error" "size unknown handle" "size unknown handle error" "size null handle" "size null handle error" "size freed block" "size freed block error" \
+                 "close unopened" "close unopened error" "empty unopened" "empty unopened error" "get unopened" "get unopened error" "set unopened" "set unopened error" "set unopened keeps the caller's block" \
+                 "open" "set without empty" "set without empty error" "set without empty keeps the caller's block" \
+                 "other thread open" "other thread open error" "other thread close" "other thread close error" "other thread empty" "other thread empty error" \
+                 "other thread get" "other thread get error" "other thread set" "other thread set error" "open again by the owner" "empty" \
+                 "set other format" "set other format error" "set null handle" "set null handle error" "set untracked handle" "set untracked handle error" "refusals keep the caller's block" \
+                 "set over the cap" "set over the cap error" "over the cap keeps the caller's block" "set at the cap" "empty again" "handle of the cap-sized text ends with the next empty" \
+                 "set text" "set text hands the block to the clipboard" "the old handle is invalid" "get text is the handle set returned" "get text holds hello" \
+                 "get unicode is made from text" "get unicode is stable" "get absent format is NULL with no error" "get unsupported format 0 is NULL" \
+                 "replace text" "the replaced handle is valid until empty" "the unicode made from the old text is gone" "explicit unicode keeps its own text" "explicit text is not replaced by the unicode" \
+                 "empty to forget" "empty ends every handle" "empty leaves nothing to get" \
+                 "set unicode" "text made from unicode is UTF-8" "empty again 2" "set text 2" "unicode made from UTF-8 text" "empty again 3" "text stops at the first NUL" "empty again 4" \
+                 "text without a terminator gets one" "empty again 5" "bad UTF-8 becomes U+FFFD in the unicode text" \
+                 "close" "close twice" "close twice error" "get after close" "reopen" "the data stays through a close" "set after reopen without empty" "close 2" \
+                 "a thread opens and ends" "open after the owner thread ended" "close 3" "other thread open when free"; do
+            has "[clip] $l ok" "clipboard ($1): $l"
+        done
+        n=$(grep -a -c -F ' FAIL' hsml.log); [ "$n" = 0 ] && ok "clipboard ($1): no rule logged FAIL" || no "clipboard ($1): $n FAIL lines"
+        count "clip.dll: ShellExecuteW is not supported (refused with SE_ERR_ACCESSDENIED)" 1 "clipboard ($1): three ShellExecuteW calls from clip.dll, one log line"
+        count "ShellExecuteW is not supported (refused with SE_ERR_ACCESSDENIED)" 2 "clipboard ($1): one ShellExecuteW line per mod, two in all"
+        count "shl.dll: ShellExecuteW is not supported (refused with SE_ERR_ACCESSDENIED)" 1 "clipboard ($1): the line is named for shl.dll"
+        rm -rf mods marker-*
+    }
+    if [ -f dll/clipdll.dll ] && [ -f dll/shelldll.dll ]; then
+        clipcase mingw clipdll.dll shelldll.dll
+    else
+        echo "not run   clipboard and shell cases (mingw g++ missing, so no clipdll.dll)"
+    fi
+    if [ -f dll/clipdlll.dll ] && [ -f dll/shelldlll.dll ]; then
+        clipcase llvm clipdlll.dll shelldlll.dll
+    else
+        echo "not run   clipboard and shell cases with llvm-mingw (HSML_LLVM_MINGW unset or without clang++)"
+    fi
+
     # ---- exception dispatch (loader/linux/pe/unwind.cpp): hand-made frames, every unwind-code kind, hostile unwind data ----
     if [ -f dll/sehthree.dll ]; then
         # seh <built dll>: the DLL alone in mods/, run once in its own process; $rc is the process's exit status
