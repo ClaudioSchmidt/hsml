@@ -811,7 +811,9 @@ u64 sh_get_proc_address(u64 mod, const char* name) {
   if (n > 512) { set_last_error(ERR_PROC_NOT_FOUND); return 0; }
   for (int fam = 0; fam < 3; fam++)
     if (mod == (u64)&g_sysHandle[fam]) {
-      const void* t = find_system_fn(fam, name);
+      // The unwind entry points are bound for imports by unwind_raw (not in the tables): hand out the same addresses here.
+      const void* t = fam == 1 ? unwind_raw(name) : nullptr;
+      if (!t) t = find_system_fn(fam, name);
       if (!t) { set_last_error(ERR_PROC_NOT_FOUND); return 0; }
       return (u64)t;
     }
@@ -1121,19 +1123,19 @@ Entry g_table[] = {
 
 // A thunk for a table row (made on first use; the caller holds g_thunkMu).
 std::mutex g_thunkMu;
-void* thunk_of(const void* fn, int kind, void*& slot) {
-  if (!slot) slot = kind == 1 ? make_win_thunk_float(fn) : make_win_thunk(fn);
+void* thunk_of(const void* fn, void*& slot) {
+  if (!slot) slot = make_win_thunk(fn);
   return slot;
 }
 void* resolve_named(Cls cls, const std::string& name, bool& bridgeFail) {
   std::lock_guard<std::mutex> g(g_thunkMu);
   void* r = nullptr; bool found = false;
   for (Entry& e : g_table)
-    if (e.cls == cls && name == e.name) { r = thunk_of(e.fn, 0, e.thunk); found = true; break; }
+    if (e.cls == cls && name == e.name) { r = thunk_of(e.fn, e.thunk); found = true; break; }
   if (!found) {
     size_t n; RtEntry* t = rt_table(n);
     for (size_t i = 0; i < n; i++)
-      if (t[i].cls == cls && name == t[i].name) { r = thunk_of(t[i].fn, t[i].kind, t[i].thunk); found = true; break; }
+      if (t[i].cls == cls && name == t[i].name) { r = thunk_of(t[i].fn, t[i].thunk); found = true; break; }
   }
   if (found && !r) bridgeFail = true;
   return r;

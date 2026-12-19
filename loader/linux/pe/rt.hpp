@@ -9,8 +9,7 @@
 namespace pe {
 
 enum Cls { CRT, K32, BCR };
-// kind 0: integer / pointer arguments (make_win_thunk); kind 1: float / double arguments and result (make_win_thunk_float).
-struct RtEntry { const char* name; const void* fn; Cls cls; int kind; void* thunk; };
+struct RtEntry { const char* name; const void* fn; Cls cls; void* thunk; };
 RtEntry* rt_table(size_t& n);
 
 // UTF-16 to UTF-8; a lone surrogate (either half) becomes U+FFFD (EF BF BD), deterministically. Never throws beyond bad_alloc.

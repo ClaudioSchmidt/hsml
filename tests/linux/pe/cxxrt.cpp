@@ -118,6 +118,15 @@ static int cmp_int(const void* a, const void* b) { int x = *static_cast<const in
 static int g_dtor;
 static void fls_dtor(void* v) { g_dtor += static_cast<int>(reinterpret_cast<u64>(v)); }
 
+static u64* g_re_once; static int g_re_inner = -9, g_re_calls; static u32 g_re_err;
+static int once_rec(void*, void*, void** ctx) {   // calls InitOnceExecuteOnce on its own word from inside its callback
+    g_re_calls++; SetLastError(0);
+    g_re_inner = InitOnceExecuteOnce(g_re_once, once_cb, nullptr, ctx); g_re_err = GetLastError();
+    *ctx = reinterpret_cast<void*>(0x80); return 1;
+}
+static char* rv(char* o, long long r, u32 e) { o = puts_(o, r); o = put(o, "/"); return putn(o, e, 10); }   // "<result>/<last error>"
+static u16 g_digits[5100];
+
 static float fb(float v) { return v; }
 static char* hexf(char* o, float f) { u32 u; __builtin_memcpy(&u, &f, 4); o = put(o, "0x"); return putn(o, u, 16); }
 static char* hexd(char* o, double d) { u64 u; __builtin_memcpy(&u, &d, 8); o = put(o, "0x"); return putn(o, u, 16); }
@@ -125,6 +134,12 @@ static char* hexd(char* o, double d) { u64 u; __builtin_memcpy(&u, &d, 8); o = p
 static int vscan(const char* s, const char* fmt, ...) {
     __builtin_va_list ap; __builtin_va_start(ap, fmt);
     int r = __stdio_common_vsscanf(0, s, ~0ull, fmt, nullptr, reinterpret_cast<char*>(ap));
+    __builtin_va_end(ap);
+    return r;
+}
+static int vscan_len(const char* s, u64 len, const char* fmt, ...) {
+    __builtin_va_list ap; __builtin_va_start(ap, fmt);
+    int r = __stdio_common_vsscanf(0, s, len, fmt, nullptr, reinterpret_cast<char*>(ap));
     __builtin_va_end(ap);
     return r;
 }
@@ -168,6 +183,19 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(o, ", second "); o = putn(o, r2, 10); o = put(o, " ctx "); o = putn(o, reinterpret_cast<u64>(c2), 16);
         o = put(o, ", callback ran "); o = putn(o, static_cast<u64>(runs), 10); o = put(o, " times for them; failing callback "); o = putn(o, r3, 10);
         o = put(o, " then retry "); o = putn(o, r4, 10); o = put(o, " ctx "); o = putn(o, reinterpret_cast<u64>(c3), 16);
+        emit(b, o);
+    }
+    {   // a word that is not 0, 1 or 2|ctx fails at once; a call from inside its own callback fails instead of waiting for itself
+        int before = g_once_runs;
+        u64 w3 = 3, w4 = 4; void* c = nullptr;
+        SetLastError(0); int r3 = InitOnceExecuteOnce(&w3, once_cb, reinterpret_cast<void*>(0x10), &c); u32 e3 = GetLastError();
+        SetLastError(0); int r4 = InitOnceExecuteOnce(&w4, once_cb, reinterpret_cast<void*>(0x10), &c); u32 e4 = GetLastError();
+        int ran = g_once_runs - before;
+        u64 wr = 0; g_re_once = &wr; void* cr = nullptr;
+        int outer = InitOnceExecuteOnce(&wr, once_rec, nullptr, &cr);
+        o = put(b, "once hostile: word 3 "); o = rv(o, r3, e3); o = put(o, ", word 4 "); o = rv(o, r4, e4); o = put(o, ", callback ran "); o = putn(o, static_cast<u64>(ran), 10);
+        o = put(o, ", recursion inner "); o = rv(o, g_re_inner, g_re_err); o = put(o, " calls "); o = putn(o, static_cast<u64>(g_re_calls), 10);
+        o = put(o, " outer "); o = putn(o, static_cast<u64>(outer), 10); o = put(o, " ctx "); o = putn(o, reinterpret_cast<u64>(cr), 16);
         emit(b, o);
     }
     {
@@ -215,6 +243,15 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         OutputDebugStringA("cxxrt debug string");
         emit(b, o);
     }
+    {   // the four unwind entry points are also found by name on the KERNEL32 handle (the same ones the import binder gives)
+        void* k32 = GetModuleHandleA("kernel32.dll");
+        o = put(b, "module raw: RaiseException "); o = putn(o, GetProcAddress(k32, "RaiseException") != nullptr, 10);
+        o = put(o, " RtlUnwindEx "); o = putn(o, GetProcAddress(k32, "RtlUnwindEx") != nullptr, 10);
+        o = put(o, " RtlCaptureContext "); o = putn(o, GetProcAddress(k32, "RtlCaptureContext") != nullptr, 10);
+        o = put(o, " RtlRestoreContext "); o = putn(o, GetProcAddress(k32, "RtlRestoreContext") != nullptr, 10);
+        o = put(o, " RtlNoSuchThing "); o = putn(o, GetProcAddress(k32, "RtlNoSuchThing") != nullptr, 10);
+        emit(b, o);
+    }
     {
         void* h = GlobalAlloc(0x42, 100);   // GMEM_MOVEABLE | GMEM_ZEROINIT
         char* p = static_cast<char*>(GlobalLock(h));
@@ -247,6 +284,23 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(o, ", code page 932 "); o = putn(o, cp, 10); o = put(o, " error "); o = putn(o, ec, 10);
         o = put(o, ", code page 1252 back "); o = putn(o, cp2, 10); o = put(o, " error "); o = putn(o, ec2, 10);
         o = put(o, ", lone surrogate gives U+FFFD "); o = putn(o, bad, 10); o = put(o, " in "); o = putn(o, ln, 10); o = put(o, ", CP_ACP "); o = putn(o, acp, 10);
+        emit(b, o);
+    }
+    {   // flag validation, "<result>/<last error>": UTF-8 takes only MB_ERR_INVALID_CHARS (8) or WC_ERR_INVALID_CHARS (0x80)
+        u16 w[32]; char n[32]; const char* u8 = "A\xc3\xa9"; u16 wi[3] = {'A', 0xE9, 0};
+        SetLastError(0); int a1 = MultiByteToWideChar(65001, 4, u8, -1, w, 32); u32 ea1 = GetLastError();
+        SetLastError(0); int a2 = MultiByteToWideChar(65001, 0x7777, u8, -1, w, 32); u32 ea2 = GetLastError();
+        SetLastError(0); int a3 = MultiByteToWideChar(65001, 8, u8, -1, w, 32); u32 ea3 = GetLastError();
+        SetLastError(0); int b1 = WideCharToMultiByte(65001, 4, wi, -1, n, 32, nullptr, nullptr); u32 eb1 = GetLastError();
+        SetLastError(0); int b2 = WideCharToMultiByte(65001, 0x7777, wi, -1, n, 32, nullptr, nullptr); u32 eb2 = GetLastError();
+        SetLastError(0); int b3 = WideCharToMultiByte(65001, 0x80, wi, -1, n, 32, nullptr, nullptr); u32 eb3 = GetLastError();
+        SetLastError(0); int c1 = WideCharToMultiByte(0, 0x80, wi, -1, n, 32, nullptr, nullptr); u32 ec1 = GetLastError();
+        SetLastError(0); int c2 = MultiByteToWideChar(0, 0x7777, u8, -1, w, 32); u32 ec2 = GetLastError();
+        SetLastError(0); int c3 = MultiByteToWideChar(0, 8, u8, -1, w, 32); u32 ec3 = GetLastError();
+        SetLastError(0); int c4 = WideCharToMultiByte(0, 0x400, wi, -1, n, 32, nullptr, nullptr); u32 ec4 = GetLastError();
+        o = put(b, "multibyte flags: utf8 mb 4 "); o = rv(o, a1, ea1); o = put(o, ", mb 7777 "); o = rv(o, a2, ea2); o = put(o, ", mb 8 "); o = rv(o, a3, ea3);
+        o = put(o, ", wc 4 "); o = rv(o, b1, eb1); o = put(o, ", wc 7777 "); o = rv(o, b2, eb2); o = put(o, ", wc 80 "); o = rv(o, b3, eb3);
+        o = put(o, "; acp wc 80 "); o = rv(o, c1, ec1); o = put(o, ", mb 7777 "); o = rv(o, c2, ec2); o = put(o, ", mb 8 "); o = rv(o, c3, ec3); o = put(o, ", wc 400 "); o = rv(o, c4, ec4);
         emit(b, o);
     }
     // ---- CRT strings and conversions ----
@@ -306,6 +360,22 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         o = put(o, " wcstoul "); o = putn(o, wcstoul(big, nullptr, 10), 10); o = put(o, " wcstod*10 "); o = puts_(o, static_cast<long long>(d * 10)); o = put(o, " end "); o = putn(o, static_cast<u64>(e4 - dbl), 10);
         emit(b, o);
     }
+    {   // numeric text longer than 4096 units is consumed whole
+        for (int i = 0; i < 5000; i++) g_digits[i] = '0';
+        g_digits[4999] = '7'; g_digits[5000] = 0;
+        u16 *l1, *l2, *l3, *l4; u32 ul = wcstoul(g_digits, &l1, 10);
+        u64 v1 = wcstoull(g_digits, &l2, 10); long long v2 = wcstoll(g_digits, &l3, 10); int v3 = wcstol(g_digits, &l4, 10);
+        for (int i = 0; i < 5000; i++) g_digits[i] = '0';
+        const char* tail = ".25e1!!"; int k = 5000; while (*tail) g_digits[k++] = static_cast<u16>(*tail++);
+        g_digits[k] = 0;
+        u16* l5; double d = wcstod(g_digits, &l5);
+        o = put(b, "wide long: wcstoull "); o = putn(o, v1, 10); o = put(o, " end "); o = putn(o, static_cast<u64>(l2 - g_digits), 10);
+        o = put(o, " wcstoll "); o = putn(o, static_cast<u64>(v2), 10); o = put(o, " end "); o = putn(o, static_cast<u64>(l3 - g_digits), 10);
+        o = put(o, " wcstol "); o = putn(o, static_cast<u64>(v3), 10); o = put(o, " end "); o = putn(o, static_cast<u64>(l4 - g_digits), 10);
+        o = put(o, " wcstoul "); o = putn(o, ul, 10); o = put(o, " end "); o = putn(o, static_cast<u64>(l1 - g_digits), 10);
+        o = put(o, " wcstod*10 "); o = putn(o, static_cast<u64>(d * 10), 10); o = put(o, " end "); o = putn(o, static_cast<u64>(l5 - g_digits), 10); o = put(o, " of "); o = putn(o, static_cast<u64>(k), 10);
+        emit(b, o);
+    }
     {   // stream calls on a file of the mod folder; check.sh reads wide.txt back
         char path[600]; o = put(path, g_mod); o = put(o, "\\wide.txt"); *o = 0;
         CFile* f = fopen(path, "wb");
@@ -359,6 +429,39 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
         int r4 = vscan("1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16", "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
                        &sink16[0], &sink16[1], &sink16[2], &sink16[3], &sink16[4], &sink16[5], &sink16[6], &sink16[7], &sink16[8], &sink16[9], &sink16[10], &sink16[11], &sink16[12], &sink16[13], &sink16[14], &sink16[15]);
         o = put(o, "; 16 conversions "); o = puts_(o, r4); o = put(o, " last "); o = putn(o, static_cast<u64>(sink16[15]), 10);
+        emit(b, o);
+    }
+    {   // conversions the format rewriting passes through, and the limits
+        int a = 0, nn = -1; int r1 = vscan("12 34", "%d%n", &a, &nn);
+        u64 ptr = 0; int r2 = vscan("0x1f", "%p", &ptr);
+        int x = 0; int r3 = vscan("5 6", "%*d %d", &x);
+        char st[8] = {0}; int r4 = vscan("xyz]a", "%[^]a]", st);
+        char hs[8] = {0}; int r5 = vscan("abc", "%hs", hs);
+        long long i64 = 0; int r6 = vscan("-9000000000", "%I64d", &i64);
+        u64 zu = 0; int r7 = vscan("123456789012", "%zu", &zu);
+        signed char hh = 0; int r8 = vscan("100", "%hhd", &hh);
+        char wb[32]; for (int i = 0; i < 32; i++) wb[i] = 0x55;
+        int r9 = vscan("abcdefghij", "%100s", wb);
+        int touched = 0; for (int i = 0; i < 32; i++) touched += wb[i] != 0x55;
+        int d0 = 0; char c0[4] = {0};
+        int f1 = vscan("1", "%1$d", &d0); int f2 = vscan("a", "%lc", c0); int f3 = vscan("a", "%[]", c0);
+        int sk[16]; for (int i = 0; i < 16; i++) sk[i] = 0;
+        int r10 = vscan("1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24",
+                        "%d %*d %d %*d %d %*d %d %*d %d %*d %d %*d %d %*d %d %*d %d %d %d %d %d %d %d %d",
+                        &sk[0], &sk[1], &sk[2], &sk[3], &sk[4], &sk[5], &sk[6], &sk[7], &sk[8], &sk[9], &sk[10], &sk[11], &sk[12], &sk[13], &sk[14], &sk[15]);
+        int ln = 0; int r11 = vscan_len("12345", 2, "%d", &ln);
+        o = put(b, "sscanf more: n "); o = puts_(o, r1); o = put(o, " "); o = putn(o, static_cast<u64>(nn), 10);
+        o = put(o, ", p "); o = puts_(o, r2); o = put(o, " "); o = putn(o, ptr, 16);
+        o = put(o, ", skip "); o = puts_(o, r3); o = put(o, " "); o = putn(o, static_cast<u64>(x), 10);
+        o = put(o, ", set "); o = puts_(o, r4); o = put(o, " ["); o = put(o, st); o = put(o, "]");
+        o = put(o, ", hs "); o = puts_(o, r5); o = put(o, " ["); o = put(o, hs); o = put(o, "]");
+        o = put(o, ", I64 "); o = puts_(o, r6); o = put(o, " "); o = puts_(o, i64);
+        o = put(o, ", zu "); o = puts_(o, r7); o = put(o, " "); o = putn(o, zu, 10);
+        o = put(o, ", hhd "); o = puts_(o, r8); o = put(o, " "); o = puts_(o, hh);
+        o = put(o, ", wide width "); o = puts_(o, r9); o = put(o, " wrote "); o = putn(o, static_cast<u64>(touched), 10);
+        o = put(o, ", refused "); o = puts_(o, f1); o = put(o, " "); o = puts_(o, f2); o = put(o, " "); o = puts_(o, f3);
+        o = put(o, ", mixed "); o = puts_(o, r10); o = put(o, " second "); o = putn(o, static_cast<u64>(sk[1]), 10); o = put(o, " last "); o = putn(o, static_cast<u64>(sk[15]), 10);
+        o = put(o, ", len "); o = puts_(o, r11); o = put(o, " "); o = putn(o, static_cast<u64>(ln), 10);
         emit(b, o);
     }
     // ---- float: bit patterns, and a callee-saved register must survive ----

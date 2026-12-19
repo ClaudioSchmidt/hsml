@@ -20,7 +20,7 @@ count() {   # count <text> <n> <what>: the text is in hsml.log exactly n times
     if [ "$n" = "$2" ]; then ok "$3"; else no "$3 ($n lines with \"$1\", not $2)"; fi
 }
 host() { LD_PRELOAD=./hsml/libhsml_preload.so timeout 60 ./bin/standin > /dev/null; }   # (relative: LD_PRELOAD splits at spaces)
-hostout() { LD_PRELOAD=./hsml/libhsml_preload.so ./bin/standin > standin.out; }   # (the same, keeping what the stand-in printed)
+hostout() { LD_PRELOAD=./hsml/libhsml_preload.so timeout 60 ./bin/standin > standin.out; }   # (the same, keeping what the stand-in printed)
 said() { if grep -qF -- "$1" standin.out; then ok "$2"; else no "$2 (no \"$1\" in the stand-in's output: $(grep 'main:' standin.out | tr '\n' ' '))"; fi; }
 mod() {   # mod <folder> <file> ...: files are bin/depmod.so (a .so) or a placeholder (a .dll), in hsml/ or hookshot/
     f=$1; shift
@@ -638,19 +638,25 @@ PY
         has "[cxxrt] condvar: timed wait 0 error 1460, waited at least 25 ms yes, less than 2 s yes, wakes fine, switch 1" "cxxrt: a timed condition-variable wait times out with ERROR_TIMEOUT"
         has "[cxxrt] time: qpc frequency 10000000, monotonic yes, filetime after 2020 yes, local year sane yes, ticks nonzero" "cxxrt: the time calls"
         has "[cxxrt] module: own handle 1, export called 4242, unknown export 0 error 127, kernel32 handle 1 GetTickCount found 1, kernel32 unknown 0 error 127, missing module 0 error 126, main image 1, debugger 0" "cxxrt: GetModuleHandleA and GetProcAddress find exports and refuse unknown names"
+        has "[cxxrt] once hostile: word 3 0/87, word 4 0/87, callback ran 0, recursion inner 0/87 calls 1 outer 1 ctx 80" "cxxrt: InitOnce fails at once on a word that is not 0, 1 or 2|ctx, and on a call from inside its own callback"
+        has "[cxxrt] module raw: RaiseException 1 RtlUnwindEx 1 RtlCaptureContext 1 RtlRestoreContext 1 RtlNoSuchThing 0" "cxxrt: GetProcAddress on the kernel32 handle finds the four unwind entry points"
         has "[cxxrt] global: lock 1 zeroed 1, unlock 1, free 1, absurd size 0, aligned_malloc 64 1" "cxxrt: GlobalAlloc family and _aligned_malloc"
         has "[cxxrt] multibyte: utf8 to utf16 6 (sizing 6, surrogates 1), back 11 same 1, too small 0 error 122, code page 932 0 error 87, code page 1252 back 0 error 87, lone surrogate gives U+FFFD 1 in 5, CP_ACP 3" "cxxrt: MultiByteToWideChar and WideCharToMultiByte (UTF-8, code pages refused, lone surrogate)"
+        has "[cxxrt] multibyte flags: utf8 mb 4 0/1004, mb 7777 0/1004, mb 8 3/0, wc 4 0/1004, wc 7777 0/1004, wc 80 4/0; acp wc 80 0/1004, mb 7777 0/1004, mb 8 3/0, wc 400 4/0" "cxxrt: MultiByteToWideChar and WideCharToMultiByte refuse flags the code page does not take (ERROR_INVALID_FLAGS)"
         has "[cxxrt] strings: strchr 2 strstr 2 missing 1 strnlen 3 [abcXY] dup [dup me] nicmp 0 atoi -123 atof*100 275 strtoll -9000000000 end 11 strtoul 255 end 2 strtoull ffffffffffffffff strtol 31 end 4 strtof 25 end 5" "cxxrt: the string and number conversions"
         has "[cxxrt] utility: errno ptr 1, strerror(2) [No such file or directory] strerror(22) [Invalid argument], qsort -1,3,3,5,7,9, decimal point [.], codepage 65001, mb_cur_max 4" "cxxrt: errno, strerror, qsort with a DLL comparator, locale"
         has "[cxxrt] mbcs: mbrtowc 3 unit 20ac, mbsrtowcs 4 pair d83d,de00 src consumed 1, wcrtomb 3 e2 82 ac" "cxxrt: mbrtowc, mbsrtowcs, wcrtomb in UTF-16"
         has "[cxxrt] wide: wcslen 3 wcsnlen 2 wcstol -42 end 3 wcstoll -42 wcstoull 4000000000 end 10 wcstoul 4000000000 wcstod*10 250 end 5" "cxxrt: the wide string functions on UTF-16"
+        has "[cxxrt] wide long: wcstoull 7 end 5000 wcstoll 7 end 5000 wcstol 7 end 5000 wcstoul 7 end 5000 wcstod*10 25 end 5005 of 5007" "cxxrt: the wide number parsers consume numeric text longer than 4096 units"
         has "[cxxrt] stdio: fputc 65 fputs 1 ftell 3 fputwc e9 d83d de00 vfwprintf 13 fflush 0 ftell 27 fseek 0 ftell 1 _wfopen read [Abc]" "cxxrt: the stream calls, fputwc, vfwprintf and _wfopen"
         printf 'Abc\303\251\360\237\230\200[42,\342\202\254x,w\360\237\230\200,\303\251]' > wide.expect
         cmp -s wide.expect mods/cx/wide.txt && ok "cxxrt: the file holds the UTF-8 of the wide writes (including a surrogate pair)" || no "cxxrt: wide.txt bytes differ from the UTF-8 contract"
         rm -f wide.expect
         has "[cxxrt] stdio refusals: fputc on a bad stream -1 fflush -1 fputwc ffff" "cxxrt: stream calls on a pointer the DLL never opened are refused"
         has "[cxxrt] sscanf: 3 [12] [ab] [35]; skipped/percent 1 x 7; 17 conversions -1 errno 22 written 0; 16 conversions 16 last 16" "cxxrt: vsscanf fills the slots, counts a skipped one for none, refuses 17 conversions"
-        count "vsscanf: " 1 "cxxrt: the 17-conversion refusal logs exactly one line"
+        has "[cxxrt] sscanf more: n 1 2, p 1 1f, skip 1 6, set 1 [xyz], hs 1 [abc], I64 1 -9000000000, zu 1 123456789012, hhd 1 100, wide width 1 wrote 11, refused -1 -1 -1, mixed 16 second 3 last 24, len 1 12" "cxxrt: vsscanf passes %n %p %*d %[^]a] %hs %I64d %zu %hhd through, writes only the bytes there are, refuses %1\$d %lc %[], accepts 16 counted conversions among suppressed ones, never reads past len"
+        count "vsscanf: refused (too many conversions" 1 "cxxrt: the 17-conversion refusal logs exactly one line"
+        count "vsscanf: " 4 "cxxrt: each of the four refused formats logs exactly one line"
         want="$(./bin/libmbits)"
         has "[cxxrt] $want" "cxxrt: the float functions give the bit patterns of the same glibc calls"
         has "[cxxrt] float: xmm6 survives 1" "cxxrt: a callee-saved xmm register survives a float call"
@@ -828,7 +834,6 @@ DIR
         count "[rt] cleanup:" 0 "rtRAISE: no cleanup ran (the search phase found no catch, as on Windows)"
         rt rtFORCED.dll "RtlUnwindEx: an exit unwind (no target frame) is not supported" "rtFORCED (_Unwind_ForcedUnwind)"
         has "[rt] cleanup: frame 3" "rtFORCED: the cleanup of the raising frame ran before the exit unwind was refused"
-        echo "not run   rtFORCED catch by stop function (libgcc's forced unwind ends in an RtlUnwindEx exit unwind: no decision yet to support it)"
         if [ -n "${HSML_LLVM_MINGW:-}" ] && [ -f dll/rtlRAISE.dll ]; then
             rt rtlRAISE.dll "no handler accepted it: the call chain leaves the DLL images" "rtlRAISE (llvm-mingw libunwind, real C runtime imports)"
             count "[rt] cleanup:" 0 "rtlRAISE: no cleanup ran (the search phase found no catch)"

@@ -34,7 +34,7 @@ typedef uint16_t u16;
 namespace {
 
 constexpr u32 ERR_NOT_ENOUGH_MEMORY = 8, ERR_INVALID_HANDLE = 6, ERR_INSUFFICIENT_BUFFER = 122, ERR_INVALID_PARAMETER = 87,
-              ERR_NO_UNICODE_TRANSLATION = 1113;
+              ERR_NO_UNICODE_TRANSLATION = 1113, ERR_INVALID_FLAGS = 1004;
 constexpr int kWinEilseq = 42;  // UCRT's EILSEQ (Linux's is 84)
 
 void err(u32 e) { teb_ensure(); set_last_error(e); }
@@ -141,6 +141,10 @@ int sh_fls_free(u32 i) {
 long futex_w(std::atomic<u64>* a, int op, u32 val, const timespec* ts) {
   return syscall(SYS_futex, (u32*)a, op | FUTEX_PRIVATE_FLAG, val, ts, nullptr, 0);
 }
+// The words this thread is running a callback for: a call on one of them from inside its own callback would wait for itself.
+struct OnceRunning { std::atomic<u64>* w[16]; int n = 0; };
+thread_local OnceRunning t_once;
+bool once_mine(std::atomic<u64>* o) { for (int i = 0; i < t_once.n && i < 16; i++) if (t_once.w[i] == o) return true; return false; }
 int sh_init_once(std::atomic<u64>* once, void* fn, void* param, void** ctx) {
   if (!once || !fn) { err(ERR_INVALID_PARAMETER); return 0; }
   for (;;) {
@@ -149,8 +153,11 @@ int sh_init_once(std::atomic<u64>* once, void* fn, void* param, void** ctx) {
     if (s == 0) {
       u64 zero = 0;
       if (!once->compare_exchange_strong(zero, 1)) continue;
+      if (t_once.n < 16) t_once.w[t_once.n] = once;
+      t_once.n++;
       void* c = nullptr;
       u64 r = win_callv(fn, (u64)once, (u64)param, (u64)&c);
+      t_once.n--;
       if ((u32)r == 0 || ((u64)c & 3)) {
         once->store(0, std::memory_order_release); futex_w(once, FUTEX_WAKE, INT_MAX, nullptr);
         if ((u32)r != 0) err(ERR_INVALID_PARAMETER);
@@ -159,6 +166,14 @@ int sh_init_once(std::atomic<u64>* once, void* fn, void* param, void** ctx) {
       once->store(2 | (u64)c, std::memory_order_release); futex_w(once, FUTEX_WAKE, INT_MAX, nullptr);
       if (ctx) *ctx = c;
       return 1;
+    }
+    if (s != 1) {   // not 0, 1 or 2|context: the word was never an INIT_ONCE this code made
+      NoteToLog("InitOnceExecuteOnce: the INIT_ONCE word holds an unexpected value; refused (ERROR_INVALID_PARAMETER)");
+      err(ERR_INVALID_PARAMETER); return 0;
+    }
+    if (once_mine(once)) {
+      NoteToLog("InitOnceExecuteOnce: called from inside its own callback on the same INIT_ONCE; refused (it would wait for itself)");
+      err(ERR_INVALID_PARAMETER); return 0;
     }
     futex_w(once, FUTEX_WAIT, 1, nullptr);
   }
@@ -212,8 +227,15 @@ int sh_global_unlock(void* p) { if (!g_known(p)) { err(ERR_INVALID_HANDLE); retu
 
 // ---- code pages ----------------------------------------------------------------------------------------------------------
 // CP_UTF8 (65001) and CP_ACP (0, which is UTF-8 here) are supported; every other code page is ERROR_INVALID_PARAMETER.
+// Flags follow the documentation: CP_UTF8 takes only MB_ERR_INVALID_CHARS (8) / WC_ERR_INVALID_CHARS (0x80). CP_ACP is a
+// non-UTF-8 code page on Windows, so it takes that page's flags: MB_PRECOMPOSED 1 (not with MB_COMPOSITE 2), MB_USEGLYPHCHARS 4
+// and MB_ERR_INVALID_CHARS 8; WC_DISCARDNS 0x10, WC_SEPCHARS 0x20, WC_DEFAULTCHAR 0x40, WC_COMPOSITECHECK 0x200 and
+// WC_NO_BEST_FIT_CHARS 0x400 (accepted, nothing to do for UTF-8), but never WC_ERR_INVALID_CHARS (0x80). Others are ERROR_INVALID_FLAGS.
+bool mb_flags_ok(u32 cp, u32 f) { return cp == 65001 ? (f & ~8u) == 0 : (f & ~0xFu) == 0 && (f & 3) != 3; }
+bool wc_flags_ok(u32 cp, u32 f) { return cp == 65001 ? (f & ~0x80u) == 0 : (f & ~(0x10u | 0x20u | 0x40u | 0x200u | 0x400u)) == 0; }
 int sh_mb2wc(u32 cp, u32 flags, const char* src, int cb, u16* dst, int cch) {
   if ((cp != 0 && cp != 65001) || !src || cb == 0 || cb < -1 || cch < 0 || (cch > 0 && !dst)) { err(ERR_INVALID_PARAMETER); return 0; }
+  if (!mb_flags_ok(cp, flags)) { err(ERR_INVALID_FLAGS); return 0; }
   try {
     size_t n = cb == -1 ? strlen(src) : (size_t)cb; bool bad = false;
     std::u16string w = to16(src, n, &bad);
@@ -229,6 +251,7 @@ int sh_wc2mb(u32 cp, u32 flags, const u16* src, int cc, char* dst, int cb, const
   if ((cp != 0 && cp != 65001) || !src || cc == 0 || cc < -1 || cb < 0 || (cb > 0 && !dst) || (cp == 65001 && (def || used))) {
     err(ERR_INVALID_PARAMETER); return 0;
   }
+  if (!wc_flags_ok(cp, flags)) { err(ERR_INVALID_FLAGS); return 0; }
   try {
     size_t n = 0; if (cc == -1) { while (src[n]) n++; } else n = (size_t)cc;
     bool lone = false; std::string o = to8(src, n, &lone);
@@ -367,12 +390,15 @@ u64 sh_wcrtomb(char* s, u16 wc, void* ps) {
 u64 sh_wcslen(const u16* s) { u64 n = 0; while (s[n]) n++; return n; }
 u64 sh_wcsnlen(const u16* s, u64 m) { u64 n = 0; while (n < m && s[n]) n++; return n; }
 
-// The number parsers copy the ASCII prefix of the text (at most 4096 units, stopping at the first unit over 127) into a
-// narrow buffer, run the narrow parser, and map its end pointer back. Non-ASCII digits and spaces are not recognised.
+// The number parsers copy the ASCII prefix of the text (stopping at the first unit over 127) into a narrow buffer, run the
+// narrow parser, and map its end pointer back. The true length is scanned first, so text of any length is consumed whole
+// (a stack buffer up to 4096 units, a heap copy beyond). Non-ASCII digits and spaces are not recognised.
 template <class F>
 auto wide_num(const u16* s, u16** end, F f) -> decltype(f((const char*)nullptr, (char**)nullptr)) {
-  char buf[4097]; size_t n = 0;
-  while (n < 4096 && s[n] && s[n] < 128) { buf[n] = (char)s[n]; n++; }
+  size_t n = 0; while (s[n] && s[n] < 128) n++;
+  char small[4097]; std::string big; char* buf = small;
+  if (n > 4096) { big.assign(n + 1, '\0'); buf = &big[0]; }
+  for (size_t i = 0; i < n; i++) buf[i] = (char)s[i];
   buf[n] = 0; char* e = nullptr;
   auto r = f(buf, &e);
   if (end) *end = (u16*)(s + (e - buf));
@@ -463,8 +489,8 @@ int sh_vsscanf(u64, const char* buf, u64 len, const char* fmt, void*, const char
 #define D1(n) (const void*)static_cast<double (*)(double)>(::n)
 #define D2(n) (const void*)static_cast<double (*)(double, double)>(::n)
 
-#define R(c, n, f) {n, reinterpret_cast<const void*>(f), c, 0, nullptr}
-#define RF(c, n, f) {n, f, c, 1, nullptr}
+#define R(c, n, f) {n, reinterpret_cast<const void*>(f), c, nullptr}
+#define RF(c, n, f) R(c, n, f)
 RtEntry g_rt[] = {
   R(K32, "FlsAlloc", &sh_fls_alloc), R(K32, "FlsGetValue", &sh_fls_get), R(K32, "FlsSetValue", &sh_fls_set), R(K32, "FlsFree", &sh_fls_free),
   R(K32, "InitOnceExecuteOnce", &sh_init_once),
