@@ -19,6 +19,7 @@ struct Slot {
     size_t zeroFill = 0, align = 16;
     std::vector<uint64_t> callbacks;
     uint64_t imageBase = 0;
+    unsigned attachedOthers = 0;   // threads that got DLL_THREAD_ATTACH from a sync (not the loading thread, which gets PROCESS_ATTACH)
 };
 
 std::mutex g_mu;
@@ -120,6 +121,23 @@ void tls_release(int slot) {
     g_gen.fetch_add(1);
 }
 
+bool tls_refuse(int slot) {
+    if (slot < 0 || slot >= static_cast<int>(kTlsMaxSlots)) return false;
+    std::lock_guard<std::mutex> g(g_mu);
+    Slot& s = g_slots[slot];
+    if (s.used && s.attachedOthers > 0) {
+        // Another thread (one HsmlInit started) runs with this image's blocks and may touch its thread_local data at any time:
+        // freeing them would be a use-after-free. The slot stays used (so the registry keeps those blocks and never reuses the
+        // slot), but inactive: no more attach or detach callbacks. The image stays mapped for the process's life anyway.
+        s.active = false;
+        g_gen.fetch_add(1);
+        return true;
+    }
+    g_slots[slot] = Slot{};
+    g_gen.fetch_add(1);
+    return false;
+}
+
 bool tls_thread_current() { return t_dead || t_tls.syncing || t_tls.gen == g_gen.load(std::memory_order_acquire); }
 
 void tls_sync_thread(uint8_t* arr) {
@@ -144,6 +162,7 @@ void tls_sync_thread(uint8_t* arr) {
                 memcpy(arr + 8 * i, &p, 8);
                 if (s.used && s.active && !t_tls.attached[i] && t_tls.block[i]) {
                     t_tls.attached[i] = true;
+                    s.attachedOthers++;
                     for (uint64_t cb : s.callbacks) calls.push_back({cb, s.imageBase});
                 }
             }

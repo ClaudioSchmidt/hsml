@@ -3,7 +3,7 @@
 //
 // Load registers a slot (tls_register), runs the DLL_PROCESS_ATTACH callbacks on the loading thread (tls_process_attach),
 // activates the slot before HsmlInit runs (tls_activate: a DLL's TLS is live before its entry point on Windows, so a thread started
-// inside HsmlInit gets its attach callbacks) and releases it when the load is refused (tls_release). Every
+// inside HsmlInit gets its attach callbacks) and releases it when the load is refused (tls_refuse: kept, inactive, if another thread attached). Every
 // thread syncs from teb_ensure(): it gets a block for each registered slot and, for each active slot, its
 // DLL_THREAD_ATTACH callbacks, once, at the thread's first entry into DLL code. A thread started by DLL code runs
 // tls_thread_detach() as it ends (DLL_THREAD_DETACH callbacks, threads.cpp); other threads and the process end without
@@ -35,6 +35,11 @@ void tls_activate(int slot);
 
 // Forgets the slot; the threads' blocks for it are freed at their next sync.
 void tls_release(int slot);
+
+// The load is refused (HsmlInit returned 0). If a thread other than the loading one attached to the image, the slot is only
+// made inactive and every thread's block for it is kept (returns true: the slot stays in use for good); otherwise it is
+// released as tls_release does (returns false).
+bool tls_refuse(int slot);
 
 // Called by teb_ensure(): true when this thread already matches the registry.
 bool tls_thread_current();

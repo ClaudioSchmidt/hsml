@@ -191,14 +191,16 @@ int RunInit(size_t slot, const HsmlApi* core, const char* dir) {
 // The slot's TLS goes live before HsmlInit runs, as a DLL's static TLS is live before its entry point on Windows: a thread the
 // DLL starts inside HsmlInit (a std::thread that init joins, say) gets its own thread_local block and DLL_THREAD_ATTACH, and
 // init can wait for it without a deadlock. (Holding such a thread until the core's verdict would deadlock exactly there.)
-// The core's verdict then decides what stays: turned down, the slot goes back and no callback of it runs again. The asymmetry
-// is accepted: a thread attached during a refused init gets no DLL_THREAD_DETACH. (The image stays mapped either way, so a
-// thread that is still inside it never runs on unmapped pages.)
+// The core's verdict then decides what stays: turned down, no callback of the DLL runs again. If no thread but the init thread
+// attached, the slot goes back. If another thread attached (one the DLL started and that still runs), the slot stays marked
+// inactive with every TLS block kept (tls_refuse): freeing a block under a running thread would be a use after free. The
+// asymmetry is accepted: such a thread gets no DLL_THREAD_DETACH. (The image stays mapped either way, so a thread that is
+// still inside it never runs on unmapped pages.)
 int RunInitGuarded(size_t slot, const HsmlApi* core, const char* dir) {
     Module& m = g_mods[slot];
     if (m.tlsSlot >= 0) tls_activate(m.tlsSlot);
     int r = RunInit(slot, core, dir);
-    if (m.tlsSlot >= 0 && !static_cast<uint32_t>(r)) { tls_release(m.tlsSlot); m.tlsSlot = -1; }
+    if (m.tlsSlot >= 0 && !static_cast<uint32_t>(r)) { tls_refuse(m.tlsSlot); m.tlsSlot = -1; }
     // A module the core turned down is not a file root any more either (the core keeps its image mapped but never calls
     // Unload for it).
     if (!static_cast<uint32_t>(r)) DropRoot(m);
@@ -352,7 +354,7 @@ void* Load(const char* path, char* log, size_t logCap, char* reason, size_t reas
     }
     m.initRva = initRva;
     // the slot stays inactive (no DLL_THREAD_ATTACH on game threads) until the core accepts the module: its HsmlInit
-    // returning non-zero activates it (RunInitGuarded); no HsmlInit or a 0 gives it back (RunInitGuarded, Unload)
+    // returning non-zero activates it (RunInitGuarded); no HsmlInit gives it back (Unload), a 0 gives it back too unless another thread attached (tls_refuse)
     m.tlsSlot = tls.slot;
     tls.kept = true;
     img.Release();   // stays mapped: a DLL is never unloaded

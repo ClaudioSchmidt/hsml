@@ -674,7 +674,7 @@ PY
         [ $rc -eq 0 ] && ok "threads: the process lives (exit $rc; 124 would be a deadlock)" || no "threads: exit status $rc"
         has "thr/hsml/thr.dll: loaded through the PE loader" "threads: the DLL loads (every thread import is in the loader)"
         tl() { grep -a -F '[thr] ' hsml.log | grep -a -v -F '[thr] hook ' | sed 's/^.*\[thr\] //' | tr '\n' '/'; }
-        want="init thread wait 0/init thread exit code 45/suspend1 -1/suspend2 -1/begin ok 1/create ok 1/tids differ and are set 1/GetThreadId matches 1/wait-all threads 0/exit codes 4142/main thread's counter untouched 7/wait ExitThread 0/wait _endthreadex 0/ExitThread code 77/_endthreadex code 88/suspended create ok 1/nothing ran before the resume 1/wait on the suspended thread (timeout) 258/ResumeThread of the suspended thread 1/wait for it 0/it saw the value set after the create 1234/its exit code 61/ResumeThread of a thread not suspended 0/close the handle of a never-resumed thread 1/wait-all not yet (timeout) 258/wait-all events 0/wait-any on a set manual event 0/wait-any after reset of 0 gives index 1/wait-any none set 258/auto-reset first wait 0/auto-reset second wait 258/wait on a bad handle 4294967295/... its error 6/release 2 1/... previous count 0/sem wait 1 0/sem wait 2 0/sem wait 3 258/release 0 0/... its error 87/release past the max 0/... its error 298/duplicate 1/handles differ 1/GetHandleInformation 1/... flags 0/the thread is still running (wait 10 ms) 258/the duplicate waits after the other was closed (still running) 258/the duplicate waits for the end 0/... exit code 5/close the duplicate 1/close it again 0/... its error 6/SuspendThread -1/... its error 5/SuspendThread again -1/ResumeThread (running thread) 0/GetThreadContext 0/... its error 5/SetThreadPriority 1/GetThreadPriority 2/OpenProcess(own) 1/OpenProcess(other) 0/... its error 5/GetProcessAffinityMask 1/... a process mask is set and inside the system mask 1/SetProcessAffinityMask(same) 1/SetProcessAffinityMask(0) 0/FlsFree 1/done 1/"
+        want="init thread wait 0/init thread exit code 45/suspend1 -1/suspend2 -1/begin ok 1/create ok 1/tids differ and are set 1/GetThreadId matches 1/wait-all threads 0/exit codes 4142/main thread's counter untouched 7/wait ExitThread 0/wait _endthreadex 0/ExitThread code 77/_endthreadex code 88/suspended create ok 1/nothing ran before the resume 1/wait on the suspended thread (timeout) 258/ResumeThread of the suspended thread 1/wait for it 0/it saw the value set after the create 1234/its exit code 61/ResumeThread of a thread not suspended 0/close the handle of a never-resumed thread 1/wait-all not yet (timeout) 258/wait-all events 0/wait-any on a set manual event 0/wait-any after reset of 0 gives index 1/wait-any none set 258/auto-reset first wait 0/auto-reset second wait 258/wait on a bad handle 4294967295/... its error 6/release 2 1/... previous count 0/sem wait 1 0/sem wait 2 0/sem wait 3 258/release 0 0/... its error 87/release past the max 0/... its error 298/wait-all over a ready semaphore and an unset auto-reset event (timeout) 258/the semaphore was not taken by it 0/wait for the thread whose Fls destructor calls ExitThread 0/... its exit code 33/wait for the thread whose detach callback calls ExitThread 0/... its exit code 34/duplicate of the pseudo handle 1/its thread id is this thread's 1/a timed wait on it (this thread is running) 258/its exit code is still active 259/close it 1/a new duplicate after the last close 1/... also times out 258/close the new one 1/duplicate 1/handles differ 1/GetHandleInformation 1/... flags 0/the thread is still running (wait 10 ms) 258/the duplicate waits after the other was closed (still running) 258/the duplicate waits for the end 0/... exit code 5/close the duplicate 1/close it again 0/... its error 6/SuspendThread -1/... its error 5/SuspendThread again -1/ResumeThread (running thread) 0/GetThreadContext 0/... its error 5/SetThreadPriority 1/GetThreadPriority 2/OpenProcess(own) 1/OpenProcess(other) 0/... its error 5/GetProcessAffinityMask 1/... a process mask is set and inside the system mask 1/SetProcessAffinityMask(same) 1/SetProcessAffinityMask(0) 0/FlsFree 1/done 1/"
         got=$(tl)
         if [ "$got" = "$want" ]; then ok "threads: every result of the DLL's calls is the Windows one (start, wait-all, wait-any, timeout, events, semaphore, DuplicateHandle, exit codes, refused calls, affinity)"; else no "threads: results differ: got [$got] want [$want]"; fi
         # the order of the thread's end: attach callback first (the counter reads 1007), then the body, then the FLS destructor, then the detach callback (reason 3), then the wait returns
@@ -687,14 +687,16 @@ PY
         [ -n "$w" ] && [ "$(ln "tls-callback 3 101")" -lt "$w" ] && [ "$(ln "tls-callback 3 102")" -lt "$w" ] && ok "threads: both detach callbacks ran before the creator's wait returned" || no "threads: a detach callback after the wait returned"
         e=$(ln "exit-calls-done 0 0")
         [ "$(ln "tls-callback 3 103")" -lt "$e" ] && [ "$(ln "tls-callback 3 104")" -lt "$e" ] && [ "$(ln "fls-dtor 3 0")" -lt "$(ln "tls-callback 3 103")" ] && [ "$(ln "fls-dtor 4 0")" -lt "$(ln "tls-callback 3 104")" ] && ok "threads: ExitThread and _endthreadex run the Fls destructors, then the detach callbacks, before the wait returns" || no "threads: the exit calls skip the end-of-thread work"
-        n=$(grep -c -x 'tls-callback 2 7' thr-events); [ "$n" = 9 ] && ok "threads: the attach callback ran once for each of the 9 threads that ran (not for the main thread, not for the parked one), each from the template's 7" || no "threads: $n attach callbacks, not 9"
-        n=$(grep -c -x 'tls-callback 3 .*' thr-events); [ "$n" = 9 ] && ok "threads: 9 detach callbacks for 9 threads" || no "threads: $n detach callbacks, not 9"
+        n=$(grep -c -x 'tls-callback 2 7' thr-events); [ "$n" = 11 ] && ok "threads: the attach callback ran once for each of the 11 threads that ran (not for the main thread, not for the parked one), each from the template's 7" || no "threads: $n attach callbacks, not 11"
+        n=$(grep -c -x 'tls-callback 3 .*' thr-events); [ "$n" = 11 ] && ok "threads: 11 detach callbacks for 11 threads" || no "threads: $n detach callbacks, not 11"
         # tag 5 ran inside HsmlInit (its attach callback came first: 1007 above); tag 6 started suspended: nothing of it before the resume; tag 7 never resumed: nothing at all
         r=$(ln "before-resume 0 0"); s6=$(ln "thread-start 6 1007")
         [ -n "$r" ] && [ -n "$s6" ] && [ "$r" -lt "$s6" ] && [ "$(head -n "$r" thr-events | grep -c -x 'tls-callback 2 7')" = 5 ] && ok "threads: the suspended thread's attach callback and routine came after ResumeThread" || no "threads: suspended thread ran early: $r $s6 ($(tr '\n' '|' < thr-events))"
         [ "$(grep -c -x 'thread-start 7 .*' thr-events)" = 0 ] && [ "$(grep -c -x 'thread-start 5 1007' thr-events)" = 1 ] && ok "threads: the never-resumed thread ran nothing; the HsmlInit thread attached" || no "threads: parked/init thread events: $(tr '\n' '|' < thr-events)"
         f=$(ln "flsfree-returned 0 0")
         [ "$(ln "fls2-dtor 9 0")" -lt "$f" ] && [ "$(ln "fls2-dtor 5 0")" -lt "$f" ] && [ "$(grep -c -x 'fls2-dtor .*' thr-events)" = 2 ] && ok "threads: FlsFree ran the destructor for this thread's value and the other thread's, once each, before it returned" || no "threads: FlsFree's destructors: $(tr '\n' '|' < thr-events)"
+        # ExitThread from an Fls destructor (tag 8) and from a detach callback (tag 9): the rest of the end still ran (the other step's events are there) and the thread was marked done (the waits above returned 0 with codes 33 and 34)
+        [ "$(grep -c -x 'fls3-exit 0 0' thr-events)" = 1 ] && [ "$(ln "fls3-exit 0 0")" -lt "$(ln "tls-callback 3 108")" ] && [ "$(grep -c -x 'detach-exit 0 0' thr-events)" = 1 ] && [ "$(ln "exit-in-end-done 0 0")" -gt "$(ln "detach-exit 0 0")" ] && ok "threads: ExitThread from an Fls destructor still runs the detach callback; from a detach callback it ends only that callback" || no "threads: ExitThread inside the end of a thread: $(tr '\n' '|' < thr-events)"
         count "thr.dll: SuspendThread is not supported (refused with ERROR_ACCESS_DENIED)" 1 "threads: the refusal is logged once for thr.dll over four refused calls"
         count "sus.dll: SuspendThread is not supported (refused with ERROR_ACCESS_DENIED)" 1 "threads: and once for sus.dll (one line per mod)"
         hasnt "ResumeThread is not supported" "threads: the line names the first call only"
@@ -702,7 +704,7 @@ PY
         bad=0; i=0
         while [ $i -lt 20 ]; do
             i=$((i + 1)); rm -rf thr-events marker-*; thost; rc=$?
-            [ $rc -eq 0 ] && [ "$(tl)" = "$want" ] && [ "$(wc -l < thr-events)" -eq 43 ] || { bad=$((bad + 1)); echo "  run $i: exit $rc, $(wc -l < thr-events) event lines, results: $(tl)"; }
+            [ $rc -eq 0 ] && [ "$(tl)" = "$want" ] && [ "$(wc -l < thr-events)" -eq 56 ] || { bad=$((bad + 1)); echo "  run $i: exit $rc, $(wc -l < thr-events) event lines, results: $(tl)"; }
         done
         [ $bad -eq 0 ] && ok "threads: 20 more runs, the same results every time" || no "threads: $bad of 20 runs differed"
         i=0; bad=0
@@ -711,6 +713,18 @@ PY
             [ $rc -eq 0 ] && [ "$(sehlines)" = "two: both threads caught every raise, one escaped by longjmp/returned/" ] || { bad=$((bad + 1)); echo "  sehtwo run $i: exit $rc"; }
         done
         [ $bad -eq 0 ] && ok "sehtwo: 20 more runs, the same every time" || no "sehtwo: $bad of 20 runs differed"
+        # a DLL whose HsmlInit starts a thread and then returns 0: the thread goes on (about 250 ms) with its TLS value intact
+        # while the loader has turned the DLL down; no block may be freed under it (use after free). 20 runs, each under timeout 30.
+        if [ -f dll/refusedll.dll ]; then
+            bad=0; i=0
+            while [ $i -lt 20 ]; do
+                i=$((i + 1)); rm -rf mods marker-* thr-events; dll ref refusedll.dll ref.dll; thost; rc=$?
+                [ $rc -eq 0 ] && [ "$(grep -c -x 'refuse-loop-done 0 120' thr-events)" = 1 ] && [ "$(grep -a -c 'ref.dll: CRASH' hsml.log)" = 0 ] || { bad=$((bad + 1)); echo "  refuse run $i: exit $rc, events: $(tr '\n' '|' < thr-events)"; }
+            done
+            [ $bad -eq 0 ] && ok "threads: a thread started in a refused HsmlInit keeps its TLS value over 120 shim calls (20 runs, process lives)" || no "threads: $bad of 20 refused-init runs lost the value or died"
+        else
+            echo "not run   refused-init thread case (no refusedll.dll)"
+        fi
         rm -rf mods marker-* thr-events
     else
         echo "not run   thread cases (mingw g++ missing, so no thread DLLs)"

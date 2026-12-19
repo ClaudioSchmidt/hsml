@@ -56,6 +56,7 @@ struct Obj {
   std::string name;             // named events and semaphores: in g_names while the object lives
   // THREAD
   bool done = false, started = false;
+  bool foreign = false;         // a thread this loader did not start (g_foreign): no reference of its own
   u32 exitCode = STILL_ACTIVE;
   u32 tid = 0;
   int priority = 0;
@@ -75,11 +76,12 @@ std::condition_variable& g_cv = *new std::condition_variable;
 struct HEnt { Obj* o; u32 flags; };
 std::map<u64, HEnt> g_handles;
 std::map<std::string, Obj*> g_names;
+std::map<u32, Obj*> g_foreign;   // by thread id: the objects of threads this loader did not start, under g_mu
 // Handle values never repeat, and never meet files.cpp's (0x1000 up): a stale handle must not name a new object.
 u64 g_next = 0x20000000;
 Obj g_process{PROCESS};                // the one process object (OpenProcess handles); never freed
 
-thread_local Obj* t_self = nullptr;    // this thread's object (a started thread's own, else made on first use, never signalled)
+thread_local Obj* t_self = nullptr;    // a started thread's own object (a thread we did not start has one in g_foreign)
 thread_local jmp_buf* t_jb = nullptr;  // where ExitThread of a started thread goes
 thread_local u32 t_exit = 0;
 
@@ -88,6 +90,7 @@ u32 gettid_() { return (u32)syscall(SYS_gettid); }
 void unref_locked(Obj* o) {
   if (o == &g_process) return;
   if (--o->refs > 0) return;
+  if (o->foreign) { auto f = g_foreign.find(o->tid); if (f != g_foreign.end() && f->second == o) g_foreign.erase(f); }
   if (!o->name.empty()) {
     auto it = g_names.find(o->name);
     if (it != g_names.end() && it->second == o) g_names.erase(it);
@@ -105,11 +108,17 @@ u64 add_handle_locked(Obj* o, u32 flags) {
 }
 
 Obj* self_locked() {
-  if (!t_self) {
-    t_self = new Obj{THREAD};
-    t_self->refs = 1; t_self->tid = gettid_(); t_self->started = true;   // (a thread we did not start: never done)
-  }
-  return t_self;
+  if (t_self) return t_self;
+  // A thread we did not start (the game's own, say). It is a running thread whose end we never see, so a wait on it with
+  // no timeout rightly never returns and one with a timeout gives WAIT_TIMEOUT. The object has no reference of its own: it
+  // lives as long as a handle (or a wait) names it and goes with the last one, then the next call makes a new one.
+  u32 tid = gettid_();
+  auto it = g_foreign.find(tid);
+  if (it != g_foreign.end()) return it->second;
+  Obj* o = new Obj{THREAD};
+  o->tid = tid; o->started = true; o->foreign = true;
+  g_foreign[tid] = o;
+  return o;
 }
 
 // The object a handle names, the pseudo handles included; nullptr when it is none of ours. Under g_mu.
@@ -146,10 +155,26 @@ void note_once(u64 caller, const char* what, u32 code) {
 // ---- threads ---------------------------------------------------------------------------------------------------------
 struct Start { Obj* t; u64 fn, arg; };
 
+// One step of the thread's end, in which ExitThread/_endthreadex (from an Fls destructor or a detach callback) ends the
+// callback's work only: it longjmps back here and the step runs again (what it already did is marked done, so it goes on with
+// the rest), up to a few times. The first exit code stands. Nothing here ever reaches the raw SYS_exit path.
+void end_step(void (*f)()) {
+  for (int round = 0; round < 4; round++) {
+    jmp_buf jb;
+    if (setjmp(jb) == 0) {
+      t_jb = &jb;
+      f();
+      t_jb = nullptr;
+      return;
+    }
+    t_jb = nullptr;
+  }
+}
+
 void thread_end(Obj* t, u32 code) {
-  fls_thread_exit();       // 1. Fls callbacks
-  tls_thread_detach();     // 2. DLL_THREAD_DETACH of the DLLs this thread was attached to
-  unwind_thread_exit();    // 3. the SEH dispatch records (the TEB follows with the thread's other thread-local state)
+  end_step(fls_thread_exit);       // 1. Fls callbacks
+  end_step(tls_thread_detach);     // 2. DLL_THREAD_DETACH of the DLLs this thread was attached to
+  end_step(unwind_thread_exit);    // 3. the SEH dispatch records (the TEB follows with the thread's other thread-local state)
   std::lock_guard<std::mutex> g(g_mu);
   t->exitCode = code;
   t->done = true;
@@ -234,7 +259,7 @@ u64 sh_create_thread(u64 sa, u64 stack, u64 fn, u64 arg, u32 flags, u32* tid) {
   u64 caller = take_caller();
   teb_ensure();
   (void)sa;
-  (void)STACK_SIZE_PARAM_IS_A_RESERVATION;   // (the flag only says how to read the size: the same here)
+  (void)STACK_SIZE_PARAM_IS_A_RESERVATION;   // ignored: every size is taken as the stack reserve, flag or not (there is no commit size here)
   u32 id = 0;
   u64 h = start_thread(caller, stack, fn, arg, flags, &id);
   if (h && tid) *tid = id;

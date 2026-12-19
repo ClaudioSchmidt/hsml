@@ -263,11 +263,13 @@ test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholde
         for n in cxk32 cxheap cxrun cxstr cxconv cxutil cxloc cxio cxmath; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
         $W $WF -DMARK='"marker-cxxrt"' -o $D/cxxrt.dll tests/linux/pe/cxxrt.cpp $D/libcxk32.a $D/libcxheap.a $D/libcxrun.a $D/libcxstr.a $D/libcxconv.a $D/libcxutil.a $D/libcxloc.a $D/libcxio.a $D/libcxmath.a
         # threads (loader/linux/pe/threads.cpp): tests/linux/pe/threaddll.cpp, and the same source with only SuspendThread
-        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nFlsAlloc\nFlsSetValue\nFlsFree\nCreateThread\nExitThread\nGetCurrentThread\nGetCurrentThreadId\nGetThreadId\nGetCurrentProcess\nCloseHandle\nWaitForSingleObject\nWaitForMultipleObjects\nCreateEventA\nSetEvent\nResetEvent\nCreateSemaphoreA\nReleaseSemaphore\nDuplicateHandle\nGetHandleInformation\nSuspendThread\nResumeThread\nGetThreadContext\nGetExitCodeThread\nSetThreadPriority\nGetThreadPriority\nOpenProcess\nGetCurrentProcessId\nGetProcessAffinityMask\nSetProcessAffinityMask\nSleep\n' > $D/thk32.def
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nFlsAlloc\nFlsSetValue\nFlsFree\nCreateThread\nExitThread\nGetCurrentThread\nGetCurrentThreadId\nGetThreadId\nGetCurrentProcess\nCloseHandle\nWaitForSingleObject\nWaitForMultipleObjects\nCreateEventA\nSetEvent\nResetEvent\nCreateSemaphoreA\nReleaseSemaphore\nDuplicateHandle\nGetHandleInformation\nSuspendThread\nResumeThread\nGetThreadContext\nGetExitCodeThread\nSetThreadPriority\nGetThreadPriority\nOpenProcess\nGetCurrentProcessId\nGetProcessAffinityMask\nSetProcessAffinityMask\nSleep\nTlsAlloc\nTlsGetValue\n' > $D/thk32.def
         printf 'LIBRARY api-ms-win-crt-process-l1-1-0.dll\nEXPORTS\n_beginthreadex\n_endthreadex\n' > $D/thcrt.def
         for n in thk32 thcrt; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
         $W $WF -DMARK='"marker-thr"' -o $D/threaddll.dll tests/linux/pe/threaddll.cpp $D/libthk32.a $D/libthcrt.a
         $W $WF -DMARK='"marker-sus"' -DS_NOSUSPEND -o $D/threadsus.dll tests/linux/pe/threaddll.cpp $D/libthk32.a $D/libthcrt.a
+        # a refused HsmlInit with a thread of its own still running (tls_refuse keeps that thread's TLS blocks)
+        $W $WF -o $D/refusedll.dll tests/linux/pe/refusedll.cpp $D/libthk32.a
         # (what glibc's libm gives for the same inputs, as bit patterns: check.sh compares the DLL's line with it)
         $CC -O0 -fno-builtin -Wall $COMPAT -o $T/bin/libmbits tests/linux/pe/libmbits.c -lm
         # exception dispatch (loader/linux/pe/unwind.cpp): frames written by hand in tests/linux/pe/sehasm.S, chain.S and

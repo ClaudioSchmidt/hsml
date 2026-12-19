@@ -83,6 +83,7 @@ static void __stdcall TlsCb(void*, unsigned long reason, void*) {
 #endif
     if (reason == 1) return;   // (process attach: before the counter's block has anything to say)
     event("tls-callback", static_cast<long long>(reason), *tls_counter());
+    if (reason == 3 && *tls_counter() == 109) { *tls_counter() = 0; event("detach-exit", 0, 0); ExitThread(6); }   // (ExitThread from a detach callback: ends this callback only)
     if (reason == 2) *tls_counter() = 1007;   // (the mark "the attach callback ran on this thread": the body prints it)
 }
 __attribute__((used)) static void (__stdcall* const g_tlsCbs[])(void*, unsigned long, void*) = {TlsCb, nullptr};
@@ -99,6 +100,8 @@ static void say(const char* a, long long v) { char b[160], *o = put(b, a); o = p
 static u32 g_fls, g_fls2;
 static void __stdcall FlsDtor(void* v) { event("fls-dtor", reinterpret_cast<long long>(v), 0); }
 static void __stdcall FlsDtor2(void* v) { event("fls2-dtor", reinterpret_cast<long long>(v), 0); }
+static u32 g_fls3;
+static void __stdcall FlsDtor3(void*) { event("fls3-exit", 0, 0); ExitThread(5); }   // ExitThread from an Fls destructor
 
 // the thread bodies: the argument is the tag (1, 2, 3, 4). Each sets its own tag in its own TLS counter and its own FLS value
 static void body(long long tag) {
@@ -111,6 +114,8 @@ static u32 __stdcall ThreadA(void* a) { body(reinterpret_cast<long long>(a)); re
 static unsigned long __stdcall ThreadB(void* a) { body(reinterpret_cast<long long>(a)); return 42; }          // CreateThread
 static unsigned long __stdcall ThreadX(void* a) { body(reinterpret_cast<long long>(a)); ExitThread(77); return 1; }
 static u32 __stdcall ThreadE(void* a) { body(reinterpret_cast<long long>(a)); _endthreadex(88); return 1; }
+static u32 __stdcall ThreadXF(void* a) { body(reinterpret_cast<long long>(a)); FlsSetValue(g_fls3, reinterpret_cast<void*>(1)); return 33; }
+static u32 __stdcall ThreadXD(void* a) { body(reinterpret_cast<long long>(a)); return 34; }   // (its detach callback calls ExitThread)
 static H g_ev[2];
 static unsigned long __stdcall ThreadSetter(void*) { Sleep(40); SetEvent(g_ev[0]); Sleep(20); SetEvent(g_ev[1]); return 0; }
 static H g_ready, g_go;
@@ -255,6 +260,38 @@ static int run(void) {
     say("release past the max ", ReleaseSemaphore(sem, 11, nullptr));
     say("... its error ", GetLastError());
     CloseHandle(sem);
+    // wait-all takes nothing unless every object is ready: a semaphore holding 1 and an auto-reset event not set time out,
+    // and the semaphore still has its count
+    H sa = CreateSemaphoreA(nullptr, 1, 10, nullptr), ea = CreateEventA(nullptr, 0, 0, nullptr);
+    H pair[2] = {sa, ea};
+    say("wait-all over a ready semaphore and an unset auto-reset event (timeout) ", WaitForMultipleObjects(2, pair, 1, 30));
+    say("the semaphore was not taken by it ", WaitForSingleObject(sa, 0));
+    CloseHandle(sa); CloseHandle(ea);
+    // ExitThread called from an Fls destructor and from a detach callback ends that callback only: the thread is still
+    // marked done, with its own exit code, and the rest of its end ran
+    g_fls3 = FlsAlloc(reinterpret_cast<void*>(FlsDtor3));
+    H xf = reinterpret_cast<H>(_beginthreadex(nullptr, 0, ThreadXF, reinterpret_cast<void*>(8), 0, nullptr));
+    say("wait for the thread whose Fls destructor calls ExitThread ", WaitForSingleObject(xf, 10000));
+    u32 cxf = 0; GetExitCodeThread(xf, &cxf);
+    say("... its exit code ", cxf);
+    CloseHandle(xf);
+    H xd = reinterpret_cast<H>(_beginthreadex(nullptr, 0, ThreadXD, reinterpret_cast<void*>(9), 0, nullptr));
+    say("wait for the thread whose detach callback calls ExitThread ", WaitForSingleObject(xd, 10000));
+    u32 cxd = 0; GetExitCodeThread(xd, &cxd);
+    say("... its exit code ", cxd);
+    CloseHandle(xd);
+    event("exit-in-end-done", 0, 0);
+    // a handle to this very thread (the game's, which the loader did not start): a running thread, so a timed wait times
+    // out; closing the last handle frees the loader's object and a new one is made for the next handle
+    H fd1 = nullptr, fd2 = nullptr;
+    say("duplicate of the pseudo handle ", DuplicateHandle(GetCurrentProcess(), me, GetCurrentProcess(), &fd1, 0, 0, 2));
+    say("its thread id is this thread's ", GetThreadId(fd1) == GetCurrentThreadId());
+    say("a timed wait on it (this thread is running) ", WaitForSingleObject(fd1, 20));
+    say("its exit code is still active ", [&] { u32 c = 0; GetExitCodeThread(fd1, &c); return c; }());
+    say("close it ", CloseHandle(fd1));
+    say("a new duplicate after the last close ", DuplicateHandle(GetCurrentProcess(), me, GetCurrentProcess(), &fd2, 0, 0, 2));
+    say("... also times out ", WaitForSingleObject(fd2, 20));
+    say("close the new one ", CloseHandle(fd2));
     // DuplicateHandle of a thread handle: both wait, closing one keeps the other
     g_go = CreateEventA(nullptr, 1, 0, nullptr);
     H w = CreateThread(nullptr, 0, ThreadWait, nullptr, 0, nullptr);
