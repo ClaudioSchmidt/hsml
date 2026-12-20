@@ -1,7 +1,7 @@
 // sh build.sh linux test-pe: the call bridges of loader/linux/pe/winabi.cpp on their own, with Windows x64 code written
 // here in assembly (no DLL, no mingw). A hook gives a DLL's detour to the core through make_sysv_thunk (a System V
 // caller, the game's code, calls a Windows x64 function) and the core's trampoline to the DLL through make_win_thunk.
-//   1  make_sysv_thunk: the four arguments arrive in rcx, rdx, r8, r9; the callee sees its stack the way a Windows
+//   1  make_sysv_thunk (four arguments here; the 5th to 8th through a real hook: test-pe's APIDLL, hos_sum8): the four arguments arrive in rcx, rdx, r8, r9; the callee sees its stack the way a Windows
 //      callee must (rsp + 8 a multiple of 16 at entry, 32 bytes of shadow space above the return address); the
 //      result comes back; the caller's System V callee-saved registers (rbx, rbp, r12-r15) are as it left them.
 //   2  a detour that holds rsi, rdi and xmm6-15 across a call of its trampoline (make_win_thunk of a System V function

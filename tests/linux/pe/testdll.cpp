@@ -14,7 +14,8 @@
 //              (checks its four arguments, adds 5); with HOOKFAIL it then returns 0, so the core must take the hooks out;
 //              with HOOKTWICE it hooks f_80001000 a second time too (adds 300)
 //   APIDLL     HsmlInit uses the rest of the API: version and size, HostOf (called, and hooked through HookHost), null detours
-//              (refused), HostSym (a function with 8 arguments, data,
+//              (refused), HostSym (a function with 8 arguments, data; HookHost of that function: its detour must get all
+//              eight arguments and adds 1000),
 //              a name that is not there), HookHost (hos_scale: adds 1), Log and LogLevel, the four menu functions
 //   TLSDLL     a native static TLS directory (hand-made: mingw g++ emulates thread_local, and there is no CRT): an int
 //              counter that starts at 7 in the template, 64 bytes of zero fill, and a TLS callback. The callback and
@@ -93,6 +94,16 @@ static Fn4h g_nextScale;
 typedef u64 (*Fn1)(void*);
 static Fn1 g_nextOf;
 [[maybe_unused]] static u64 DetOf(void* c) { return g_nextOf(c) + 100; }
+static Fn8 g_nextSum8;
+static void (*g_apiLog)(const char*, const char*);
+// hos_sum8's detour: all eight arguments must arrive (the host calls it System V: five and six in r8 and r9, seven and eight on the stack)
+[[maybe_unused]] static u64 DetSum8(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h) {
+    char m[96], *o = put(m, "hos_sum8 detour got ");
+    u64 v[8] = {a, b, c, d, e, f, g, h};
+    for (int i = 0; i < 8; i++) { o = putn(o, v[i], 10); if (i < 7) o = put(o, " "); }
+    *o = 0; g_apiLog("apidll", m);
+    return g_nextSum8(a, b, c, d, e, f, g, h) + 1000;
+}
 [[maybe_unused]] static u64 DetScale(u64 a, u64 b, u64 c, u64 d) { return g_nextScale(a, b, c, d) + 1; }
 #endif
 
@@ -566,6 +577,10 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
     Fn8 sum8 = reinterpret_cast<Fn8>(api->HostSym("hos_sum8"));
     o = put(b, "HostSym(hos_sum8)(1..8) = "); o = putn(o, sum8 ? sum8(1, 2, 3, 4, 5, 6, 7, 8) : 0, 10);
     *o = 0; api->Log("apidll", b);
+    // hooked after the call above, so that call keeps its meaning (204, the unhooked function); the host's own call goes through it
+    g_apiLog = api->Log;
+    g_nextSum8 = reinterpret_cast<Fn8>(api->HookHost("apidll", api->HostSym("hos_sum8"), reinterpret_cast<void*>(DetSum8)));
+    api->Log("apidll", g_nextSum8 ? "HookHost(hos_sum8): in" : "HookHost(hos_sum8): refused");
     const int* data = reinterpret_cast<const int*>(api->HostSym("hos_data"));
     o = put(b, "HostSym(hos_data) reads "); o = putn(o, data ? static_cast<unsigned>(*data) : 0, 16);
     o = put(o, "; HostSym(no_such_symbol) = "); o = putn(o, api->HostSym("no_such_symbol"), 10);
@@ -580,7 +595,7 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char* di
     o = put(o, ", MenuIsOpen = "); o = putn(o, static_cast<unsigned>(api->MenuIsOpen()), 10);
     o = put(o, ", MenuTakesPad = "); o = putn(o, static_cast<unsigned>(api->MenuTakesPad()), 10);
     *o = 0; api->Log("apidll", b);
-    return g_nextScale != 0 && g_nextOf != 0;
+    return g_nextScale != 0 && g_nextOf != 0 && g_nextSum8 != 0;
 #elif defined(OWNDLL)
     g_api = api;
     { u64 n = 0; while (dir[n] && n < 500) { g_mod[n] = dir[n]; n++; } g_mod[n] = 0; }

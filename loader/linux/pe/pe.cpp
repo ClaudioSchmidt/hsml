@@ -98,8 +98,9 @@ bool IsCode(uint64_t addr) {
 // ---- the bridges: System V functions a DLL reaches through a Windows-callable thunk -----------------------------------
 // Hook and HookHost: the DLL's detour is Windows code, so the core gets a thunk that calls it; what the core hands back
 // (the game's own function, or the detour of the mod before this one) is System V code, so the DLL gets a thunk that
-// calls that. A refusal is 0, as for a .so. Limits of a detour: at most 4 integer or pointer arguments, no floats; a
-// detour for a function with more arguments, or with float arguments, is miscalled. A null detour is refused before
+// calls that. A refusal is 0, as for a .so. Limits of a detour: integer or pointer arguments only, no floats; the
+// detour sees up to 12 of them (winabi.cpp, hsml_sysv_entry), and its call of the trampoline passes on 8 (hsml_win_entry);
+// a function with more arguments, or with float arguments, is miscalled. A null detour is refused before
 // anything is hooked. The pool must have room for both thunks before the core hooks (the hook cannot be taken back out
 // through the API), so a full pool fails the call cleanly; only another thread making thunks between the check and
 // the two makes (HostSym from a mod's own thread, while HsmlInit runs) could still leave a hook with no trampoline

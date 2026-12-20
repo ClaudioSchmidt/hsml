@@ -147,7 +147,7 @@ refused, with one line in hsml.log naming the reason, and none of its code runs,
   a static libc++ that links it even if the mod never throws (`objdump -p <mod>.dll` lists the imports);
 - delay-load imports, or managed (CLR) code.
 
-A DLL that loads works within these limits: `Hook` detours of up to 4 integer or pointer arguments and `HostSym`
+A DLL that loads works within these limits: `Hook` detours of up to 12 integer or pointer arguments (a call of the trampoline passes on 8) and `HostSym`
 functions of up to 8, no float arguments or results (they would be miscalled); writes only in its own mod folder
 (`CreateFileW` fails with error 5 elsewhere, `fopen` with `EACCES`); no menu page yet (`HsmlMenuRegister` answers
 success, nothing shows); `GetModuleHandleW(NULL)` matches no game build, so a mod that checks the build should

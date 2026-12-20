@@ -83,9 +83,15 @@ hsml_win_entry:
 .size hsml_win_entry, .-hsml_win_entry
 
 # hsml_sysv_entry: reached by `jmp` from a stub, as if the System V caller had
-# called the stub; r11 = Windows function, r10d = hook id. Up to four integer or
-# pointer arguments (rdi, rsi, rdx, rcx) go to rcx, rdx, r8, r9. Prepares the
-# calling thread (fake TEB, last-hook word) first.
+# called the stub; r11 = Windows function, r10d = hook id. The detour sees up to
+# twelve integer or pointer arguments: rdi, rsi, rdx, rcx go to rcx, rdx, r8, r9, the System V
+# r8 and r9 to the Windows stack slots 5 and 6 ([rsp+0x20], [rsp+0x28]), and the
+# System V caller's stack arguments (7th on) are copied to [rsp+0x30...] (six
+# slots; the unused ones lie in the caller's live frame, so copying them is
+# harmless, unless the hooked function is called from within 48 bytes of the top of
+# a stack, which no host thread does). The trampoline the detour calls back through
+# (hsml_win_entry) passes on 8. Floating-point arguments are not translated. The return value in rax
+# is unchanged. Prepares the calling thread (fake TEB, last-hook word) first.
 .globl hsml_sysv_entry
 .hidden hsml_sysv_entry
 .type hsml_sysv_entry,@function
@@ -96,17 +102,35 @@ hsml_sysv_entry:
   push rsi
   push rdx
   push rcx
+  push r8
+  push r9
   push r11
   push r10
   mov edi, r10d
   call hsml_teb_prep
   pop r10
   pop r11
+  pop r9
+  pop r8
   pop rcx
   pop rdx
   pop rsi
   pop rdi
-  sub rsp, 32
+  sub rsp, 96
+  mov rax, [rbp+16]
+  mov [rsp+0x30], rax
+  mov rax, [rbp+24]
+  mov [rsp+0x38], rax
+  mov rax, [rbp+32]
+  mov [rsp+0x40], rax
+  mov rax, [rbp+40]
+  mov [rsp+0x48], rax
+  mov rax, [rbp+48]
+  mov [rsp+0x50], rax
+  mov rax, [rbp+56]
+  mov [rsp+0x58], rax
+  mov [rsp+0x20], r8
+  mov [rsp+0x28], r9
   mov r9, rcx
   mov r8, rdx
   mov rdx, rsi
