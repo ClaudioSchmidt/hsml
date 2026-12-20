@@ -20,7 +20,7 @@
 #                                                           goes through the PE loader, as the core loads it
 #   sh build.sh linux ui-check-example-dll                the example mod as a DLL (mingw g++ and llvm-mingw, static, the kit's
 #                                                           flags), checked at all eight Menu sizes
-#   sh build.sh linux ui-preview-mod <mod .so> <mod folder> [menu size %]   the same with PNGs
+#   sh build.sh linux ui-preview-mod <mod .so or .dll> <mod folder> [menu size %]   the same with PNGs
 #   sh build.sh linux ui-test                             the Linux host's input and layer guard in a stand-in port
 #                                                           (tests/linux/uitest.cpp)
 #   sh build.sh linux layout-probe                        Dear ImGui's struct layout here equals mingw's (after a build), and a
@@ -140,13 +140,14 @@ ui-check-example-dll)   # the example mod built as a Windows DLL (mingw g++, llv
     else
         echo "not run (HSML_LLVM_MINGW unset or without clang++): the example as an llvm-mingw DLL"
     fi
-    [ $bad -eq 0 ] && echo "ui check example dll: ok ($ran toolchain(s))" || echo "ui check example dll: FAILED"
+    [ $ran -eq 0 ] && { echo "ui check example dll: FAILED (no DLL toolchain found)"; exit 1; }
+    [ $bad -eq 0 ] && echo "ui check example dll: ok ($ran of 2 toolchains)" || echo "ui check example dll: FAILED"
     exit $bad
     ;;
 ui-check-mod|ui-preview-mod)   # as on Windows (build.sh ui-check-mod), Classic text only
     abs() { case "$1" in /*) echo "$1" ;; *) echo "${HSML_FROM:-$OLDPWD}/$1" ;; esac; }   # (this script runs in hsml/)
     so=$(abs "$2"); dir=$(abs "${3%/}")
-    [ -n "$2" ] && [ -f "$so" ] && [ -d "$dir" ] || { echo "usage: sh build.sh linux $1 <mod .so> <mod folder> (not found: $so / $dir)"; exit 255; }
+    [ -n "$2" ] && [ -f "$so" ] && [ -d "$dir" ] || { echo "usage: sh build.sh linux $1 <mod .so or .dll> <mod folder> (not found: $so / $dir)"; exit 255; }
     if [ "$1" = ui-preview-mod ]; then
         O="$L/ui-preview-mod/$(basename "$dir")"; rm -rf "$O"; mkdir -p "$O"
         exec $L/ui_preview "$O" - "$so" "$dir" "${4:-150}" mod-png
