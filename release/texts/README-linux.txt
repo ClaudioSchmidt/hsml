@@ -11,6 +11,8 @@ INSTALL
 1. Extract this zip into the port's folder (the one holding bin/). Gives hsml/libhsml_preload.so, hsml/libhsml.so,
    hsml/libhsml-ui.so, hsml/hsml-start.sh.
 2. Extract each mod's Linux zip into the same folder (gives mods/<name>/hsml/<mod>.so).
+   A mod with only a Windows build (mods/<name>/hsml/<mod>.dll) may load too, through a fallback with limits:
+   hsml.log says "loaded through the PE loader" or why not. HSML_LINUX_DLL=0 in front of the start line turns it off.
 3. Start the game with HSML, from a terminal:
      sh /path/to/the/game/hsml/hsml-start.sh
    It is the same as this line, run in the game folder:

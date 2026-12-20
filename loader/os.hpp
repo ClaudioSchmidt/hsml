@@ -4,7 +4,7 @@
 // were, so the Windows core behaves and logs as before. Linux: linux/os_linux.hpp, the symbols linux/syms_elf.hpp.
 //
 // Paths and names in the log keep each OS's own form: HS_SEP between folders ("mods\x" on Windows, "mods/x" on
-// Linux), mods are *.dll / *.so (HS_LIB), the menu host hsml\hsml-ui.dll / hsml/libhsml-ui.so (HS_UI_LIB).
+// Linux), mods are *.dll / *.so (HS_LIB, and HS_LIB_FALLBACK), the menu host hsml\hsml-ui.dll / hsml/libhsml-ui.so (HS_UI_LIB).
 #pragma once
 #include <cstdint>
 #include <cstddef>
@@ -16,6 +16,7 @@
 #define HS_SEP "\\"
 #define HS_SEPC '\\'
 #define HS_LIB ".dll"
+#define HS_LIB_FALLBACK ""               // (no second kind of mod library here)
 #define HS_EXE ".exe"                    // the ports' exe names: hookshot.exe ...
 #define HS_UI_LIB "hsml-ui.dll"
 #define HS_PATH MAX_PATH
@@ -24,6 +25,7 @@
 #define HS_SEP "/"
 #define HS_SEPC '/'
 #define HS_LIB ".so"
+#define HS_LIB_FALLBACK ".dll"           // a mod folder with no .so may hold .dll mods (the PE loader, linux/pe/)
 #define HS_EXE ""                        // ... and on Linux without the .exe: bin/hookshot
 #define HS_UI_LIB "libhsml-ui.so"
 #define HS_PATH 4096
@@ -54,8 +56,12 @@ bool ModuleOf(const void* addr, char* path, size_t cap, uint64_t* base);
 
 // ---- libraries (mods, the menu host) ----
 // LoadLib: 0 on failure, with why in two forms: log = the hsml.log text in "load failed (<log>)", reason = the
-// player's text in "<file> did not load (<reason>)"
-void* LoadLib(const char* path, char* log, size_t logCap, char* reason, size_t reasonCap);
+// player's text in "<file> did not load (<reason>)". On success how (when given) says if the file went a way worth a log
+// line ("loaded through the PE loader"), else it is empty; Windows always leaves it empty
+void* LoadLib(const char* path, char* log, size_t logCap, char* reason, size_t reasonCap, char* how = nullptr, size_t howCap = 0);
+// HS_LIB_FALLBACK (".dll" on Linux, "" on Windows): the files a mod folder may load when its hsml\ and hookshot\ hold
+// no HS_LIB file. LibFallbackOn: false when the player turned that off (Linux: HSML_LINUX_DLL=0 in the environment)
+bool LibFallbackOn();
 void* LibSym(void* lib, const char* name);
 void FreeLib(void* lib);
 
