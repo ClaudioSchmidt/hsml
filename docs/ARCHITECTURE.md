@@ -124,8 +124,19 @@ outside its mod folder (a symlink) is refused (`pe.cpp`).
 C++ runtimes linked statically into a DLL (mingw g++ with libstdc++, llvm-mingw with libc++ and libunwind) are tested with
 real DLLs (`tests/linux/pe/cxxdll.cpp`); an MSVC-runtime DLL and USER32/GDI32/SHELL32 imports are still refused.
 
-The menu calls `MenuRegister` and `MenuOpenPage` answer success and show nothing for a DLL. Checked by
-`sh build.sh linux test-pe` ([CONTRIBUTING.md](CONTRIBUTING.md)).
+Menu pages of a DLL (`pages.cpp`, slice of 2.1 "pages"): a DLL's `HsmlMenuRegister` goes through a bridge entry to the
+core's own `MenuRegister`, as a page of System V entries, each calling the DLL's function the Windows way (`make_win_thunk`
+and `win_call`, integer and pointer arguments only). The page is drawn by the menu's Dear ImGui, in the menu's frame, so a
+`.so` page and a DLL page share one `ImGuiContext`; that is why the menu is built with `-mms-bitfields` (the layout of
+mingw's structs, proved by `layout-probe`). For the length of one `Draw` or `Overlay` call a swap (`struct Swap`) puts
+Windows-callable entries in `ImGuiPlatformIO` (clipboard get and set, open in shell, IME) and restores the menu's own right
+after; the frame the DLL gets has an allocator callable from Windows code. A field the menu left empty stays empty. The
+swap also covers the kit's layout probe, which the preview sets in `io.UserData`: its System V functions are replaced by
+`ms_abi` forwarders for the call (the DLL's kit calls them the Windows way, floats included), and `io.UserData` is
+restored; the hosts never set it, so in the game the swap does nothing there. `Save`, `Dirty`, `Input` and
+`OverlayWanted` run unswapped, outside the menu's frame: they must not call Dear ImGui. The layout of the page's struct is
+read up to its `size` only (untrusted); a NULL `Draw` is refused. Checked by `sh build.sh linux test-pe` and the
+`ui-check-mod` runs on a DLL ([CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## Menu
 

@@ -138,7 +138,8 @@ The menu on Linux is `hsml/libhsml-ui.so`: a page registers as on
 Windows; keys come as Windows virtual keys (`HSML_IN_KEY_*`, from SDL's scancodes as the port maps them). Without it
 `HsmlMenuRegister` returns 0 and the mod runs from its settings file, as on Windows without `hsml-ui.dll`; where it
 can't take the port's input (a port without those input calls: logged) the page registers but the menu stays closed. A page
-check on Linux: `sh build.sh linux ui-check-mod <mod .so> <folder>`.
+check on Linux: `sh build.sh linux ui-check-mod <mod .so or .dll> <folder>` (the `.dll` goes through the PE loader, as in
+the game).
 
 #### A mod with only a `.dll`
 
@@ -167,13 +168,24 @@ exception dispatcher keeps 72 dispatch records at once; a DLL's TLS is live befo
 after a refused `HsmlInit` its thread-local blocks stay until exit; a stack unwind at process exit stays as in the
 exit path one line in hsml.log.
 
-Still not supported: USER32, GDI32 and SHELL32 (windows, key polling, the clipboard, `ShellExecuteW`), menu pages, DLLs
-built against the MSVC runtime.
+Still not supported: USER32, GDI32 and SHELL32 imports (windows, key polling, the Windows clipboard, `ShellExecuteW`),
+DLLs built against the MSVC runtime.
+
+A DLL's menu page works on Linux (as a fallback, with limits): `HsmlMenuRegister` registers it and the menu draws it with
+its own Dear ImGui. What a page must know:
+
+- `Save`, `Dirty`, `Input` and `OverlayWanted` run outside the menu's frame: they must not call Dear ImGui (on any system).
+  Only `Draw` and `Overlay` may.
+- The clipboard and `ShellExecuteW` of Windows are not there: build the DLL's Dear ImGui with
+  `IMGUI_DISABLE_WIN32_DEFAULT_CLIPBOARD_FUNCTIONS` and `IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS` (optional; the kit is not
+  changed by this) and it never imports them. Without them the DLL's ImGui would import USER32 or SHELL32 and be refused.
+  Copy and open-in-shell then go through the menu's own functions (SDL's clipboard, `xdg-open`).
+- `ImDrawList::AddCallback` from a DLL page is not supported: the callback would run in the menu's renderer, not in the DLL.
+- A page's text input, fonts and images are the menu's; the pad and the keys reach `Input` as on Windows.
 
 A DLL that loads works within these limits: `Hook` detours of up to 12 integer or pointer arguments (a call of the trampoline passes on 8) and `HostSym`
 functions of up to 8, no float arguments or results (they would be miscalled); writes only in its own mod folder
-(`CreateFileW` fails with error 5 elsewhere, `fopen` with `EACCES`); no menu page yet (`HsmlMenuRegister` answers
-success, nothing shows); `GetModuleHandleW(NULL)` matches no game build, so a mod that checks the build should
+(`CreateFileW` fails with error 5 elsewhere, `fopen` with `EACCES`); a menu page as described above; `GetModuleHandleW(NULL)` matches no game build, so a mod that checks the build should
 refuse itself.
 
 ## The menu page

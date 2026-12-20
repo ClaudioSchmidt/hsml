@@ -16,7 +16,10 @@
 # The menu, offline (no game, no GPU; after a build):
 #   sh build.sh linux ui-check [mods folder | -]          as on Windows: the preview's pad walks and layout probes at the
 #                                                           eight Menu sizes, Classic text (Sharp's font is not Segoe UI here)
-#   sh build.sh linux ui-check-mod <mod .so> <mod folder> a mod's page, as on Windows (Classic text)
+#   sh build.sh linux ui-check-mod <mod .so | .dll> <mod folder>   a mod's page, as on Windows (Classic text); a .dll
+#                                                           goes through the PE loader, as the core loads it
+#   sh build.sh linux ui-check-example-dll                the example mod as a DLL (mingw g++ and llvm-mingw, static, the kit's
+#                                                           flags), checked at all eight Menu sizes
 #   sh build.sh linux ui-preview-mod <mod .so> <mod folder> [menu size %]   the same with PNGs
 #   sh build.sh linux ui-test                             the Linux host's input and layer guard in a stand-in port
 #                                                           (tests/linux/uitest.cpp)
@@ -83,7 +86,9 @@ ui() {   # ui <out> [flags]: the menu host (after imgui)
     $CXX $FLAGS $IMFLAGS $BKFLAGS -Isdk "$@" $SO -o "$o" ui/ui_vk.cpp ui/ui_linux.cpp ui/menu.cpp $IMOBJ $b
 }
 preview() {   # the menu preview (ui/preview.cpp, CPU painted), for ui-check
-    $CXX $FLAGS $IMFLAGS -Isdk -o $L/ui_preview ui/preview.cpp ui/menu.cpp ui/ui_paint.cpp $IMOBJ -static-libstdc++ -static-libgcc
+    # (+ the PE loader, so a .dll mod's page checks like a .so's: the same files the core links, pages.cpp with IMFLAGS)
+    $CXX $FLAGS $IMFLAGS -c loader/linux/pe/pages.cpp -o $L/obj/preview_pages.o
+    $CXX $FLAGS $IMFLAGS -Isdk -o $L/ui_preview ui/preview.cpp ui/menu.cpp ui/ui_paint.cpp $PEFILES $L/obj/preview_pages.o $IMOBJ -static-libstdc++ -static-libgcc
 }
 
 case "$1" in
@@ -107,6 +112,36 @@ ui-check)   # as on Windows (build.sh ui-check), Classic text only: Sharp's font
     done
     [ $fail -eq 0 ] && echo "ui check: ok" || echo "ui check: FAILED"
     exit $fail
+    ;;
+ui-check-example-dll)   # the example mod built as a Windows DLL (mingw g++, llvm-mingw: static, the kit's flags of the Windows build), its page checked at all eight Menu sizes
+    [ -f $L/ui_preview ] || { echo "ui-check-example-dll: run sh build.sh linux first"; exit 1; }
+    [ -f "$IMGUI/imgui.h" ] || { echo "no Dear ImGui in $IMGUI"; exit 1; }
+    ran=0; bad=0
+    exdll() {   # exdll <name> <compiler> <flag>...: example/example.cpp + the kit + ImGui as $L/example-dll/<name>/hsml-example.dll, then the eight-size check
+        n=$1; c=$2; shift 2
+        D=$L/example-dll/$n; rm -rf "$D"; mkdir -p "$D"
+        KF="-O2 -std=c++17 -include sdk/hsml_imconfig.h -I$IMGUI -Isdk -DIMGUI_DISABLE_WIN32_FUNCTIONS $*"
+        o=""
+        for f in imgui imgui_draw imgui_tables imgui_widgets imgui_demo; do $c $KF -c $IMGUI/$f.cpp -o "$D/$f.o" || return 1; o="$o $D/$f.o"; done   # (ImGui itself without -Wall, as the Windows build)
+        $c $KF -Wall -Wno-unused-function -shared -static -o "$D/hsml-example.dll" example/example.cpp sdk/hsml_mod.cpp sdk/hsml_menu.cpp $o || return 1
+        rm -f $D/*.o
+        echo "== $n: $(basename "$c")"
+        sh "$0" ui-check-mod "$PWD/$D/hsml-example.dll" "$PWD/example"
+    }
+    for c in x86_64-w64-mingw32ucrt-g++ x86_64-w64-mingw32-g++; do
+        if command -v $c >/dev/null 2>&1 && echo '#include <cstdio>' | $c -x c++ -E -dM - 2>/dev/null | grep -q '_UCRT'; then
+            ran=$((ran + 1)); exdll mingw $c -static-libgcc -static-libstdc++ || bad=1; break
+        fi
+    done
+    [ -n "${c:-}" ] && [ $ran -gt 0 ] || echo "not run (no x86_64-w64-mingw32 ucrt g++): the example as a mingw g++ DLL"
+    LM="${HSML_LLVM_MINGW:-}"
+    if [ -n "$LM" ] && [ -x "$LM/bin/x86_64-w64-mingw32-clang++" ]; then
+        ran=$((ran + 1)); exdll llvm "$LM/bin/x86_64-w64-mingw32-clang++" -stdlib=libc++ || bad=1
+    else
+        echo "not run (HSML_LLVM_MINGW unset or without clang++): the example as an llvm-mingw DLL"
+    fi
+    [ $bad -eq 0 ] && echo "ui check example dll: ok ($ran toolchain(s))" || echo "ui check example dll: FAILED"
+    exit $bad
     ;;
 ui-check-mod|ui-preview-mod)   # as on Windows (build.sh ui-check-mod), Classic text only
     abs() { case "$1" in /*) echo "$1" ;; *) echo "${HSML_FROM:-$OLDPWD}/$1" ;; esac; }   # (this script runs in hsml/)
@@ -503,5 +538,5 @@ glibc)   # L7: the newest GLIBC_ version each .so needs; Hookshot's Linux build 
     [ $bad = 0 ] && echo "glibc: ok (nothing above GLIBC_2.35, no system libstdc++)" || { echo "glibc: FAILED"; exit 1; }
     ;;
 *)
-    echo "sh build.sh linux [test | test-reloc | test-log | test-start | test-pe | test-deps | test-mods | glibc | ui-check | ui-check-mod | ui-preview-mod | ui-test | layout-probe]"; exit 2 ;;
+    echo "sh build.sh linux [test | test-reloc | test-log | test-start | test-pe | test-deps | test-mods | glibc | ui-check | ui-check-mod | ui-check-example-dll | ui-preview-mod | ui-test | layout-probe]"; exit 2 ;;
 esac

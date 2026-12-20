@@ -12,6 +12,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "winabi.hpp"
+#include "../../../sdk/hsml_kit.hpp"   // (ProbeHook: the layout probe's hook, see "the layout probe's hook" below)
 
 namespace pe {
 namespace {
@@ -80,10 +81,27 @@ bool ThunksReady() {
     return g_thOk;
 }
 
+// ---- the layout probe's hook ------------------------------------------------------------------------------------------
+// The preview's checks (sh build.sh ui-check-mod) set ImGui's io.UserData to a kit ProbeHook whose functions are System V
+// ones, and the kit in the DLL calls them with the Windows ABI. For the length of the call into the DLL they are replaced
+// by ms_abi forwarders (the compiler keeps rsi, rdi and xmm6-15 and passes the floats the way a Windows caller does). The
+// hosts never set io.UserData, so in the game this does nothing.
+thread_local const hsk::ProbeHook* t_hook = nullptr;
+#define MS __attribute__((ms_abi))
+MS void HkItem(void* u, const char* s, int l) { t_hook->item(u, s, l); }
+MS void HkRect(void* u, float a, float b, float c, float d, int k, int sh, unsigned col, float c0, float c1, const char* s, int l) { t_hook->rect(u, a, b, c, d, k, sh, col, c0, c1, s, l); }
+MS void HkLine(void* u, unsigned id, float a, float b, float c, float d, const char* s, int l) { t_hook->lineText(u, id, a, b, c, d, s, l); }
+MS void HkTool(void* u, unsigned id, const char* s, int l) { t_hook->tool(u, id, s, l); }
+MS void HkTree(void* u, const char* s, int l) { t_hook->tree(u, s, l); }
+#undef MS
+
 // the swap, for the length of one call into the DLL
 struct Swap {
     ImGuiPlatformIO* pio = nullptr;
     Saved saved{};
+    ImGuiIO* io = nullptr;
+    const hsk::ProbeHook* realHook = nullptr;
+    hsk::ProbeHook winHook{};
     explicit Swap(ImGuiContext* ctx) {
         // (a swap already stands on this thread, a page called from inside a page's call: its thunks are not the menu's
         // entries and must never be saved as such, so the inner call runs under the outer swap)
@@ -97,9 +115,23 @@ struct Swap {
         if (saved.set) pio->Platform_SetClipboardTextFn = reinterpret_cast<decltype(saved.set)>(g_th.set);
         if (saved.open) pio->Platform_OpenInShellFn = reinterpret_cast<decltype(saved.open)>(g_th.open);
         if (saved.ime) pio->Platform_SetImeDataFn = reinterpret_cast<decltype(saved.ime)>(g_th.ime);
+        if (const hsk::ProbeHook* h = static_cast<const hsk::ProbeHook*>(ctx->IO.UserData);
+            h && h->magic == hsk::PROBE_MAGIC2 && h->item && h->rect && h->lineText && h->tool && h->tree) {
+            io = &ctx->IO;
+            realHook = h;
+            t_hook = h;
+            winHook = *h;
+            winHook.item = reinterpret_cast<decltype(winHook.item)>(&HkItem);
+            winHook.rect = reinterpret_cast<decltype(winHook.rect)>(&HkRect);
+            winHook.lineText = reinterpret_cast<decltype(winHook.lineText)>(&HkLine);
+            winHook.tool = reinterpret_cast<decltype(winHook.tool)>(&HkTool);
+            winHook.tree = reinterpret_cast<decltype(winHook.tree)>(&HkTree);
+            io->UserData = &winHook;
+        }
     }
     ~Swap() {
         if (!pio) return;
+        if (io) { io->UserData = const_cast<hsk::ProbeHook*>(realHook); t_hook = nullptr; }
         pio->Platform_GetClipboardTextFn = saved.get;
         pio->Platform_SetClipboardTextFn = saved.set;
         pio->Platform_OpenInShellFn = saved.open;

@@ -31,6 +31,8 @@ For an LLM that writes or changes a mod for HSML. Humans: [README.md](README.md)
 |---|---|
 | `sh build.sh` | Windows: `out/hsml-example.dll` and HSML itself; must end with 0 warnings |
 | `sh build.sh linux` | Linux / WSL: `out/linux/hsml-example.so` |
+| `sh build.sh linux layout-probe` | Linux: Dear ImGui's layout equals mingw's (`-mms-bitfields`) |
+| `sh build.sh linux ui-check-mod <mod .so or .dll> <mod folder>`, `sh build.sh linux ui-check-example-dll` | Linux: a mod's page (a `.dll` through the PE loader); the example as a DLL, mingw and llvm-mingw |
 | `sh example/switch/build.sh` | Switch: `out/switch/HSML Example/exefs/subsdk4` |
 | `sh build.sh test h<guest> ...` | each function exists in the port's exe (`HOOKSHOT_EXE`) and can be hooked |
 | `sh build.sh ui-check-mod <mod dll> <mod folder>` | the mod's page: no text cut off, no overlap, pad reaches every control |
