@@ -16,8 +16,10 @@
 #else
 #include <dirent.h>
 #include <dlfcn.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include "fonts_linux.hpp"
+#include "../loader/linux/pe/pe.hpp"   // a .dll mod: the PE loader, as the core loads it
 #define PSEP "/"
 #define MAX_PATH 4096
 #endif
@@ -264,9 +266,19 @@ int main(int argc, char** argv) {
         auto init = m ? reinterpret_cast<HsmlInitFn>(reinterpret_cast<void*>(GetProcAddress(m, "HsmlInit"))) : nullptr;
         if (!init) { printf("could not load %s (error %lu)\n", argv[3], GetLastError()); return 255; }
 #else
-        void* m = dlopen(argv[3], RTLD_NOW | RTLD_LOCAL);   // (as the core loads a mod)
-        auto init = m ? reinterpret_cast<HsmlInitFn>(dlsym(m, "HsmlInit")) : nullptr;
-        if (!init) { const char* e = dlerror(); printf("could not load %s (%s)\n", argv[3], e ? e : "no HsmlInit"); return 255; }
+        HsmlInitFn init = nullptr;
+        size_t pl = strlen(argv[3]);
+        if (pl > 4 && strcasecmp(argv[3] + pl - 4, ".dll") == 0) {   // a Windows DLL: through the PE loader, as the core does (no crash guard here)
+            char plog[512] = "", why[512] = "", how[512] = "";
+            pe::Guard noGuard{[](void (*)(const char*, uint64_t, const char*, uint64_t)) -> void* { return nullptr; }, [](void*) {}};
+            void* h = pe::Load(argv[3], plog, sizeof plog, why, sizeof why, how, sizeof how, noGuard);
+            init = h ? reinterpret_cast<HsmlInitFn>(pe::Sym(h, "HsmlInit")) : nullptr;
+            if (!init) { printf("could not load %s (%s)\n", argv[3], h ? "no HsmlInit" : why); return 255; }
+        } else {
+            void* m = dlopen(argv[3], RTLD_NOW | RTLD_LOCAL);   // (as the core loads a mod)
+            init = m ? reinterpret_cast<HsmlInitFn>(dlsym(m, "HsmlInit")) : nullptr;
+            if (!init) { const char* e = dlerror(); printf("could not load %s (%s)\n", argv[3], e ? e : "no HsmlInit"); return 255; }
+        }
 #endif
         g_cur = folder;
         int ok = init(&api, argv[4]);

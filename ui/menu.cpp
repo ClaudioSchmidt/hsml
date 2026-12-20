@@ -1405,7 +1405,7 @@ int Register(const char* folder, const char* mod, const HsmlMenuPage* page) {
     for (int i = 0; i < 8; i++) same &= page->imguiSizes[i] == sizes[i];
     if (!same) {
         m->badPage = true; m->hasPage = false;
-        Logf("menu: %s: page not used, its Dear ImGui (%s) differs from the menu's (" IMGUI_VERSION ", or other build settings)", mod, page->imguiVersion ? page->imguiVersion : "?");
+        Logf("menu: %s: page not used: built for another Dear ImGui layout or version (%s, this menu has " IMGUI_VERSION "); rebuild the mod against this HSML", mod, page->imguiVersion ? page->imguiVersion : "?");
         return 0;
     }
     m->page = {};

@@ -89,7 +89,7 @@ of Hookshot v2.3.2, Triforce v0.8.3 and Longshot v3.2.0 in WSL (software rendere
 | 1 | `loader/linux/preload.c` -> `hsml/libhsml_preload.so` | Stage 0, in `LD_PRELOAD` (`hsml/hsml-start.sh`). Its constructor runs before the exe's static constructors and before `main`. It starts nothing unless `/proc/self/exe`'s `.symtab` has an `f_` function (a port) and the run is no helper run (`--crash-watch`, `--crash-show`, `--prepare-shaders`, `--compile-shaders`). Then it takes its own path out of `LD_PRELOAD` (children get no HSML; the port's Restart re-executes with the environment the game started with, so it gets HSML again), loads `hsml/libhsml.so` beside it and calls `HsmlCoreStartFrom("libhsml_preload.so", "in the preload constructor, before main")`. |
 | 2 | `core.cpp`, `Start` | As steps 4 to 8 on Windows. Once per process: an abstract socket `hsml-<pid>` (closed on exec). The exe is `/proc/self/exe`; in `bin/`, the game folder is the one above. Symbols: `linux/syms_elf.hpp`, the ELF's `.symtab` read from the file (locals included: a port's static data such as `target_ok`), host = `st_value` + the load base (the first object `dl_iterate_phdr` reports). |
 | 3 | `LoadUi` | `hsml/libhsml-ui.so` (the menu, [Menu](#menu)), loaded `RTLD_LOCAL` with the same exports as on Windows; the Vulkan loader later loads the same file as a layer, and gets the same object (glibc knows a loaded file by device and inode). Its absence is logged as on Windows: `no hsml/libhsml-ui.so: mods run without the shared menu`. |
-| 4 | `LoadMods` | `mods/<folder>/hsml/*.so` (a folder may hold a `.dll` and a `.so`: each OS loads its own), sorted by name, `dlopen(RTLD_NOW \| RTLD_LOCAL)` (two mods' copies of Dear ImGui never bind to each other); `dlerror()`'s text is the reason. `HsmlInit` runs with `sigaction` on SIGSEGV, SIGILL, SIGBUS and SIGFPE (on a stack of its own): the line names the signal, the fault address, the module + offset (`dladdr`); then the earlier handlers go back and the signal ends the process as without HSML. |
+| 4 | `LoadMods` | `mods/<folder>/hsml/*.so` (a folder may hold a `.dll` and a `.so`: each OS loads its own; a folder with no `.so` loads its `.dll` files through the PE loader instead, [below](#dll-mods-on-linux-fallback)), sorted by name, `dlopen(RTLD_NOW \| RTLD_LOCAL)` (two mods' copies of Dear ImGui never bind to each other); `dlerror()`'s text is the reason. `HsmlInit` runs with `sigaction` on SIGSEGV, SIGILL, SIGBUS and SIGFPE (on a stack of its own): the line names the signal, the fault address, the module + offset (`dladdr`); then the earlier handlers go back and the signal ends the process as without HSML. |
 
 | | Windows | Linux |
 |---|---|---|
@@ -100,6 +100,43 @@ of Hookshot v2.3.2, Triforce v0.8.3 and Longshot v3.2.0 in WSL (software rendere
 
 `mprotect` to read-write-execute on the game's code may be refused on a hardened system (SELinux `execmod`): the hook
 line then logs the error.
+
+### DLL mods on Linux (fallback)
+
+A fallback for mods that ship only a Windows DLL; a `.so` stays the way a mod supports Linux. On by default,
+`HSML_LINUX_DLL=0` turns it off (one line: `.dll fallback off (HSML_LINUX_DLL=0)`). `os::LoadLib`, `LibSym`, `FreeLib`
+and `ModuleOf` in `os_linux.hpp` hand a `.dll` path to `loader/linux/pe/` and anything else to `dlopen`;
+`LibSym(dll, "HsmlInit")` comes back System V-callable, so from there the core runs a DLL mod as it runs a `.so` mod
+(load order, `mod.txt`, the crash handler, hooks taken out on failure). The log line is
+`<folder>/hsml/<file>.dll: loaded through the PE loader`, or the reason it was refused. A DLL whose real file lies
+outside its mod folder (a symlink) is refused (`pe.cpp`).
+
+| File | What |
+|---|---|
+| `image.cpp` | PE32+ AMD64 only, every header field checked without reading outside the file (SizeOfImage up to 64 MB), DIR64 relocations, imports, section rights set after binding. Refused with their own text: delay-load imports, a CLR header |
+| `winabi.cpp` | a fake TEB per thread (`arch_prctl` GS); Win64 to System V thunks and back, from a memfd pool, cached per function, never freed. Integer and pointer arguments only: `Hook` detours up to 12 (8 passed on to the trampoline), `HostSym` functions up to 8, no floats |
+| `tls.cpp` | static TLS (64 slots, 1 MiB a block, 16 callbacks, alignment up to 8192), each thread's block made when it first enters DLL code; process-, thread-attach and thread-detach callbacks, then the entry point (`DllMain`) with the same reasons; thread notifications go to every DLL image (with or without TLS) except one that called `DisableThreadLibraryCalls` |
+| `shims.cpp` | the KERNEL32, UCRT and bcrypt calls the surveyed mods import, nothing more. Any other import refuses the DLL before any of its code runs, named as `DLL!function` or `DLL!#ordinal`. `GetModuleHandleW(NULL)` gives a stand-in header that matches no game build |
+| `winfs.cpp`, `files.cpp` | file calls: `\` to `/`, `.` and `..` folded, each name matched without case, relative to the game folder; reads in the game folder and the loaded mods' folders, writes only in the calling DLL's own mod folder (`openat2` with `RESOLVE_BENEATH` under a pinned root, or a per-name `O_NOFOLLOW` walk); no FIFOs. A stream or handle answers only the mod that opened it; a refused load closes what its DLL opened |
+| `unwind.cpp` | the OS half of Windows x64 exception handling for DLL code: `RaiseException`, `RtlCaptureContext`, `RtlLookupFunctionEntry` (the DLL images' `.pdata`; the unwind data is untrusted: every RVA checked, caps of 10,000 frames and 32 chained entries), `RtlVirtualUnwind`, `RtlUnwindEx`, `RtlRestoreContext`, and `setjmp`/`longjmp` (Windows' `_JUMP_BUFFER`, no unwind handlers run). The language handlers (`__gxx_personality_seh0`, libunwind's) are the DLL's own code, called through the Win64 bridge. The walk ends unhandled at the first frame outside the DLL images: one hsml.log line, then the crash exit |
+| `threads.cpp` | `CreateThread`, `_beginthreadex`, thread handles, waits; a thread ends with the Fls destructors, then the thread-detach callbacks, then the TEB goes |
+
+C++ runtimes linked statically into a DLL (mingw g++ with libstdc++, llvm-mingw with libc++ and libunwind) are tested with
+real DLLs (`tests/linux/pe/cxxdll.cpp`); an MSVC-runtime DLL and USER32/GDI32/SHELL32 imports are still refused.
+
+Menu pages of a DLL (`pages.cpp`, slice of 2.1 "pages"): a DLL's `HsmlMenuRegister` goes through a bridge entry to the
+core's own `MenuRegister`, as a page of System V entries, each calling the DLL's function the Windows way (`make_win_thunk`
+and `win_call`, integer and pointer arguments only). The page is drawn by the menu's Dear ImGui, in the menu's frame, so a
+`.so` page and a DLL page share one `ImGuiContext`; that is why the menu is built with `-mms-bitfields` (the layout of
+mingw's structs, proved by `layout-probe`). For the length of one `Draw` or `Overlay` call a swap (`struct Swap`) puts
+Windows-callable entries in `ImGuiPlatformIO` (clipboard get and set, open in shell, IME) and restores the menu's own right
+after; the frame the DLL gets has an allocator callable from Windows code. A field the menu left empty stays empty. The
+swap also covers the kit's layout probe, which the preview sets in `io.UserData`: its System V functions are replaced by
+`ms_abi` forwarders for the call (the DLL's kit calls them the Windows way, floats included), and `io.UserData` is
+restored; the hosts never set it, so in the game the swap does nothing there. `Save`, `Dirty`, `Input` and
+`OverlayWanted` run unswapped, outside the menu's frame: they must not call Dear ImGui. The layout of the page's struct is
+read up to its `size` only (untrusted); a NULL `Draw` is refused. Checked by `sh build.sh linux test-pe` and the
+`ui-check-mod` runs on a DLL ([CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## Menu
 
