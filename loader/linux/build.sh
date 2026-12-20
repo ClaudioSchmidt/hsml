@@ -44,7 +44,7 @@ imgui() {   # ImGui for the mods' pages (their pages register only where a menu 
 }
 core() {   # core <out> [flags]
     o=$1; shift
-    $CXX $FLAGS "$@" $SO -o "$o" loader/core.cpp
+    $CXX $FLAGS "$@" $SO -o "$o" loader/core.cpp loader/linux/pe/*.cpp
 }
 stage0() {
     $CC -O2 -Wall -Wextra $COMPAT -fPIC -fvisibility=hidden -shared -Wl,-z,defs -Wl,-z,noexecstack -o "$1" loader/linux/preload.c
@@ -126,7 +126,7 @@ ui-test)   # the Linux host's input and layer guard in a stand-in port, no GPU (
 test)
     shift
     [ $# -gt 0 ] || set -- h82c415e0   # the example's hook: Link's update
-    $CXX -O2 -std=c++17 -Wall -Wno-unused-function -Wno-format-truncation $COMPAT -DHS_TEST -o $L/hsmltest loader/core.cpp
+    $CXX -O2 -std=c++17 -Wall -Wno-unused-function -Wno-format-truncation $COMPAT -DHS_TEST -o $L/hsmltest loader/core.cpp loader/linux/pe/*.cpp
     exec $L/hsmltest "$ELF" "$@"
     ;;
 test-reloc)
@@ -168,6 +168,91 @@ test-deps)
     $CXX $FLAGS $SO -DOLD_MENU -o $T/bin/stubui-old.so tests/deps/stubui.cpp
     exec sh tests/deps/check.sh $T linux
     ;;
+test-pe)   # the .dll mods of a Linux core (tests/linux/pe/check.sh): placeholder .dll files for the refusal cases, and test
+           # DLLs built from tests/linux/pe/testdll.cpp with mingw's ucrt g++ (x86_64-w64-mingw32ucrt-g++, or the plain
+           # x86_64-w64-mingw32-g++ when its headers define _UCRT); without one, those cases print "not run" and are skipped
+    T=$L/tests/pe; rm -rf $T; mkdir -p $T/hsml $T/bin $T/dll
+    stage0 $T/hsml/libhsml_preload.so
+    # (the test core has the hooks of files.cpp's HSML_PE_TEST block: a swap between mapping and open(), a lowered Find budget, a
+    # CloseHandle inside ReadFile; the plain core is the shipped one, which check.sh proves has none of them)
+    core $T/bin/libhsml.so -DHSML_PE_TEST
+    core $T/bin/libhsml-ship.so
+    standin $T/bin/standin
+    $CXX $FLAGS $SO -o $T/bin/depmod.so tests/deps/depmod.cpp
+    $CXX $FLAGS $SO -o $T/bin/stubui.so tests/deps/stubui.cpp
+    $CXX $FLAGS $SO -o $T/bin/dlclosespy.so tests/linux/pe/dlclosespy.cpp -ldl
+    $CXX $FLAGS $SO -Isdk -o $T/bin/startmod.so tests/linux/startmod.cpp   # (a .so mod hooking f_80001000, the chain partner of the DLL)
+    $CXX $FLAGS $SO -o $T/bin/menuui.so tests/linux/pe/menuui.cpp         # (a hsml-ui that answers 1 to IsOpen and TakesPad)
+    # (the call bridges alone, against Windows x64 code written in assembly there: tests/linux/pe/abitest.cpp)
+    $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/abitest tests/linux/pe/abitest.cpp loader/linux/pe/winabi.cpp loader/linux/pe/tls.cpp
+    # (the mapper alone, files read at the end of a guard page: no ASan, UBSan or valgrind here; tests/linux/pe/pemap.cpp)
+    $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/pemap tests/linux/pe/pemap.cpp loader/linux/pe/image.cpp
+    # (the sized function symbols of an ELF, crafted files: tests/linux/pe/funcsymtest.cpp)
+    # (the path mapper alone, symlinks and hostile paths on the real disk: tests/linux/pe/winfstest.cpp)
+    $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -DHSML_PE_TEST -o $T/bin/winfstest tests/linux/pe/winfstest.cpp loader/linux/pe/winfs.cpp
+    $CXX -O1 -std=c++17 -Wall -Wno-format-truncation $COMPAT -o $T/bin/funcsymtest tests/linux/pe/funcsymtest.cpp loader/linux/pe/funcsyms.cpp
+    W=
+    for c in x86_64-w64-mingw32ucrt-g++ x86_64-w64-mingw32-g++; do
+        command -v $c > /dev/null 2>&1 || continue
+        echo '#include <_mingw.h>' | $c -dM -E -x c++ - 2> /dev/null | grep -qw '_UCRT' && { W=$c; break; }
+    done
+    if [ -z "$W" ]; then
+        echo "not run (no x86_64-w64-mingw32 ucrt g++): the test DLL cases"
+    else
+        D=$T/dll; P=${W%-g++}
+        # (freestanding: no CRT start-up, which would add a TLS directory and imports of its own)
+        WF="-O1 -std=c++17 -Wall -I. -fno-builtin -fno-tree-loop-distribute-patterns -fno-exceptions -fno-asynchronous-unwind-tables -shared -nostartfiles -nostdlib -Wl,-e,DllMain -Wl,--dynamicbase -Wl,--image-base=0x10000000"
+        # one import library per DLL name: dlltool makes it from a .def (NONAME @77: an import by ordinal)
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\n' > $D/k32.def
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nCreateWindowExW\nGetLastError\nSetLastError\n' > $D/fake.def
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nHsmlTestOrdinal @77 NONAME\n' > $D/ord.def
+        for n in k32 fake ord; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
+        $W $WF -DMARK='"marker-good"' -o $D/good.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-bad"' -o $D/bad.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-null"' -DNULLINIT -o $D/null.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-fake"' -DFAKEIMP=CreateWindowExW -o $D/fake.dll tests/linux/pe/testdll.cpp $D/libfake.a
+        $W $WF -DMARK='"marker-ord"' -DORDIMP -o $D/ord.dll tests/linux/pe/testdll.cpp $D/libord.a
+        $W $WF -DMARK='"marker-noinit"' -DNOINIT -o $D/noinit.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-dmcrash"' -DDMCRASH -o $D/dmcrash.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-dmfalse"' -DDMFALSE -o $D/dmfalse.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-hdr"' -DHDRWRITE -o $D/hdr.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-hook"' -DHOOKDLL -o $D/hookdll.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-hookfail"' -DHOOKDLL -DHOOKFAIL -o $D/hookfail.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-hooktwice"' -DHOOKDLL -DHOOKTWICE -o $D/hooktwice.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-api"' -DAPIDLL -o $D/apidll.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-tls"' -DTLSDLL -o $D/tlsdll.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-tlsfalse"' -DTLSDLL -DDMFALSE -o $D/tlsfalse.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-tlsnoinit"' -DTLSDLL -DNOINIT -o $D/tlsnoinit.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-tlsinit0"' -DTLSDLL -DINIT0 -o $D/tlsinit0.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-tlscrash"' -DTLSDLL -DTLSCRASH -o $D/tlscrash.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-hookmany"' -DHOOKMANY -o $D/hookmany.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        $W $WF -DMARK='"marker-hookodd"' -DHOOKMANY -DPOOLODD -o $D/hookodd.dll tests/linux/pe/testdll.cpp $D/libk32.a
+        # the shim groups (tests/linux/pe/testdll.cpp SHIMDLL): one import library per DLL name it takes imports from
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nVirtualAlloc\nVirtualProtect\nVirtualFree\nInitializeSRWLock\nAcquireSRWLockExclusive\nReleaseSRWLockExclusive\nTryAcquireSRWLockExclusive\nInitializeCriticalSection\nEnterCriticalSection\nTryEnterCriticalSection\nLeaveCriticalSection\nDeleteCriticalSection\nTlsAlloc\nTlsSetValue\nTlsGetValue\nTlsFree\nGetTickCount64\nSleep\nGetCurrentProcess\nWriteProcessMemory\nRtlLookupFunctionEntry\nCreateFileMappingA\nMapViewOfFile\nUnmapViewOfFile\nCloseHandle\n' > $D/shk32.def
+        printf 'LIBRARY api-ms-win-crt-string-l1-1-0.dll\nEXPORTS\nstrncmp\nstrcspn\n' > $D/shstr.def
+        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\n__stdio_common_vsprintf\n__stdio_common_vfprintf\n__acrt_iob_func\n' > $D/shio.def
+        printf 'LIBRARY api-ms-win-crt-runtime-l1-1-0.dll\nEXPORTS\n_initialize_onexit_table\n_register_onexit_function\n_execute_onexit_table\n' > $D/shrt.def
+        printf 'LIBRARY bcrypt.dll\nEXPORTS\nBCryptHash\n' > $D/shbc.def
+        # the file calls (tests/linux/pe/testdll.cpp FILEDLL)
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nCreateFileW\nCreateFileA\nReadFile\nWriteFile\nFindFirstFileW\nFindFirstFileA\nFindNextFileW\nFindNextFileA\nFindClose\nGetFileAttributesW\nGetFileAttributesA\nCloseHandle\nGetModuleHandleW\n' > $D/filek32.def
+        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nfopen\nfclose\nfread\nfgets\n_fseeki64\n_ftelli64\n__acrt_iob_func\n__stdio_common_vfprintf\n' > $D/filecrt.def
+        # (names the table does not have: a CRT call that is not ported, and a bcrypt function that is not SHA-256)
+        printf 'LIBRARY api-ms-win-crt-stdio-l1-1-0.dll\nEXPORTS\nremove\n' > $D/fakecrt.def
+        printf 'LIBRARY bcrypt.dll\nEXPORTS\nBCryptGenRandom\n' > $D/fakebc.def
+        printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetLastError\nSetLastError\nCreateFileA\nReadFile\nWriteFile\nFindFirstFileA\nFindNextFileA\nFindClose\nCloseHandle\nVirtualAlloc\n' > $D/ownk32.def
+        for n in shk32 shstr shio shrt shbc filek32 filecrt ownk32 fakecrt fakebc; do $P-dlltool -d $D/$n.def -l $D/lib$n.a; done
+        $W $WF -DMARK='"marker-shim"' -DSHIMDLL -o $D/shim.dll tests/linux/pe/testdll.cpp $D/libshk32.a $D/libshstr.a $D/libshio.a $D/libshrt.a $D/libshbc.a
+        $W $WF -DMARK='"marker-file"' -DFILEDLL -o $D/filedll.dll tests/linux/pe/testdll.cpp $D/libfilek32.a $D/libfilecrt.a
+        # (who may use an open stream or handle, tests/linux/pe/testdll.cpp OWNDLL: the owner and another mod)
+        $W $WF -DMARK='"marker-ownown"' -DOWNDLL -DROLE_OWN -o $D/ownown.dll tests/linux/pe/testdll.cpp $D/libownk32.a $D/libfilecrt.a
+        $W $WF -DMARK='"marker-ownusr"' -DOWNDLL -DROLE_USR -o $D/ownusr.dll tests/linux/pe/testdll.cpp $D/libownk32.a $D/libfilecrt.a
+        $W $WF -DMARK='"marker-owndm"' -DOWNDLL -DROLE_DM -DNOINIT -o $D/owndm.dll tests/linux/pe/testdll.cpp $D/libownk32.a $D/libfilecrt.a
+        $W $WF -DMARK='"marker-owndmf"' -DOWNDLL -DROLE_DM -DDMFREAD -DNOINIT -o $D/owndmf.dll tests/linux/pe/testdll.cpp $D/libownk32.a $D/libfilecrt.a
+        $W $WF -DMARK='"marker-fakecrt"' -DFAKEIMP=remove -o $D/fakecrt.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakecrt.a
+        $W $WF -DMARK='"marker-fakebc"' -DFAKEIMP=BCryptGenRandom -o $D/fakebc.dll tests/linux/pe/testdll.cpp $D/libk32.a $D/libfakebc.a
+    fi
+    exec sh tests/linux/pe/check.sh $T "$(pwd)"
+    ;;
 try-mod)   # a mod in the stand-in port: how far its HsmlInit gets without the game (the stand-in has none of its f_
            # functions, so a mod that needs them stops there), hsml.log and the mod's own logs.
            #   sh build.sh linux try-mod <mod .so> [<file>[=<name>] ...]   files go beside hsml/ in its folder (absolute paths)
@@ -200,5 +285,5 @@ glibc)   # L7: the newest GLIBC_ version each .so needs; Hookshot's Linux build 
     [ $bad = 0 ] && echo "glibc: ok (nothing above GLIBC_2.35, no system libstdc++)" || { echo "glibc: FAILED"; exit 1; }
     ;;
 *)
-    echo "sh build.sh linux [test | test-reloc | test-log | test-start | test-deps | test-mods | glibc | ui-check | ui-check-mod | ui-preview-mod | ui-test]"; exit 2 ;;
+    echo "sh build.sh linux [test | test-reloc | test-log | test-start | test-pe | test-deps | test-mods | glibc | ui-check | ui-check-mod | ui-preview-mod | ui-test]"; exit 2 ;;
 esac
