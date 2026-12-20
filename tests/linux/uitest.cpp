@@ -5,10 +5,11 @@
 // layer to see a swapchain (instance, device, swapchain: stand-in functions, no driver). Then it feeds HosSdlEvents
 // (keys, mouse, wheel, text, focus) the way the port's event loop does (display_sdl.c: wait, then poll until empty,
 // then the key table) and checks what the port's own handler still sees, what the menu does and what goes to ImGui.
-//   uitest <libhsml-ui.so> <game folder> [normal | layout | names]
+//   uitest <libhsml-ui.so> <game folder> [normal | layout | names | triforce]
 // normal: the layer guard, the open key, swallowing while open, the key table, key ups, the mouse in pixels, the
 // mouse let go and taken back. layout: the port's event is bigger than v2.3.2's: hands off, the menu stays closed.
-// names: hos_sdl_keys is missing: likewise. Lines "ok ..." / "FAIL ...", the last "ui-test <mode>: ok" or "FAILED".
+// names: hos_sdl_keys is missing: likewise. triforce: the port's event is Triforce v0.9.3 / v1.0's (104 bytes: no key,
+// text of 64 bytes): everything in normal works, and typed text longer than the menu's 31 bytes is cut at a character. Lines "ok ..." / "FAIL ...", the last "ui-test <mode>: ok" or "FAILED".
 #include <dlfcn.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
@@ -23,6 +24,11 @@
 struct HosSdlEvent {   // (Hookshot v2.3.2 host/hos_sdl.h)
     int type; int scancode, repeat; int key; uint16_t mod; float dx, dy; float x, y; int button; float wheel; char text[32];
 };
+struct TfEvent {   // (Triforce v0.9.3 / v1.0 host/hos_sdl.h: no key, text of 64 bytes; 104 bytes)
+    int type; int scancode, repeat; uint16_t mod; float dx, dy; float x, y; int button; float wheel; char text[64];
+};
+static_assert(sizeof(TfEvent) == 104 && offsetof(TfEvent, mod) == 12 && offsetof(TfEvent, dx) == 16 && offsetof(TfEvent, x) == 24 &&
+              offsetof(TfEvent, button) == 32 && offsetof(TfEvent, wheel) == 36 && offsetof(TfEvent, text) == 40, "Triforce's layout");
 enum { EV_OTHER, EV_QUIT, EV_CLOSE, EV_RESIZED, EV_FOCUS_GAINED, EV_FOCUS_LOST, EV_MOUSE_LEAVE, EV_KEY_DOWN, EV_MOUSE_DOWN,
        EV_MOUSE_MOTION, EV_MOUSE_UP, EV_MOUSE_WHEEL, EV_MOUSE_ENTER, EV_TEXT };
 
@@ -39,8 +45,18 @@ static bool LogSince(const char* part) { for (size_t i = g_mark; i < g_log.size(
 static std::deque<HosSdlEvent> g_queue;
 static uint8_t g_keys[512];
 static int g_bigEvent;   // layout mode: the port's struct is this many bytes (0: v2.3.2's 76)
+static bool g_tf;              // triforce mode: the port's struct is TfEvent
+static std::string g_longText;   // triforce mode: the next text event carries this (up to 63 bytes) instead of its own
 static void Fill(HosSdlEvent* e, const HosSdlEvent& from) {
-    if (g_bigEvent) { memset(e, 0, static_cast<size_t>(g_bigEvent)); memcpy(e, &from, sizeof from); }
+    if (g_tf) {
+        TfEvent t{};
+        t.type = from.type; t.scancode = from.scancode; t.repeat = from.repeat; t.mod = from.mod; t.dx = from.dx; t.dy = from.dy;
+        t.x = from.x; t.y = from.y; t.button = from.button; t.wheel = from.wheel;
+        strncpy(t.text, from.type == EV_TEXT && !g_longText.empty() ? g_longText.c_str() : from.text, sizeof t.text - 1);
+        if (from.type == EV_TEXT) g_longText.clear();
+        memcpy(e, &t, sizeof t);
+    }
+    else if (g_bigEvent) { memset(e, 0, static_cast<size_t>(g_bigEvent)); memcpy(e, &from, sizeof from); }
     else *e = from;
 }
 static int PortWait(HosSdlEvent* e, int) { if (g_queue.empty()) return 0; Fill(e, g_queue.front()); g_queue.pop_front(); return 1; }
@@ -83,11 +99,16 @@ static void PortRound() {
     HosSdlEvent& e = *reinterpret_cast<HosSdlEvent*>(raw);
     if (Via(PortWait)(&e, 4)) {
         do {
-            char b[96];
-            if (e.type == EV_KEY_DOWN) snprintf(b, sizeof b, "key %d", e.scancode);
-            else if (e.type == EV_MOUSE_MOTION) snprintf(b, sizeof b, "motion %.0f,%.0f", e.x, e.y);
-            else if (e.type == EV_TEXT) snprintf(b, sizeof b, "text %s", e.text);
-            else snprintf(b, sizeof b, "type %d", e.type);
+            int type = e.type, scancode = e.scancode; float x = e.x, y = e.y; std::string text = e.text;
+            if (g_tf) {   // (what the port's handler sees, in its own struct)
+                const TfEvent& t = *reinterpret_cast<const TfEvent*>(raw);
+                type = t.type; scancode = t.scancode; x = t.x; y = t.y; text = t.text;
+            }
+            char b[160];
+            if (type == EV_KEY_DOWN) snprintf(b, sizeof b, "key %d", scancode);
+            else if (type == EV_MOUSE_MOTION) snprintf(b, sizeof b, "motion %.0f,%.0f", x, y);
+            else if (type == EV_TEXT) snprintf(b, sizeof b, "text %s", text.c_str());
+            else snprintf(b, sizeof b, "type %d", type);
             g_seen.push_back(b);
         } while (Via(PortPoll)(&e));
     }
@@ -145,9 +166,10 @@ static bool LayerSeesSwapchain(void* ui) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) { printf("usage: uitest <libhsml-ui.so> <game folder> [normal | layout | names]\n"); return 2; }
+    if (argc < 3) { printf("usage: uitest <libhsml-ui.so> <game folder> [normal | layout | names | triforce]\n"); return 2; }
     if (argc > 3) g_mode = argv[3];
     if (g_mode == "layout") g_bigEvent = 84;
+    if (g_mode == "triforce") g_tf = true;
     void* ui = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!ui) { printf("FAIL %s\n", dlerror()); return 1; }
     auto start = reinterpret_cast<int (*)(const HsmlApi*)>(dlsym(ui, "HsmlUiStart"));
@@ -230,6 +252,18 @@ int main(int argc, char** argv) {
         Check(LogSince("test: imgui mouse button 0 down at 200,100") && LogSince("test: imgui mouse button 0 up") && LogSince("test: imgui mouse button 1 down"), "open: left and right button (SDL 1, 3 = ImGui 0, 1)");
         Check(LogSince("test: imgui wheel -1.0") && LogSince("test: imgui text \"a\""), "open: wheel and text to ImGui");
         Check(g_keysSeen == 1, "open: the port's key table has A (held): the game reads it");
+        if (g_tf) {   // text of 64 bytes in the port's struct: the menu takes 31 bytes, not through half a character
+            g_longText = std::string(30, 'b') + "\xC3\xA9" + "tail";   // (the 31-byte cut falls inside the 2-byte e-acute)
+            g_mark = g_log.size();
+            { HosSdlEvent lt{}; lt.type = EV_TEXT; Feed({lt}); }
+            Check(g_seen.empty() && LogSince((std::string("test: imgui text \"") + std::string(30, 'b') + "\"").c_str()),
+                  "triforce: long text: cut at 30 bytes before the split character, nothing to the port");
+            g_longText = std::string(29, 'c') + "\xC3\xA9" + "tail";   // (fits: 31 bytes with the character)
+            g_mark = g_log.size();
+            { HosSdlEvent lt{}; lt.type = EV_TEXT; Feed({lt}); }
+            Check(LogSince((std::string("test: imgui text \"") + std::string(29, 'c') + "\xC3\xA9\"").c_str()), "triforce: the character that fits whole is kept");
+        }
+
         g_mark = g_log.size();
         g_keys[4] = 0; PortRound();
         Check(LogSince("test: key up scancode 4"), "A let go: a key up from SDL's table");

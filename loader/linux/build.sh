@@ -116,7 +116,7 @@ ui-test)   # the Linux host's input and layer guard in a stand-in port, no GPU (
     vkinc || exit 1
     $CXX -O2 -std=c++17 -Wall $COMPAT $VKINC -o $T/uitest tests/linux/uitest.cpp
     fail=0
-    for m in normal layout names; do
+    for m in normal layout names triforce; do
         rm -rf $T/game; mkdir -p $T/game/hsml
         $T/uitest $T/libhsml-ui-test.so "$(pwd -P)/$T/game" $m || fail=1
     done

@@ -1,6 +1,9 @@
 // libhsml-ui.so, its Linux part (ui_host.hpp says how the host is split). Written against Hookshot v2.3.2's native
 // Linux build (its host source: host/posix/display_sdl.c, host/hos_sdl.c / .h); checked offline only (tests/linux/
 // ui-check.sh), not yet in a game.
+// The port's event is read in three layouts, told apart by the size the port fills (CheckLayout): Hookshot v2.3.2's (76
+// bytes), the one before it (40 bytes: Triforce v0.8.1 to v0.9.2, ReLink v0.7.9.4) and Triforce v0.9.3 / v1.0's (104 bytes);
+// any other size: hands off, the menu stays closed.
 // Where Windows subclasses the game window's WndProc, Linux has no window messages to take: the port reads SDL's events
 // itself on the main thread, through its own SDL2/3-neutral calls hos_sdl_wait_event / hos_sdl_poll_event (a
 // HosSdlEvent each), and polls the keyboard through hos_sdl_keys (keys_update: SDL's key table as Windows' virtual keys,
@@ -80,6 +83,22 @@ struct HosSdlEventOld {
 static_assert(sizeof(HosSdlEventOld) == 40 && offsetof(HosSdlEventOld, mod) == 12 && offsetof(HosSdlEventOld, dx) == 16 &&
               offsetof(HosSdlEventOld, x) == 24 && offsetof(HosSdlEventOld, button) == 32 && offsetof(HosSdlEventOld, wheel) == 36,
               "HosSdlEvent as Triforce v0.8.1 and ReLink v0.7.9.4 have it");
+// Triforce v0.9.3 and v1.0 (checked in their host/hos_sdl.h; v0.9.0 to v0.9.2 have the old layout above): the old layout
+// followed by a text of 64 bytes (EV_TEXT exists, hos_sdl_text_input too), still without `key`
+struct HosSdlEventTriforce {
+    int type;
+    int scancode, repeat;
+    uint16_t mod;
+    float dx, dy;
+    float x, y;
+    int button;
+    float wheel;
+    char text[64];
+};
+static_assert(sizeof(HosSdlEventTriforce) == 104 && offsetof(HosSdlEventTriforce, mod) == 12 && offsetof(HosSdlEventTriforce, dx) == 16 &&
+              offsetof(HosSdlEventTriforce, x) == 24 && offsetof(HosSdlEventTriforce, button) == 32 &&
+              offsetof(HosSdlEventTriforce, wheel) == 36 && offsetof(HosSdlEventTriforce, text) == 40,
+              "HosSdlEvent as Triforce v0.9.3 and v1.0 have it");
 constexpr uint32_t WM_APP_MENU = 0x8000 + 8;   // (WM_APP + 8: display_sdl.c's "the menu opened or closed")
 typedef int (*WaitFn)(HosSdlEvent*, int);
 typedef int (*PollFn)(HosSdlEvent*);
@@ -298,14 +317,21 @@ void Pump() {
 // ---- the hooks (main thread) ----
 // The port's event into `out` through a buffer of our own: the port clears the whole HosSdlEvent before it fills it,
 // so the bytes it wrote say how big its struct is; not v2.3.2's (or a type it does not have): hands off
-bool g_oldLayout;   // (HosSdlEventOld; set by the first event, main thread)
+enum class Layout { V232, Old, Triforce };
+Layout g_layout = Layout::V232;   // (set by the first event, main thread)
 bool CheckLayout(const unsigned char* b, int size) {
     int type;
     memcpy(&type, b, 4);
     if (size == static_cast<int>(sizeof(HosSdlEvent)) && type >= 0 && type < EV_COUNT) return true;
     if (size == static_cast<int>(sizeof(HosSdlEventOld)) && type >= 0 && type < EV_TEXT) {
-        g_oldLayout = true;
+        g_layout = Layout::Old;
         UiLog("input: the port's event is %d bytes (the layout before Hookshot v2.3.2's, without key and text): read as that; typing a value into a field does not work",
+              size);
+        return true;
+    }
+    if (size == static_cast<int>(sizeof(HosSdlEventTriforce)) && type >= 0 && type < EV_COUNT) {
+        g_layout = Layout::Triforce;
+        UiLog("input: the port's event is %d bytes (the layout of Triforce v0.9.3 and v1.0: without key, text of 64 bytes): read as that; typed text longer than 31 bytes is cut",
               size);
         return true;
     }
@@ -326,7 +352,20 @@ int Read(void* out, HosSdlEvent* ev, bool wait, int ms) {
     static bool checked;
     if (!checked) { checked = true; if (!CheckLayout(b, size)) { memcpy(out, b, static_cast<size_t>(size)); return got; } }
     memcpy(out, b, static_cast<size_t>(size));   // (the port's own size: its buffer is that big)
-    if (g_oldLayout) {
+    if (g_layout == Layout::Triforce) {
+        HosSdlEventTriforce o;
+        memcpy(&o, b, sizeof o);
+        *ev = HosSdlEvent{};
+        ev->type = o.type; ev->scancode = o.scancode; ev->repeat = o.repeat; ev->mod = o.mod;
+        ev->dx = o.dx; ev->dy = o.dy; ev->x = o.x; ev->y = o.y; ev->button = o.button; ev->wheel = o.wheel;
+        size_t n = strnlen(o.text, sizeof o.text);
+        if (n > sizeof ev->text - 1) {   // (31 bytes at most, not through a UTF-8 sequence: back to the lead byte)
+            n = sizeof ev->text - 1;
+            while (n > 0 && (static_cast<unsigned char>(o.text[n]) & 0xC0) == 0x80) n--;
+        }
+        memcpy(ev->text, o.text, n);
+        ev->text[n] = 0;
+    } else if (g_layout == Layout::Old) {
         HosSdlEventOld o;
         memcpy(&o, b, sizeof o);
         *ev = HosSdlEvent{};
