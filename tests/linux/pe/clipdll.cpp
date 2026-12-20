@@ -207,6 +207,34 @@ extern "C" __declspec(dllexport) int HsmlInit(const HsmlApi* api, const char*) {
         chk("set a block", SetClipboardData(1, hq) == hq);
         chk("set the same block again", SetClipboardData(1, hq) == hq && holds(hq, "same", 5));
     }
+    {   // a block set in one format and then in the other is the clipboard's once: setting the first format again keeps it
+        eqv("empty before the moved-block test", EmptyClipboard(), 1);
+        H ma = mk("move", 5), mb = mk("other", 6);
+        chk("set the block as text", SetClipboardData(1, ma) == ma);
+        chk("set the same block as unicode", SetClipboardData(13, ma) == ma);
+        chk("set other text", SetClipboardData(1, mb) == mb);
+        chk("the moved block is still live", GlobalSize(ma) == 5);
+        chk("the moved block is still the unicode data", GetClipboardData(13) == ma);
+    }
+    {   // a block the mod frees and a new block at the same address: the clipboard must not read or free the new one
+        eqv("empty before the reuse test", EmptyClipboard(), 1);
+        H old = mkfill(100, 'a');
+        chk("set 100 bytes", SetClipboardData(1, old) == old);
+        GlobalFree(old);
+        H held[256]; int nh = 0; H again = nullptr;
+        for (int i = 0; i < 256 && !again; i++) { H t = GlobalAlloc(2, 90); if (t == old) again = t; else held[nh++] = t; }
+        for (int i = 0; i < nh; i++) GlobalFree(held[i]);
+        chk("a 90-byte block got the freed address", again == old);
+        if (again) {
+            H gt = GetClipboardData(1), gu = GetClipboardData(13);
+            chk("the freed block is not handed out as text", gt == nullptr || GlobalSize(gt) <= 90);
+            chk("nothing is made from the freed block", gu == nullptr || GlobalSize(gu) <= 90);
+            H c = mk("new", 4);
+            chk("set over the recycled address", SetClipboardData(1, c) == c);
+            chk("the new block at the old address is not freed", GlobalSize(again) == 90);
+            GlobalFree(again);
+        }
+    }
     eqv("empty to forget", EmptyClipboard(), 1);
     chk("empty ends every handle", GlobalSize(hs) == 0 && GlobalSize(hb) == 0 && GlobalSize(hu) == 0 && GlobalSize(hw) == 0);
     SetLastError(0); chk("empty leaves nothing to get", GetClipboardData(1) == nullptr && GetClipboardData(13) == nullptr && GetLastError() == 0);

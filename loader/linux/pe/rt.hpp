@@ -28,6 +28,11 @@ std::u16string utf8_to_utf16(const char* s, size_t n);
 bool global_size(const void* p, uint64_t& n);
 void* global_new(uint64_t n);
 bool global_release(void* p);
+// The same with the block's generation, unique to each GlobalAlloc: a handle freed by its owner and a new block at the same
+// address have different generations. global_info: size and generation of a live block. global_release_gen: frees the block
+// only if it is still the one with that generation (false: gone, or another block now sits at that address).
+bool global_info(const void* p, uint64_t& n, uint64_t& gen);
+bool global_release_gen(void* p, uint64_t gen);
 
 // shims.cpp's printf engine on a Win64 va_list: wide=true is the wprintf family (fmt is UTF-8 here, a plain %s / %c are wide).
 std::string format_win_ext(const char* fmt, const char* va, bool wide);

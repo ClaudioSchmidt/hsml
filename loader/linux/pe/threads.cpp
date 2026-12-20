@@ -176,7 +176,7 @@ void thread_end(Obj* t, u32 code) {
   end_step(fls_thread_exit);       // 1. Fls callbacks
   end_step(tls_thread_detach);     // 2. DLL_THREAD_DETACH of the DLLs this thread was attached to
   end_step(unwind_thread_exit);    // 3. the SEH dispatch records (the TEB follows with the thread's other thread-local state)
-  clip_thread_exit(gettid_());      // 4. the clipboard, if this thread had it open
+  clip_thread_exit();      // 4. the clipboard, if this thread had it open
   std::lock_guard<std::mutex> g(g_mu);
   t->exitCode = code;
   t->done = true;

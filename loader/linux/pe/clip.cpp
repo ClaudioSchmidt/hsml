@@ -5,9 +5,7 @@
 #include "clip.hpp"
 
 #include <string.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-
+#include <atomic>
 #include <mutex>
 #include <set>
 #include <string>
@@ -30,33 +28,44 @@ constexpr u32 CF_TEXT = 1, CF_UNICODETEXT = 13;
 constexpr u64 kMaxText = 16ull * 1024 * 1024;
 
 void err(u32 e) { teb_ensure(); set_last_error(e); }
-u32 self_tid() { return (u32)syscall(SYS_gettid); }
+
+// A thread's identity here is a token no other thread ever has, never a thread id (the kernel reuses those). The thread_local
+// object also gives the clipboard back when the thread ends, however it was started.
+std::mutex g_mu;
+u64 g_owner = 0;             // the token of the thread that has the clipboard open (0: nobody)
+bool g_emptied = false;      // that opener has called EmptyClipboard (opening again, even by the owner, resets this: the
+                             // documentation does not settle it, so the strict reading is kept)
+std::atomic<u64> g_nextTok{1};
+struct Tok {
+  u64 id = g_nextTok.fetch_add(1);
+  ~Tok() { std::lock_guard<std::mutex> g(g_mu); if (g_owner == id) { g_owner = 0; g_emptied = false; } }
+};
+u64 self_tok() { static thread_local Tok t; return t.id; }
 
 struct Slot {
   void* h = nullptr;    // the slot's handle (a tracked block: the mod's, or one the store made); nullptr: nothing in this format
+  u64 gen = 0;          // the block's generation: another block at the same address is not this one
   u64 len = 0;          // the text in the block, in bytes, without the terminator
   bool derived = false; // made from the other format, not set by a mod
 };
 
-std::mutex g_mu;
-u32 g_owner = 0;             // the thread that has the clipboard open (0: nobody)
-bool g_emptied = false;      // that opener has called EmptyClipboard
 Slot g_text, g_uni;
 
-bool owner_alive_locked() {
-  if (!g_owner) return false;
-  // (a thread that ended without our exit hook running, such as one killed from outside, is found by asking the kernel)
-  if (syscall(SYS_tgkill, (long)getpid(), (long)g_owner, 0) != 0) { g_owner = 0; g_emptied = false; return false; }
+bool mine_locked() { return g_owner != 0 && g_owner == self_tok(); }
+
+// A slot whose block the mod has freed (or freed and replaced by another block at the same address) holds nothing.
+bool live_locked(Slot& s) {
+  if (!s.h) return false;
+  u64 n = 0, gen = 0;
+  if (!global_info(s.h, n, gen) || gen != s.gen) { s = Slot(); return false; }
   return true;
 }
-bool mine_locked() { return g_owner != 0 && g_owner == self_tid(); }
-
 void drop_locked(Slot& s) {
-  if (s.h) global_release(s.h);
+  if (s.h) global_release_gen(s.h, s.gen);   // (a no-op when the block is gone or another block now sits there)
   s = Slot();
 }
 void forget_all_locked() {
-  if (g_text.h && g_text.h == g_uni.h) g_uni = Slot();   // (one block set in both formats is freed once)
+  if (g_text.h && g_text.h == g_uni.h && g_text.gen == g_uni.gen) g_uni = Slot();   // (one block set in both formats is freed once)
   drop_locked(g_text); drop_locked(g_uni);
 }
 
@@ -71,8 +80,8 @@ void* make_block(const void* data, u64 n, size_t tw) {
 
 int sh_open_clipboard(void*) {
   std::lock_guard<std::mutex> g(g_mu);
-  if (g_owner && g_owner != self_tid() && owner_alive_locked()) { err(ERR_ACCESS_DENIED); return 0; }
-  g_owner = self_tid();
+  if (g_owner && g_owner != self_tok()) { err(ERR_ACCESS_DENIED); return 0; }
+  g_owner = self_tok();
   g_emptied = false;
   err(0);
   return 1;
@@ -100,8 +109,8 @@ void* sh_set_clipboard_data(u32 fmt, void* h) {
   std::lock_guard<std::mutex> g(g_mu);
   if (!mine_locked() || !g_emptied) { err(ERR_CLIPBOARD_NOT_OPEN); return nullptr; }
   if ((fmt != CF_TEXT && fmt != CF_UNICODETEXT) || !h) { err(ERR_NOT_SUPPORTED); return nullptr; }
-  u64 size = 0;
-  if (!global_size(h, size)) { err(ERR_INVALID_HANDLE); return nullptr; }
+  u64 size = 0, gen = 0;
+  if (!global_info(h, size, gen)) { err(ERR_INVALID_HANDLE); return nullptr; }
   const size_t tw = fmt == CF_TEXT ? 1 : 2;
   u64 len = 0;   // bytes before the first terminator, never past the block
   if (tw == 1) {
@@ -114,10 +123,11 @@ void* sh_set_clipboard_data(u32 fmt, void* h) {
   if (len > kMaxText) { err(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
   Slot& s = fmt == CF_TEXT ? g_text : g_uni;
   Slot& other = fmt == CF_TEXT ? g_uni : g_text;
-  if (other.h == h) other = Slot();            // the same block moved from the other format: one owner, no double free
-  if (s.h != h) drop_locked(s);                // the block this format held before (the same block again stays)
+  live_locked(s); live_locked(other);          // forget what the mod has freed since
+  if (other.h == h && other.gen == gen) other = Slot();   // the same block moved from the other format: one owner, no double free
+  if (!(s.h == h && s.gen == gen)) drop_locked(s);        // the block this format held before (the same block again stays)
   if (other.derived) drop_locked(other);       // what was made from the old text is made again from the new
-  s.h = h; s.len = len; s.derived = false;
+  s.h = h; s.gen = gen; s.len = len; s.derived = false;
   err(0);
   return h;
 }
@@ -128,9 +138,7 @@ void* sh_get_clipboard_data(u32 fmt) {
   if (fmt != CF_TEXT && fmt != CF_UNICODETEXT) { err(0); return nullptr; }
   Slot& s = fmt == CF_TEXT ? g_text : g_uni;
   Slot& other = fmt == CF_TEXT ? g_uni : g_text;
-  u64 live = 0;   // a mod that freed a block it had set leaves nothing to hand out
-  if (s.h && !global_size(s.h, live)) s = Slot();
-  if (other.h && !global_size(other.h, live)) other = Slot();
+  live_locked(s); live_locked(other);   // a mod that freed a block it had set leaves nothing to hand out
   if (!s.h && other.h) {   // made from the other format
     void* nh = nullptr; u64 n = 0;
     try {
@@ -143,7 +151,9 @@ void* sh_get_clipboard_data(u32 fmt) {
       }
     } catch (...) { nh = nullptr; }
     if (!nh) { err(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
-    s.h = nh; s.len = n; s.derived = true;
+    u64 ns = 0, ng = 0;
+    global_info(nh, ns, ng);
+    s.h = nh; s.gen = ng; s.len = n; s.derived = true;
   }
   err(0);
   return s.h;
@@ -182,9 +192,9 @@ RtEntry g_clip[] = {
 
 RtEntry* clip_table(size_t& n) { n = sizeof g_clip / sizeof g_clip[0]; return g_clip; }
 
-void clip_thread_exit(uint32_t tid) {
+void clip_thread_exit() {
   std::lock_guard<std::mutex> g(g_mu);
-  if (g_owner == tid) { g_owner = 0; g_emptied = false; }
+  if (g_owner == self_tok()) { g_owner = 0; g_emptied = false; }
 }
 
 }  // namespace pe

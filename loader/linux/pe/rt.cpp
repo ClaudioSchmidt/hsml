@@ -227,12 +227,15 @@ void sh_output_debug(const char*) {}
 // Moveable memory is not moved: the "handle" is the block's address and GlobalLock gives the same address. Only blocks made
 // here are accepted back. A request over 4 GiB fails with ERROR_NOT_ENOUGH_MEMORY.
 std::mutex g_gMu;
-std::map<void*, u64>& gset() { static std::map<void*, u64> s; return s; }   // block -> the size asked for
+// block -> the size asked for, and a generation: unique to this allocation, so a later block at a recycled address is told apart
+struct GBlock { u64 size; u64 gen; };
+u64 g_gGen = 0;
+std::map<void*, GBlock>& gset() { static std::map<void*, GBlock> s; return s; }
 void* sh_global_alloc(u32 flags, u64 size) {
   if (size > (1ull << 32)) { err(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
   void* p = (flags & 0x40) ? calloc(1, size ? size : 1) : malloc(size ? size : 1);
   if (!p) { err(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
-  try { std::lock_guard<std::mutex> g(g_gMu); gset().emplace(p, size); } catch (...) { free(p); err(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
+  try { std::lock_guard<std::mutex> g(g_gMu); gset().emplace(p, GBlock{size, ++g_gGen}); } catch (...) { free(p); err(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
   return p;
 }
 bool g_known(void* p) { std::lock_guard<std::mutex> g(g_gMu); return gset().count(p) != 0; }
@@ -656,7 +659,20 @@ bool global_size(const void* p, uint64_t& n) {
   std::lock_guard<std::mutex> g(g_gMu);
   auto it = gset().find(const_cast<void*>(p));
   if (it == gset().end()) return false;
-  n = it->second; return true;
+  n = it->second.size; return true;
+}
+bool global_info(const void* p, uint64_t& n, uint64_t& gen) {
+  std::lock_guard<std::mutex> g(g_gMu);
+  auto it = gset().find(const_cast<void*>(p));
+  if (it == gset().end()) return false;
+  n = it->second.size; gen = it->second.gen; return true;
+}
+bool global_release_gen(void* p, uint64_t gen) {
+  { std::lock_guard<std::mutex> g(g_gMu);
+    auto it = gset().find(p);
+    if (it == gset().end() || it->second.gen != gen) return false;
+    gset().erase(it); }
+  free(p); return true;
 }
 void* global_new(uint64_t n) { return sh_global_alloc(0, n); }
 bool global_release(void* p) {

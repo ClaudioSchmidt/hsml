@@ -16,7 +16,7 @@ namespace pe {
 // The USER32 and SHELL32 rows, searched by the import resolver with the other tables.
 RtEntry* clip_table(size_t& n);
 
-// A thread has ended (its Linux thread id): if it held the clipboard open, the clipboard is closed.
-void clip_thread_exit(uint32_t tid);
+// The calling thread is ending: if it held the clipboard open, the clipboard is closed.
+void clip_thread_exit();
 
 }  // namespace pe
